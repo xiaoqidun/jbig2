@@ -537,6 +537,159 @@ func (d *Document) ParseSegmentData(segment *Segment) Result {
 	return ret
 }
 
+// parsePageInfoConfig 从当前流位置解析首页信息元数据并返回配置，需要完整解码回退时返回false
+// 入参: dataLen 段数据长度
+// 返回: image.Config 图像配置, bool 是否完成判定, error 错误信息
+func (d *Document) parsePageInfoConfig(dataLen uint32) (image.Config, bool, error) {
+	if err := d.budget.checkSegmentLength(dataLen); err != nil {
+		return image.Config{}, true, err
+	}
+	if dataLen < 19 || dataLen > d.stream.GetByteLeft() {
+		return image.Config{}, false, nil
+	}
+	w, err := d.stream.ReadInteger()
+	if err != nil {
+		return image.Config{}, false, nil
+	}
+	h, err := d.stream.ReadInteger()
+	if err != nil {
+		return image.Config{}, false, nil
+	}
+	if _, err := d.stream.ReadInteger(); err != nil {
+		return image.Config{}, false, nil
+	}
+	if _, err := d.stream.ReadInteger(); err != nil {
+		return image.Config{}, false, nil
+	}
+	flags, err := d.stream.Read1Byte()
+	if err != nil {
+		return image.Config{}, false, nil
+	}
+	if _, err := d.stream.ReadShortInteger(); err != nil {
+		return image.Config{}, false, nil
+	}
+	if w == 0 || w > 0x7FFFFFFF || h == 0 || h == 0xFFFFFFFF || h > 0x7FFFFFFF {
+		return image.Config{}, false, nil
+	}
+	isColor := (flags & 0x80) != 0
+	w32, h32 := int32(w), int32(h)
+	stride := (w32 + 7) / 8
+	if stride <= 0 || h32 > 2147483647/stride {
+		return image.Config{}, false, nil
+	}
+	if isColor && uint64(w)*uint64(h) > 2147483647/8 {
+		return image.Config{}, false, nil
+	}
+	if _, err := d.budget.pageBytes(w32, h32, isColor); err != nil {
+		return image.Config{}, true, err
+	}
+	var model color.Model = color.GrayModel
+	if isColor {
+		model = color.NRGBA64Model
+	}
+	return image.Config{
+		ColorModel: model,
+		Width:      int(w),
+		Height:     int(h),
+	}, true, nil
+}
+
+// peekFirstPageConfig 仅扫描段头与首页信息段获取图像配置，跳过前置符号字典等像素解码
+// 返回: image.Config 图像配置, bool 是否完成判定, error 错误信息
+func (d *Document) peekFirstPageConfig() (image.Config, bool, error) {
+	if err := checkContext(d.ctx); err != nil {
+		return image.Config{}, true, err
+	}
+	if d.stream.GetByteLeft() <= 0 {
+		return image.Config{}, false, nil
+	}
+	startOffset := d.stream.GetOffset()
+	reset := func() (image.Config, bool, error) {
+		d.stream.SetOffset(startOffset)
+		return image.Config{}, false, nil
+	}
+	if d.Grouped {
+		type headerEntry struct {
+			segType byte
+			dataLen uint32
+		}
+		var headers []headerEntry
+		for d.stream.GetByteLeft() > 0 {
+			if len(headers)&63 == 0 {
+				if err := checkContext(d.ctx); err != nil {
+					return image.Config{}, true, err
+				}
+			}
+			var seg Segment
+			if d.ParseSegmentHeader(&seg) != ResultSuccess {
+				return reset()
+			}
+			headers = append(headers, headerEntry{segType: seg.Flags.Type, dataLen: seg.DataLength})
+			if seg.Flags.Type == 51 {
+				break
+			}
+		}
+		dataOffset := d.stream.GetOffset()
+		totalLen := uint32(len(d.stream.data))
+		for _, entry := range headers {
+			if entry.segType == 51 {
+				break
+			}
+			if entry.segType == 48 {
+				d.stream.SetOffset(dataOffset)
+				cfg, ok, err := d.parsePageInfoConfig(entry.dataLen)
+				if !ok {
+					return reset()
+				}
+				return cfg, true, err
+			}
+			if entry.dataLen == 0xFFFFFFFF {
+				return reset()
+			}
+			if err := d.budget.checkSegmentLength(entry.dataLen); err != nil {
+				return image.Config{}, true, err
+			}
+			if entry.dataLen > totalLen-dataOffset {
+				return reset()
+			}
+			dataOffset += entry.dataLen
+		}
+		return reset()
+	}
+	for steps := 0; d.stream.GetByteLeft() > 0; steps++ {
+		if steps&63 == 0 {
+			if err := checkContext(d.ctx); err != nil {
+				return image.Config{}, true, err
+			}
+		}
+		var seg Segment
+		if d.ParseSegmentHeader(&seg) != ResultSuccess {
+			return reset()
+		}
+		if seg.Flags.Type == 51 {
+			return reset()
+		}
+		if seg.Flags.Type == 48 {
+			cfg, ok, err := d.parsePageInfoConfig(seg.DataLength)
+			if !ok {
+				return reset()
+			}
+			return cfg, true, err
+		}
+		if seg.DataLength == 0xFFFFFFFF {
+			return reset()
+		}
+		if err := d.budget.checkSegmentLength(seg.DataLength); err != nil {
+			return image.Config{}, true, err
+		}
+		if seg.DataLength > d.stream.GetByteLeft() {
+			return reset()
+		}
+		d.stream.AddOffset(seg.DataLength)
+	}
+	return reset()
+}
+
 // DecodeSequential 按顺序解析段，直到当前页完成或遇到错误
 // 返回: Result 解析状态
 func (d *Document) DecodeSequential() Result {

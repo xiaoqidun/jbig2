@@ -497,13 +497,16 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 
 // DecodeConfigWithOptions 按指定选项获取JBIG2首页配置
 // 黑白页面使用color.GrayModel，彩色页面使用color.NRGBA64Model
-// 页面头未指定高度时使用已解析的页面高度，在资源限制与上下文约束内读取r且不关闭r
+// 页面头未指定高度时使用已解析的页面高度，在资源限制与Context约束内读取r且不关闭r
 // 入参: r 读取器, opts 解码选项，为nil时使用默认配置
 // 返回: image.Config 图像配置, error 错误信息
 func DecodeConfigWithOptions(r io.Reader, opts *DecodeOptions) (image.Config, error) {
 	dec, err := NewDecoderWithOptions(r, opts)
 	if err != nil {
 		return image.Config{}, err
+	}
+	if cfg, ok, err := dec.doc.peekFirstPageConfig(); ok {
+		return cfg, err
 	}
 	buildConfig := func() image.Config {
 		info := dec.doc.pageInfoList[0]
