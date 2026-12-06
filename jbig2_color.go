@@ -301,20 +301,35 @@ func (d *Document) composeColorRegion(segment *Segment, ri *RegionInfo) Result {
 	return ResultSuccess
 }
 
+// finalizeColorPage 补齐参考色彩页面的透明背景并返回彩色图像
+// 返回: *image.NRGBA64 彩色页面图像
+func (d *Document) finalizeColorPage() *image.NRGBA64 {
+	if d.referenceColors {
+		for y := 0; y < d.colorPage.Rect.Dy(); y++ {
+			for x := 0; x < d.colorPage.Rect.Dx(); x++ {
+				if d.colorPage.NRGBA64At(x, y).A == 0 {
+					d.colorPage.SetNRGBA64(x, y, color.NRGBA64{65535, 65535, 65535, 65535})
+				}
+			}
+		}
+	}
+	return d.colorPage
+}
+
 // pageImage 获取页面图像
 // 返回: image.Image 页面图像
 func (d *Document) pageImage() image.Image {
 	if d.colorPage != nil {
-		if d.referenceColors {
-			for y := 0; y < d.colorPage.Rect.Dy(); y++ {
-				for x := 0; x < d.colorPage.Rect.Dx(); x++ {
-					if d.colorPage.NRGBA64At(x, y).A == 0 {
-						d.colorPage.SetNRGBA64(x, y, color.NRGBA64{65535, 65535, 65535, 65535})
-					}
-				}
-			}
-		}
-		return d.colorPage
+		return d.finalizeColorPage()
 	}
 	return d.page.ToGoImage()
+}
+
+// pageNativeImage 获取页面原生图像，黑白页面返回1位打包*Image，彩色页面返回*image.NRGBA64
+// 返回: image.Image 页面图像
+func (d *Document) pageNativeImage() image.Image {
+	if d.colorPage != nil {
+		return d.finalizeColorPage()
+	}
+	return d.page
 }

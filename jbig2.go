@@ -331,6 +331,21 @@ func skipSWFHeader(data []byte) []byte {
 // 页面耗尽时返回io.EOF，后续解码不会修改已返回的图像
 // 返回: image.Image 图像, error 错误信息
 func (d *Decoder) Decode() (image.Image, error) {
+	return d.decodeNext(false)
+}
+
+// DecodeNative 解码下一页为原生格式
+// 黑白页面直接返回1位打包*Image，彩色页面返回*image.NRGBA64
+// 页面耗尽时返回io.EOF，后续解码不会修改已返回的图像
+// 返回: image.Image 图像, error 错误信息
+func (d *Decoder) DecodeNative() (image.Image, error) {
+	return d.decodeNext(true)
+}
+
+// decodeNext 解码下一页并按需返回标准图像或原生1位打包图像
+// 入参: native 是否返回原生图像
+// 返回: image.Image 图像, error 错误信息
+func (d *Decoder) decodeNext(native bool) (image.Image, error) {
 	if d.doc == nil {
 		return nil, errors.New("decoder not initialized")
 	}
@@ -358,7 +373,7 @@ func (d *Decoder) Decode() (image.Image, error) {
 			continue
 		}
 		d.pageIndex++
-		if d.doc.colorPage == nil && d.doc.budget != nil {
+		if !native && d.doc.colorPage == nil && d.doc.budget != nil {
 			outBytes, err := checkProduct("memory", uint64(d.doc.page.Width()), uint64(d.doc.page.Height()), d.doc.budget.limits.MaxMemoryBytes)
 			if err != nil {
 				return nil, err
@@ -367,7 +382,12 @@ func (d *Decoder) Decode() (image.Image, error) {
 				return nil, err
 			}
 		}
-		img := d.doc.pageImage()
+		var img image.Image
+		if native {
+			img = d.doc.pageNativeImage()
+		} else {
+			img = d.doc.pageImage()
+		}
 		pageAssoc := d.doc.currentPageAssoc
 		if pageAssoc == 0 {
 			pageAssoc = d.pageIndex
@@ -442,6 +462,28 @@ func DecodeWithOptions(r io.Reader, opts *DecodeOptions) (image.Image, error) {
 		return nil, err
 	}
 	return dec.Decode()
+}
+
+// DecodeNative 解码JBIG2数据包含的第一页为原生格式
+// 黑白页面直接返回1位打包*Image，彩色页面返回*image.NRGBA64，无页面时返回io.EOF
+// 读取r的全部数据，不关闭r
+// 入参: r 读取器
+// 返回: image.Image 图像, error 错误信息
+func DecodeNative(r io.Reader) (image.Image, error) {
+	return DecodeNativeWithOptions(r, nil)
+}
+
+// DecodeNativeWithOptions 按指定选项解码JBIG2数据包含的第一页为原生格式
+// 黑白页面直接返回1位打包*Image，彩色页面返回*image.NRGBA64，无页面时返回io.EOF
+// 在资源限制与Context约束内读取r的全部数据，不关闭r
+// 入参: r 读取器, opts 解码选项，为nil时使用默认配置
+// 返回: image.Image 图像, error 错误信息
+func DecodeNativeWithOptions(r io.Reader, opts *DecodeOptions) (image.Image, error) {
+	dec, err := NewDecoderWithOptions(r, opts)
+	if err != nil {
+		return nil, err
+	}
+	return dec.DecodeNative()
 }
 
 // DecodeConfig 获取JBIG2首页配置
