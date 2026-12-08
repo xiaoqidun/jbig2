@@ -14,7 +14,10 @@
 
 package jbig2
 
-import "errors"
+import (
+	"encoding/binary"
+	"errors"
+)
 
 // BitStream 保存输入数据及当前字节和位偏移
 type BitStream struct {
@@ -38,26 +41,6 @@ func NewBitStream(data []byte, key uint64) *BitStream {
 // 入参: le 是否小端序
 func (bs *BitStream) SetLittleEndian(le bool) {
 	bs.littleEndian = le
-}
-
-// readUint32 读取4字节整数
-// 入参: data 数据, littleEndian 是否小端序
-// 返回: uint32 读取值
-func readUint32(data []byte, littleEndian bool) uint32 {
-	if littleEndian {
-		return uint32(data[0]) | uint32(data[1])<<8 | uint32(data[2])<<16 | uint32(data[3])<<24
-	}
-	return uint32(data[0])<<24 | uint32(data[1])<<16 | uint32(data[2])<<8 | uint32(data[3])
-}
-
-// readUint16 读取2字节整数
-// 入参: data 数据, littleEndian 是否小端序
-// 返回: uint16 读取值
-func readUint16(data []byte, littleEndian bool) uint16 {
-	if littleEndian {
-		return uint16(data[0]) | uint16(data[1])<<8
-	}
-	return uint16(data[0])<<8 | uint16(data[1])
 }
 
 // ReadNBits 读取指定位数的整数
@@ -84,28 +67,12 @@ func (b *BitStream) ReadNBits(bits uint32) (uint32, error) {
 		}
 		return result, nil
 	}
-	bitPos := uint64(b.byteIdx)*8 + uint64(b.bitIdx)
-	if bitPos+uint64(bits) > uint64(len(b.data))*8 {
+	buf, avail := b.peekBits64()
+	if bits > avail {
 		return 0, errors.New("insufficient data")
 	}
-	var result uint32
-	for bits > 0 {
-		available := uint32(8 - b.bitIdx)
-		count := bits
-		if count > available {
-			count = available
-		}
-		shift := available - count
-		mask := uint32(1<<count) - 1
-		result = (result << count) | (uint32(b.data[b.byteIdx]>>shift) & mask)
-		b.bitIdx += count
-		if b.bitIdx == 8 {
-			b.byteIdx++
-			b.bitIdx = 0
-		}
-		bits -= count
-	}
-	return result, nil
+	b.skipBits(bits)
+	return uint32(buf >> (64 - bits)), nil
 }
 
 // ReadNBitsInt32 读取指定位数并转换为int32
@@ -299,6 +266,44 @@ func (b *BitStream) IsInBounds() bool {
 	return b.byteIdx < uint32(len(b.data))
 }
 
+// reset 重置位流数据源、标识和字节序，用于局部复用
+// 入参: data 输入数据, key 数据标识, littleEndian 是否小端序
+func (b *BitStream) reset(data []byte, key uint64, littleEndian bool) {
+	b.data = data
+	b.byteIdx = 0
+	b.bitIdx = 0
+	b.key = key
+	b.littleEndian = littleEndian
+}
+
+// peekBits64 从当前位位置预读高位对齐的位窗口并返回有效位数
+// 返回: uint64 高位对齐位窗口, uint32 有效位数
+func (b *BitStream) peekBits64() (uint64, uint32) {
+	byteIdx := b.byteIdx
+	dataLen := uint32(len(b.data))
+	if byteIdx >= dataLen {
+		return 0, 0
+	}
+	bitIdx := b.bitIdx
+	rem := dataLen - byteIdx
+	if rem >= 8 {
+		return binary.BigEndian.Uint64(b.data[byteIdx:]) << bitIdx, 64 - bitIdx
+	}
+	var word uint64
+	for i := uint32(0); i < rem; i++ {
+		word |= uint64(b.data[byteIdx+i]) << (56 - i*8)
+	}
+	return word << bitIdx, rem*8 - bitIdx
+}
+
+// skipBits 将位流位置前进指定位数
+// 入参: n 前进位数
+func (b *BitStream) skipBits(n uint32) {
+	bitPos := uint64(b.byteIdx)*8 + uint64(b.bitIdx) + uint64(n)
+	b.byteIdx = uint32(bitPos >> 3)
+	b.bitIdx = uint32(bitPos & 7)
+}
+
 // advanceBit 将读取位置推进一位
 func (b *BitStream) advanceBit() {
 	if b.bitIdx == 7 {
@@ -307,4 +312,24 @@ func (b *BitStream) advanceBit() {
 	} else {
 		b.bitIdx++
 	}
+}
+
+// readUint32 读取4字节整数
+// 入参: data 数据, littleEndian 是否小端序
+// 返回: uint32 读取值
+func readUint32(data []byte, littleEndian bool) uint32 {
+	if littleEndian {
+		return uint32(data[0]) | uint32(data[1])<<8 | uint32(data[2])<<16 | uint32(data[3])<<24
+	}
+	return uint32(data[0])<<24 | uint32(data[1])<<16 | uint32(data[2])<<8 | uint32(data[3])
+}
+
+// readUint16 读取2字节整数
+// 入参: data 数据, littleEndian 是否小端序
+// 返回: uint16 读取值
+func readUint16(data []byte, littleEndian bool) uint16 {
+	if littleEndian {
+		return uint16(data[0]) | uint16(data[1])<<8
+	}
+	return uint16(data[0])<<8 | uint16(data[1])
 }

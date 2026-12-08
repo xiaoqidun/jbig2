@@ -17,6 +17,7 @@ package jbig2
 // SymbolDict 符号字典
 type SymbolDict struct {
 	implicitReferences bool
+	inheritedCount     int
 	gbContexts         []ArithCtx
 	grContexts         []ArithCtx
 	Images             []*Image

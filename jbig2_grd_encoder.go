@@ -18,15 +18,7 @@ import (
 	"bytes"
 	"context"
 	"image"
-	"sync"
 )
-
-// grdEncodeContextPool 复用通用区域模板0编码所需的64KB算术上下文缓冲
-var grdEncodeContextPool = sync.Pool{
-	New: func() any {
-		return new([1 << 16]ArithCtx)
-	},
-}
 
 // encodedPage 已编码的单页数据
 type encodedPage struct {
@@ -80,10 +72,8 @@ func encodeGenericRegion(ctx context.Context, img *Image, limit int) ([]byte, er
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	ctxBuf := grdEncodeContextPool.Get().(*[1 << 16]ArithCtx)
-	clear(ctxBuf[:])
-	defer grdEncodeContextPool.Put(ctxBuf)
-	contexts := ctxBuf[:]
+	contexts, pooled := acquireArithCtx(1 << 16)
+	defer releaseArithCtx(pooled)
 	encoder := newArithEncoder(limit)
 	var ltp uint8
 	for y := int32(0); y < img.height; y++ {

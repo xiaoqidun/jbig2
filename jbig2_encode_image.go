@@ -178,13 +178,34 @@ func packRGBAPixels(ctx context.Context, dst *Image, pixels []byte, stride int, 
 	if !validPixelBuffer(len(pixels), stride, w*4, h) {
 		return nil, ErrInvalidImage
 	}
+	const alphaMask = 0xff000000ff000000
+	const lsbMask = 0x0000000100000001
 	for y := 0; y < h; y++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
 		row := dst.row(int32(y))
 		src := pixels[y*stride : y*stride+w*4]
-		for x := 0; x < w; x++ {
+		x := 0
+		for ; x <= w-8; x += 8 {
+			s := src[x*4 : x*4+32]
+			q0 := binary.LittleEndian.Uint64(s[0:8]) ^ alphaMask
+			q1 := binary.LittleEndian.Uint64(s[8:16]) ^ alphaMask
+			q2 := binary.LittleEndian.Uint64(s[16:24]) ^ alphaMask
+			q3 := binary.LittleEndian.Uint64(s[24:32]) ^ alphaMask
+			b0 := q0 & lsbMask
+			b1 := q1 & lsbMask
+			b2 := q2 & lsbMask
+			b3 := q3 & lsbMask
+			if (q0^b0*0x00ffffff)|(q1^b1*0x00ffffff)|(q2^b2*0x00ffffff)|(q3^b3*0x00ffffff) != 0 {
+				break
+			}
+			packed := b0<<7 | b1<<5 | b2<<3 | b3<<1
+			row[x>>3] = ^byte(packed | packed>>33)
+		}
+		for ; x < w; x++ {
 			switch binary.LittleEndian.Uint32(src[x*4:]) {
 			case 0xff000000:
 				setPixelInRow(row, int32(x))

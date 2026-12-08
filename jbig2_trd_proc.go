@@ -187,7 +187,7 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 			sbReg.Fill(true)
 		}
 	}
-	decoder := NewHuffmanDecoder(stream)
+	decoder := HuffmanDecoder{stream: stream}
 	var symbolDecoder *huffmanCodeIndex
 	if t.fixedSymCodeLen == 0 {
 		var err error
@@ -196,6 +196,10 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 			return nil, err
 		}
 	}
+	var subStream BitStream
+	var arithDecoder ArithDecoder
+	var refinementImage *Image
+	stripBits := uint32(ceilLog2(t.SBSTRIPS))
 	grrd := GRRDProc{
 		GRTEMPLATE: t.SBRTEMPLATE,
 		TPGRON:     false,
@@ -252,12 +256,7 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 			}
 			CURT := int32(0)
 			if t.SBSTRIPS != 1 {
-				nTmp := uint32(1)
-				for uint32(1<<nTmp) < t.SBSTRIPS {
-					nTmp++
-				}
-				var val uint32
-				val, err := stream.ReadNBits(nTmp)
+				val, err := stream.ReadNBits(stripBits)
 				if err != nil {
 					return nil, errors.New("read nbits failed")
 				}
@@ -327,14 +326,14 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 				grrd.GRREFERENCE = IBOI
 				grrd.GRREFERENCEDX = refDX
 				grrd.GRREFERENCEDY = refDY
-				subStream := NewBitStream(stream.GetPointer()[:uffrsize], stream.GetKey())
-				subStream.SetLittleEndian(stream.littleEndian)
-				pArithDecoder := NewArithDecoder(subStream)
+				subStream.reset(stream.GetPointer()[:uffrsize], stream.GetKey(), stream.littleEndian)
+				arithDecoder.reset(&subStream)
 				var err error
-				IBI, err = grrd.Decode(pArithDecoder, grContexts)
+				IBI, err = grrd.decodeInto(&arithDecoder, grContexts, refinementImage)
 				if err != nil {
 					return nil, err
 				}
+				refinementImage = IBI
 				stream.AddOffset(uint32(uffrsize))
 			}
 			if IBI != nil {

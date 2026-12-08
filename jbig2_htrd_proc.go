@@ -37,6 +37,20 @@ type HTRDProc struct {
 	budget      *decodeBudget
 }
 
+// bitPlaneExpandTable 将1字节的8个高位优先像素位展开至uint64的8个字节最低位
+var bitPlaneExpandTable = func() (table [256]uint64) {
+	for value := range table {
+		var expanded uint64
+		for bit := uint(0); bit < 8; bit++ {
+			if value&(1<<(7-bit)) != 0 {
+				expanded |= 1 << (bit * 8)
+			}
+		}
+		table[value] = expanded
+	}
+	return
+}()
+
 // NewHTRDProc 创建半色调区域解码器
 // 返回: *HTRDProc 半色调区域解码器
 func NewHTRDProc() *HTRDProc {
@@ -59,22 +73,26 @@ func (h *HTRDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts []ArithCtx
 		if hSkip == nil {
 			return nil, errors.New("failed to create skip image")
 		}
+		hbw, hbh := int64(h.HBW), int64(h.HBH)
+		hpw, hph := int64(h.HPW), int64(h.HPH)
+		hrx, hry := int64(h.HRX), int64(h.HRY)
 		for mg := uint32(0); mg < h.HGH; mg++ {
 			if mg&63 == 0 {
 				if err := checkContext(h.ctx); err != nil {
 					return nil, err
 				}
 			}
-			xPosition := int64(h.HGX) + int64(mg)*int64(h.HRY)
-			yPosition := int64(h.HGY) + int64(mg)*int64(h.HRX)
+			skipRow := hSkip.row(int32(mg))
+			xPosition := int64(h.HGX) + int64(mg)*hry
+			yPosition := int64(h.HGY) + int64(mg)*hrx
 			for ng := uint32(0); ng < h.HGW; ng++ {
 				x := xPosition >> 8
 				y := yPosition >> 8
-				if (x+int64(h.HPW) <= 0) || (x >= int64(h.HBW)) || (y+int64(h.HPH) <= 0) || (y >= int64(h.HBH)) {
-					hSkip.SetPixel(int32(ng), int32(mg), 1)
+				if (x+hpw <= 0) || (x >= hbw) || (y+hph <= 0) || (y >= hbh) {
+					setPixelInRow(skipRow, int32(ng))
 				}
-				xPosition += int64(h.HRX)
-				yPosition -= int64(h.HRY)
+				xPosition += hrx
+				yPosition -= hry
 			}
 		}
 	}
@@ -187,32 +205,141 @@ func (h *HTRDProc) decodeImage(gsplanes []*Image) (*Image, error) {
 	if h.HDEFPIXEL {
 		htReg.Fill(true)
 	}
+	patCount := min(h.HNUMPATS, uint32(len(h.HPATS)))
+	if patCount == 0 || h.HGW == 0 || h.HGH == 0 {
+		return htReg, nil
+	}
+	maxPW, maxPH := int64(h.HPW), int64(h.HPH)
+	for i := uint32(0); i < patCount; i++ {
+		if pat := h.HPATS[i]; pat != nil {
+			if int64(pat.width) > maxPW {
+				maxPW = int64(pat.width)
+			}
+			if int64(pat.height) > maxPH {
+				maxPH = int64(pat.height)
+			}
+		}
+	}
+	if maxPW <= 0 || maxPH <= 0 {
+		return htReg, nil
+	}
+	hbw, hbh := int64(h.HBW), int64(h.HBH)
+	hgx, hgy := int64(h.HGX), int64(h.HGY)
+	hrx, hry := int64(h.HRX), int64(h.HRY)
+	maxPat := patCount - 1
+	pats := h.HPATS
+	op := h.HCOMBOP
+	planes := len(gsplanes)
+	planeRows := make([][]byte, planes)
+	needBytes := int((h.HGW + 7) >> 3)
+	lastNg := int64(h.HGW - 1)
 	for mg := uint32(0); mg < h.HGH; mg++ {
 		if mg&63 == 0 {
 			if err := checkContext(h.ctx); err != nil {
 				return nil, err
 			}
 		}
-		xPosition := int64(h.HGX) + int64(mg)*int64(h.HRY)
-		yPosition := int64(h.HGY) + int64(mg)*int64(h.HRX)
-		for ng := uint32(0); ng < h.HGW; ng++ {
-			gsval := uint32(0)
-			for i := 0; i < len(gsplanes); i++ {
-				bit := gsplanes[i].GetPixel(int32(ng), int32(mg))
-				gsval |= uint32(bit) << i
+		xPosition := hgx + int64(mg)*hry
+		yPosition := hgy + int64(mg)*hrx
+		xRowEnd := (xPosition + lastNg*hrx) >> 8
+		yRowEnd := (yPosition - lastNg*hry) >> 8
+		if xRowEnd+maxPW <= 0 || (xPosition>>8) >= hbw || (yPosition>>8)+maxPH <= 0 || yRowEnd >= hbh {
+			continue
+		}
+		allValid := true
+		for i := 0; i < planes; i++ {
+			if gsplanes[i] != nil {
+				row := gsplanes[i].row(int32(mg))
+				planeRows[i] = row
+				if len(row) < needBytes || gsplanes[i].width < int32(h.HGW) {
+					allValid = false
+				}
+			} else {
+				planeRows[i] = nil
+				allValid = false
 			}
-			patIndex := gsval
-			if patIndex >= h.HNUMPATS {
-				patIndex = h.HNUMPATS - 1
+		}
+		for ng := uint32(0); ng < h.HGW; ng += 8 {
+			count := min(uint32(8), h.HGW-ng)
+			xLast := (xPosition + int64(count-1)*hrx) >> 8
+			yLast := (yPosition - int64(count-1)*hry) >> 8
+			if xLast+maxPW <= 0 || (xPosition>>8) >= hbw || (yPosition>>8)+maxPH <= 0 || yLast >= hbh {
+				xPosition += int64(count) * hrx
+				yPosition -= int64(count) * hry
+				continue
 			}
-			x := xPosition >> 8
-			y := yPosition >> 8
-			pat := h.HPATS[patIndex]
-			if pat != nil {
-				pat.ComposeTo(htReg, int32(x), int32(y), h.HCOMBOP)
+			byteIdx := ng >> 3
+			if allValid && planes <= 8 {
+				var packed uint64
+				for i := 0; i < planes; i++ {
+					packed |= bitPlaneExpandTable[planeRows[i][byteIdx]] << uint(i)
+				}
+				for k := uint32(0); k < count; k++ {
+					x := xPosition >> 8
+					y := yPosition >> 8
+					if x+maxPW > 0 && x < hbw && y+maxPH > 0 && y < hbh {
+						patIndex := uint32(packed & 0xff)
+						if patIndex > maxPat {
+							patIndex = maxPat
+						}
+						if pat := pats[patIndex]; pat != nil {
+							pat.ComposeTo(htReg, int32(x), int32(y), op)
+						}
+					}
+					packed >>= 8
+					xPosition += hrx
+					yPosition -= hry
+				}
+				continue
 			}
-			xPosition += int64(h.HRX)
-			yPosition -= int64(h.HRY)
+			if allValid && planes <= 16 {
+				var lo, hi uint64
+				for i := 0; i < 8; i++ {
+					lo |= bitPlaneExpandTable[planeRows[i][byteIdx]] << uint(i)
+				}
+				for i := 8; i < planes; i++ {
+					hi |= bitPlaneExpandTable[planeRows[i][byteIdx]] << uint(i-8)
+				}
+				for k := uint32(0); k < count; k++ {
+					x := xPosition >> 8
+					y := yPosition >> 8
+					if x+maxPW > 0 && x < hbw && y+maxPH > 0 && y < hbh {
+						patIndex := uint32(lo&0xff) | uint32(hi&0xff)<<8
+						if patIndex > maxPat {
+							patIndex = maxPat
+						}
+						if pat := pats[patIndex]; pat != nil {
+							pat.ComposeTo(htReg, int32(x), int32(y), op)
+						}
+					}
+					lo >>= 8
+					hi >>= 8
+					xPosition += hrx
+					yPosition -= hry
+				}
+				continue
+			}
+			for k := uint32(0); k < count; k++ {
+				x := xPosition >> 8
+				y := yPosition >> 8
+				if x+maxPW > 0 && x < hbw && y+maxPH > 0 && y < hbh {
+					var patIndex uint32
+					col := int32(ng + k)
+					for i := 0; i < planes; i++ {
+						if gsplanes[i] != nil {
+							patIndex |= getPixelFromRow(planeRows[i], col, gsplanes[i].width) << uint(i)
+						}
+					}
+					if patIndex > maxPat {
+						patIndex = maxPat
+					}
+					if pat := pats[patIndex]; pat != nil {
+						pat.ComposeTo(htReg, int32(x), int32(y), op)
+					}
+				}
+				xPosition += hrx
+				yPosition -= hry
+			}
 		}
 	}
 	return htReg, nil

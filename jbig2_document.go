@@ -44,6 +44,7 @@ type Document struct {
 	segmentList      []*Segment
 	segmentIndex     map[uint32]*Segment
 	groupedLastRef   map[uint32]int
+	symbolRefs       map[*Image]uint32
 	page             *Image
 	colorPage        *image.NRGBA64
 	referenceColors  bool
@@ -214,7 +215,7 @@ func (d *Document) resizePageMemory(width, height int32, colorPage bool) error {
 	return d.setPageMemory(totalBytes)
 }
 
-// estimateSegmentMemory 估算段长期保留的数据内存字节数
+// estimateSegmentMemory 估算段除符号字典位图外长期保留的数据内存字节数
 // 入参: seg 段
 // 返回: uint64 字节数
 func estimateSegmentMemory(seg *Segment) uint64 {
@@ -224,13 +225,6 @@ func estimateSegmentMemory(seg *Segment) uint64 {
 	}
 	if seg.colorImage != nil {
 		total += uint64(len(seg.colorImage.Pix))
-	}
-	if seg.SymbolDict != nil {
-		for _, img := range seg.SymbolDict.Images {
-			if img != nil {
-				total += uint64(len(img.data))
-			}
-		}
 	}
 	if seg.PatternDict != nil {
 		for _, img := range seg.PatternDict.HDPATS {
@@ -244,24 +238,59 @@ func estimateSegmentMemory(seg *Segment) uint64 {
 	return total
 }
 
-// chargeSegmentMemory 将段保留数据计入内存预算
+// chargeSegmentMemory 将段保留数据计入内存预算，对共享符号位图按指针去重计数
 // 入参: seg 段
 // 返回: error 错误信息
 func (d *Document) chargeSegmentMemory(seg *Segment) error {
 	mem := estimateSegmentMemory(seg)
-	if mem == seg.memBytes {
-		return nil
+	var added, released uint64
+	if mem > seg.memBytes {
+		added = mem - seg.memBytes
+	} else {
+		released = seg.memBytes - mem
+	}
+	var symAdded uint64
+	trackSyms := d.budget != nil && seg.SymbolDict != nil && !seg.symbolsCharged
+	if trackSyms {
+		dict := seg.SymbolDict
+		for i := dict.inheritedCount; i < len(dict.Images); i++ {
+			if img := dict.Images[i]; img != nil {
+				symAdded += uint64(len(img.data))
+			}
+		}
 	}
 	if d.budget != nil {
-		if mem > seg.memBytes {
-			if err := d.budget.reserveMemory(mem - seg.memBytes); err != nil {
+		totalAdd := added + symAdded
+		if totalAdd > released {
+			if err := d.budget.reserveMemory(totalAdd - released); err != nil {
 				return err
 			}
-		} else {
-			d.budget.releaseMemory(seg.memBytes - mem)
+		} else if released > totalAdd {
+			d.budget.releaseMemory(released - totalAdd)
 		}
 	}
 	seg.memBytes = mem
+	if trackSyms {
+		dict := seg.SymbolDict
+		if d.symbolRefs == nil && len(dict.Images) > dict.inheritedCount {
+			d.symbolRefs = make(map[*Image]uint32, len(dict.Images)-dict.inheritedCount)
+		}
+		if d.symbolRefs != nil {
+			for i := 0; i < dict.inheritedCount && i < len(dict.Images); i++ {
+				if img := dict.Images[i]; img != nil {
+					if count := d.symbolRefs[img]; count > 0 {
+						d.symbolRefs[img] = count + 1
+					}
+				}
+			}
+			for i := dict.inheritedCount; i < len(dict.Images); i++ {
+				if img := dict.Images[i]; img != nil {
+					d.symbolRefs[img]++
+				}
+			}
+		}
+		seg.symbolsCharged = true
+	}
 	return nil
 }
 
@@ -271,6 +300,25 @@ func (d *Document) releaseSegmentData(seg *Segment) {
 	if seg == nil || seg.released {
 		return
 	}
+	if seg.symbolsCharged && seg.SymbolDict != nil && d.symbolRefs != nil {
+		var symReleased uint64
+		for _, img := range seg.SymbolDict.Images {
+			if img == nil {
+				continue
+			}
+			count := d.symbolRefs[img]
+			if count > 1 {
+				d.symbolRefs[img] = count - 1
+			} else if count == 1 {
+				delete(d.symbolRefs, img)
+				symReleased += uint64(len(img.data))
+			}
+		}
+		if d.budget != nil && symReleased > 0 {
+			d.budget.releaseMemory(symReleased)
+		}
+	}
+	seg.symbolsCharged = false
 	seg.Image = nil
 	seg.colorImage = nil
 	seg.ColorPalette = nil
@@ -958,6 +1006,25 @@ func (d *Document) parseSymbolDict(segment *Segment) Result {
 	}
 	var gbContexts, grContexts []ArithCtx
 	contextUsed := (flags & 0x0100) != 0
+	contextRetain := (flags & 0x0200) != 0
+	if contextRetain {
+		if gbContextSize > 0 {
+			gbContexts = make([]ArithCtx, gbContextSize)
+		}
+		if grContextSize > 0 {
+			grContexts = make([]ArithCtx, grContextSize)
+		}
+	} else {
+		var gbPooled, grPooled any
+		gbContexts, gbPooled = acquireArithCtx(gbContextSize)
+		if gbPooled != nil {
+			defer releaseArithCtx(gbPooled)
+		}
+		grContexts, grPooled = acquireArithCtx(grContextSize)
+		if grPooled != nil {
+			defer releaseArithCtx(grPooled)
+		}
+	}
 	if contextUsed {
 		for i := len(refNumbers) - 1; i >= 0; i-- {
 			refSeg := d.FindSegmentByNumber(refNumbers[i])
@@ -965,19 +1032,13 @@ func (d *Document) parseSymbolDict(segment *Segment) Result {
 				continue
 			}
 			if len(refSeg.GBContexts) == gbContextSize {
-				gbContexts = append([]ArithCtx(nil), refSeg.GBContexts...)
+				copy(gbContexts, refSeg.GBContexts)
 			}
 			if len(refSeg.GRContexts) == grContextSize {
-				grContexts = append([]ArithCtx(nil), refSeg.GRContexts...)
+				copy(grContexts, refSeg.GRContexts)
 			}
 			break
 		}
-	}
-	if gbContexts == nil {
-		gbContexts = make([]ArithCtx, gbContextSize)
-	}
-	if grContexts == nil {
-		grContexts = make([]ArithCtx, grContextSize)
 	}
 	sdd.ctx = d.ctx
 	sdd.budget = d.budget
@@ -994,7 +1055,7 @@ func (d *Document) parseSymbolDict(segment *Segment) Result {
 	if err != nil {
 		return d.fail(err)
 	}
-	if (flags & 0x0200) != 0 {
+	if contextRetain {
 		segment.GBContexts = gbContexts
 		segment.GRContexts = grContexts
 	}
@@ -1471,7 +1532,9 @@ func (d *Document) parseTextRegionData(segment *Segment, includeRunCode bool) Re
 		if pTRD.SBRTEMPLATE {
 			size = 1024
 		}
-		grContexts = make([]ArithCtx, size)
+		var grPooled any
+		grContexts, grPooled = acquireArithCtx(size)
+		defer releaseArithCtx(grPooled)
 	}
 	segment.ResultType = JBig2ImagePointer
 	directToPage := d.canDecodeTextRegionIntoPage(segment, &ri, pTRD)
@@ -1571,7 +1634,8 @@ func (d *Document) parsePatternDict(segment *Segment) Result {
 		} else if pPDD.HDTEMPLATE == 1 {
 			size = 8192
 		}
-		gbContexts := make([]ArithCtx, size)
+		gbContexts, gbPooled := acquireArithCtx(size)
+		defer releaseArithCtx(gbPooled)
 		arithDecoder := NewArithDecoder(d.stream)
 		segment.PatternDict, err = pPDD.DecodeArith(arithDecoder, gbContexts)
 		if err != nil {
@@ -1666,7 +1730,8 @@ func (d *Document) parseHalftoneRegion(segment *Segment) Result {
 		d.stream.AlignByte()
 	} else {
 		size := GetHuffContextSize(pHRD.HTEMPLATE)
-		gbContexts := make([]ArithCtx, size)
+		gbContexts, gbPooled := acquireArithCtx(size)
+		defer releaseArithCtx(gbPooled)
 		arithDecoder := NewArithDecoder(d.stream)
 		segment.Image, err = pHRD.DecodeArith(arithDecoder, gbContexts)
 		if err != nil {
@@ -1813,7 +1878,8 @@ func (d *Document) parseGenericRegion(segment *Segment) Result {
 		d.stream.AlignByte()
 	} else {
 		size := GetHuffContextSize(pGRD.GBTEMPLATE)
-		gbContexts := make([]ArithCtx, size)
+		gbContexts, gbPooled := acquireArithCtx(size)
+		defer releaseArithCtx(gbPooled)
 		arithDecoder := NewArithDecoder(d.stream)
 		var err error
 		if direct {
@@ -1930,7 +1996,8 @@ func (d *Document) parseGenericRefinementRegion(segment *Segment) Result {
 	if pGRRD.GRTEMPLATE {
 		size = 1024
 	}
-	grContexts := make([]ArithCtx, size)
+	grContexts, grPooled := acquireArithCtx(size)
+	defer releaseArithCtx(grPooled)
 	arithDecoder := NewArithDecoder(d.stream)
 	segment.ResultType = JBig2ImagePointer
 	var err error

@@ -14,14 +14,27 @@
 
 package jbig2
 
-// 通用区域模板的典型预测上下文索引、位移和像素掩码
-var (
-	kOptConstant1  = []uint16{0x9b25, 0x0795, 0x00e5}
-	kOptConstant9  = []uint{0x000c, 0x0009, 0x0007}
-	kOptConstant10 = []uint32{0x0007, 0x000f, 0x0007}
-	kOptConstant11 = []uint32{0x001f, 0x001f, 0x000f}
-	kOptConstant12 = []uint32{0x000f, 0x0007, 0x0003}
-)
+// clampWindowRange 根据行偏移约束8像素对齐滑窗的安全水平区间
+// 入参: start 起始列, end 结束列, dx 横向偏移, width 图像宽度, stride 行字节步长
+// 返回: int32 约束后起始列, int32 约束后结束列
+func clampWindowRange(start, end, dx, width, stride int32) (int32, int32) {
+	if minW := (-dx + 7) &^ 7; minW > start {
+		start = minW
+	}
+	maxW := min(width-dx, (stride-1)*8-dx+7) &^ 7
+	if maxW < end {
+		end = maxW
+	}
+	return start, end
+}
+
+// loadRowWindow 从行切片加载从列x开始的8像素高位对齐窗口
+// 入参: row 行数据, x 起始列
+// 返回: uint16 高位对齐窗口
+func loadRowWindow(row []byte, x int32) uint16 {
+	idx := x >> 3
+	return (uint16(row[idx])<<8 | uint16(row[idx+1])) << uint(x&7)
+}
 
 // decodeTemplate0Opt3 使用固定自适应像素位置解码模板0
 // 入参: state 解码状态
@@ -35,16 +48,30 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 	if g.loopIndex < g.GBH && complete && (g.TPGDON || (g.GBW > 0 && !hasSkip)) {
 		return JBig2SegmentError
 	}
+	gbw := int32(g.GBW)
+	if !hasSkip && gbw > 0 && gbw <= 56 && gbw == img.width {
+		return g.decodeTemplate0Opt3Narrow(state)
+	}
+	a, cLimit := decoder.a, decoder.cLimit
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
+				decoder.a = a
 				g.err = err
 				return JBig2SegmentError
 			}
 		}
 		h := int32(g.loopIndex)
 		if g.TPGDON {
-			if decoder.Decode(&gbContexts[0x9b25]) != 0 {
+			cx := &gbContexts[0x9b25]
+			a -= arithQeShifted[cx.state]
+			var bit int
+			if a <= cLimit {
+				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+			} else {
+				bit = int(cx.state & 1)
+			}
+			if bit != 0 {
 				g.ltp ^= 1
 			}
 		}
@@ -55,6 +82,12 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 		row2 := img.row(h - 2)
 		row1 := img.row(h - 1)
 		row := img.row(h)
+		var skipRow []byte
+		var skipWidth int32
+		if hasSkip {
+			skipRow = g.SKIP.row(h)
+			skipWidth = g.SKIP.width
+		}
 		line1 := getPixelFromRow(row2, 2, img.width)
 		line1 |= getPixelFromRow(row2, 1, img.width) << 1
 		line1 |= getPixelFromRow(row2, 0, img.width) << 2
@@ -62,37 +95,116 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 		line2 |= getPixelFromRow(row1, 1, img.width) << 1
 		line2 |= getPixelFromRow(row1, 0, img.width) << 2
 		context := line2<<5 | line1<<11
-		interiorEnd := min(int32(g.GBW), img.width-3) &^ 7
-		if row1 == nil || row2 == nil || hasSkip {
+		interiorEnd := min(gbw, img.width-3) &^ 7
+		if row1 == nil || row2 == nil {
 			interiorEnd = 0
+		} else if skipRow != nil {
+			interiorEnd = min(interiorEnd, skipWidth&^7)
 		}
 		w := int32(0)
-		for w < interiorEnd {
-			index := w >> 3
-			window1 := (uint16(row1[index])<<8 | uint16(row1[index+1])) << 3
-			window2 := (uint16(row2[index])<<8 | uint16(row2[index+1])) << 3
-			var outByte byte
-			for range 8 {
-				context |= uint32(window1>>15) << 4
-				bVal := decoder.Decode(&gbContexts[context])
-				outByte = (outByte << 1) | byte(bVal)
-				context = (context<<1)&0xf7ee | uint32(window2>>15)<<11 | uint32(bVal)
-				window1 <<= 1
-				window2 <<= 1
+		if skipRow == nil {
+			if complete && interiorEnd > 0 {
+				decoder.a = a
+				return JBig2SegmentError
 			}
-			row[index] = outByte
-			w += 8
+			for w < interiorEnd {
+				index := w >> 3
+				window1 := (uint16(row1[index])<<8 | uint16(row1[index+1])) << 3
+				window2 := (uint16(row2[index])<<8 | uint16(row2[index+1])) << 3
+				var outByte byte
+				for range 8 {
+					context |= uint32(window1>>15) << 4
+					cx := &gbContexts[context]
+					a -= arithQeShifted[cx.state]
+					var bVal int
+					if a <= cLimit {
+						bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+					} else {
+						bVal = int(cx.state & 1)
+					}
+					outByte = (outByte << 1) | byte(bVal)
+					context = (context<<1)&0xf7ee | uint32(window2>>15)<<11 | uint32(bVal)
+					window1 <<= 1
+					window2 <<= 1
+				}
+				row[index] = outByte
+				w += 8
+			}
+		} else {
+			for w < interiorEnd {
+				index := w >> 3
+				skipByte := skipRow[index]
+				if skipByte == 0xff {
+					pair1 := uint32(row1[index])<<8 | uint32(row1[index+1])
+					pair2 := uint32(row2[index])<<8 | uint32(row2[index+1])
+					context = (pair1 & 0x07e0) | ((pair2 << 6) & 0xf800)
+					w += 8
+					continue
+				}
+				if complete {
+					decoder.a = a
+					return JBig2SegmentError
+				}
+				window1 := (uint16(row1[index])<<8 | uint16(row1[index+1])) << 3
+				window2 := (uint16(row2[index])<<8 | uint16(row2[index+1])) << 3
+				var outByte byte
+				if skipByte == 0 {
+					for range 8 {
+						context |= uint32(window1>>15) << 4
+						cx := &gbContexts[context]
+						a -= arithQeShifted[cx.state]
+						var bVal int
+						if a <= cLimit {
+							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+						} else {
+							bVal = int(cx.state & 1)
+						}
+						outByte = (outByte << 1) | byte(bVal)
+						context = (context<<1)&0xf7ee | uint32(window2>>15)<<11 | uint32(bVal)
+						window1 <<= 1
+						window2 <<= 1
+					}
+				} else {
+					for range 8 {
+						context |= uint32(window1>>15) << 4
+						bVal := 0
+						if skipByte&0x80 == 0 {
+							cx := &gbContexts[context]
+							a -= arithQeShifted[cx.state]
+							if a <= cLimit {
+								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							} else {
+								bVal = int(cx.state & 1)
+							}
+						}
+						outByte = (outByte << 1) | byte(bVal)
+						context = (context<<1)&0xf7ee | uint32(window2>>15)<<11 | uint32(bVal)
+						window1 <<= 1
+						window2 <<= 1
+						skipByte <<= 1
+					}
+				}
+				row[index] = outByte
+				w += 8
+			}
 		}
-		for ; w < int32(g.GBW); w++ {
+		for ; w < gbw; w++ {
 			bVal := 0
 			row1Next := getPixelFromRow(row1, w+3, img.width)
 			row2Next := getPixelFromRow(row2, w+3, img.width)
 			context |= row1Next << 4
-			if !hasSkip || g.SKIP.GetPixel(w, h) == 0 {
+			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
 				if complete {
+					decoder.a = a
 					return JBig2SegmentError
 				}
-				bVal = decoder.Decode(&gbContexts[context])
+				cx := &gbContexts[context]
+				a -= arithQeShifted[cx.state]
+				if a <= cLimit {
+					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+				} else {
+					bVal = int(cx.state & 1)
+				}
 			}
 			if bVal != 0 {
 				setPixelInRow(row, w)
@@ -100,6 +212,83 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 			context = (context<<1)&0xf7ee | row2Next<<11 | uint32(bVal)
 		}
 	}
+	decoder.a = a
+	return JBig2SegmentParseComplete
+}
+
+// decodeTemplate0Opt3Narrow 使用单行uint64寄存器快路解码宽度不超过56像素的模板0
+// 入参: state 解码状态
+// 返回: JBig2SegmentState 状态
+func (g *GRDProc) decodeTemplate0Opt3Narrow(state *ProgressiveArithDecodeState) JBig2SegmentState {
+	img := *state.Image
+	gbContexts := state.GbContexts
+	decoder := state.ArithDecoder
+	a, cLimit := decoder.a, decoder.cLimit
+	gbw := int32(g.GBW)
+	widthMask := ^uint64(0) << uint(64-gbw)
+	outShift := uint(64 - gbw)
+	var r1Bits, r2Bits uint64
+	if g.loopIndex > 0 {
+		h := int32(g.loopIndex)
+		if row1 := img.row(h - 1); row1 != nil {
+			r1Bits = loadBigEndianBytes(row1, img.stride) & widthMask
+		}
+		if row2 := img.row(h - 2); row2 != nil {
+			r2Bits = loadBigEndianBytes(row2, img.stride) & widthMask
+		}
+	}
+	for ; g.loopIndex < g.GBH; g.loopIndex++ {
+		if g.loopIndex&63 == 0 {
+			if err := checkContext(g.ctx); err != nil {
+				decoder.a = a
+				g.err = err
+				return JBig2SegmentError
+			}
+		}
+		h := int32(g.loopIndex)
+		if g.TPGDON {
+			cx := &gbContexts[0x9b25]
+			a -= arithQeShifted[cx.state]
+			var bit int
+			if a <= cLimit {
+				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+			} else {
+				bit = int(cx.state & 1)
+			}
+			if bit != 0 {
+				g.ltp ^= 1
+			}
+		}
+		if g.ltp == 1 {
+			img.CopyLine(h, h-1)
+			r2Bits = r1Bits
+			continue
+		}
+		context := uint32(r1Bits>>61)<<5 | uint32(r2Bits>>61)<<11
+		w1 := r1Bits << 3
+		w2 := r2Bits << 3
+		var outBits uint64
+		for range gbw {
+			context |= uint32(w1>>63) << 4
+			cx := &gbContexts[context]
+			a -= arithQeShifted[cx.state]
+			var bVal int
+			if a <= cLimit {
+				bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+			} else {
+				bVal = int(cx.state & 1)
+			}
+			outBits = (outBits << 1) | uint64(bVal)
+			context = (context<<1)&0xf7ee | uint32(w2>>63)<<11 | uint32(bVal)
+			w1 <<= 1
+			w2 <<= 1
+		}
+		outAligned := outBits << outShift
+		storeBigEndianBytes(img.row(h), img.stride, outAligned)
+		r2Bits = r1Bits
+		r1Bits = outAligned
+	}
+	decoder.a = a
 	return JBig2SegmentParseComplete
 }
 
@@ -115,20 +304,66 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 	if g.loopIndex < g.GBH && complete && (g.TPGDON || (g.GBW > 0 && !hasSkip)) {
 		return JBig2SegmentError
 	}
-	var at [24]int8
-	copy(at[:8], g.GBAT[:])
-	copy(at[8:], g.GBATEXT[:])
+	var atX, atY [12]int32
+	for i := 0; i < 4; i++ {
+		atX[i] = int32(g.GBAT[2*i])
+		atY[i] = int32(g.GBAT[2*i+1])
+	}
+	for i := 0; i < 8; i++ {
+		atX[4+i] = int32(g.GBATEXT[2*i])
+		atY[4+i] = int32(g.GBATEXT[2*i+1])
+	}
 	shifts := [12]uint{1, 13, 9, 14, 12, 5, 2, 3, 11, 4, 15, 10}
+	type extWinAT struct {
+		idx   int
+		dx    int32
+		shift uint
+	}
+	type extSameAT struct {
+		dist  uint
+		shift uint
+	}
+	canWindow := true
+	var winATs [12]extWinAT
+	var sameATs [12]extSameAT
+	winATCount := 0
+	sameATCount := 0
+	for i := 0; i < 12; i++ {
+		if atY[i] > 0 || (atY[i] == 0 && atX[i] >= 0) {
+			canWindow = false
+			break
+		}
+		if atY[i] == 0 && atX[i] >= -7 {
+			sameATs[sameATCount] = extSameAT{dist: uint(-atX[i] - 1), shift: shifts[i]}
+			sameATCount++
+		} else {
+			winATs[winATCount] = extWinAT{idx: i, dx: atX[i], shift: shifts[i]}
+			winATCount++
+		}
+	}
+	a, cLimit := decoder.a, decoder.cLimit
+	gbw := int32(g.GBW)
+	width := img.width
+	stride := img.stride
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
+				decoder.a = a
 				g.err = err
 				return JBig2SegmentError
 			}
 		}
 		h := int32(g.loopIndex)
 		if g.TPGDON {
-			if decoder.Decode(&gbContexts[0x9b25]) != 0 {
+			cx := &gbContexts[0x9b25]
+			a -= arithQeShifted[cx.state]
+			var bit int
+			if a <= cLimit {
+				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+			} else {
+				bit = int(cx.state & 1)
+			}
+			if bit != 0 {
 				g.ltp ^= 1
 			}
 		}
@@ -136,25 +371,181 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 			img.CopyLine(h, h-1)
 			continue
 		}
-		for w := int32(0); w < int32(g.GBW); w++ {
-			if hasSkip && g.SKIP.GetPixel(w, h) != 0 {
+		row := img.row(h)
+		row1 := img.row(h - 1)
+		var skipRow []byte
+		var skipWidth int32
+		if hasSkip {
+			skipRow = g.SKIP.row(h)
+			skipWidth = g.SKIP.width
+		}
+		var atRows [12][]byte
+		for i := 0; i < 12; i++ {
+			atRows[i] = img.row(h + atY[i])
+		}
+		baseCtx := getPixelFromRow(row1, 1, width)<<6 | getPixelFromRow(row1, 0, width)<<7
+		var curHist uint16
+		safeStart := int32(0)
+		safeEnd := int32(0)
+		var activeWinATs [12]extWinAT
+		activeWinCount := 0
+		if canWindow {
+			safeEnd = gbw &^ 7
+			if row1 != nil {
+				safeStart, safeEnd = clampWindowRange(safeStart, safeEnd, 2, width, stride)
+			}
+			for k := 0; k < winATCount; k++ {
+				item := winATs[k]
+				if atRows[item.idx] != nil {
+					activeWinATs[activeWinCount] = item
+					activeWinCount++
+					safeStart, safeEnd = clampWindowRange(safeStart, safeEnd, item.dx, width, stride)
+				}
+			}
+			if skipRow != nil {
+				safeEnd = min(safeEnd, skipWidth&^7)
+			}
+			if safeStart >= safeEnd {
+				safeStart = gbw
+				safeEnd = gbw
+			}
+		} else {
+			safeStart = gbw
+			safeEnd = gbw
+		}
+		w := int32(0)
+		for ; w < safeStart; w++ {
+			bVal := 0
+			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
+				if complete {
+					decoder.a = a
+					return JBig2SegmentError
+				}
+				context := baseCtx
+				for i := 0; i < 12; i++ {
+					context |= getPixelFromRow(atRows[i], w+atX[i], width) << shifts[i]
+				}
+				cx := &gbContexts[context]
+				a -= arithQeShifted[cx.state]
+				if a <= cLimit {
+					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+				} else {
+					bVal = int(cx.state & 1)
+				}
+			}
+			if bVal != 0 {
+				setPixelInRow(row, w)
+			}
+			curHist = (curHist << 1) | uint16(bVal)
+			baseCtx = (baseCtx<<1)&0x0180 | getPixelFromRow(row1, w+2, width)<<6 | uint32(bVal)
+		}
+		var atWins [12]uint16
+		for w < safeEnd {
+			index := w >> 3
+			var skipByte byte
+			if skipRow != nil {
+				skipByte = skipRow[index]
+			}
+			var win1 uint16
+			if row1 != nil {
+				win1 = loadRowWindow(row1, w+2)
+			}
+			if skipByte == 0xff {
+				curHist <<= 8
+				baseCtx = (uint32(win1>>8) & 0x07) << 6
+				w += 8
 				continue
 			}
 			if complete {
+				decoder.a = a
 				return JBig2SegmentError
 			}
-			context := uint32(img.GetPixel(w-1, h))
-			context |= uint32(img.GetPixel(w+1, h-1)) << 6
-			context |= uint32(img.GetPixel(w, h-1)) << 7
-			context |= uint32(img.GetPixel(w-1, h-1)) << 8
-			for i, shift := range shifts {
-				context |= uint32(img.GetPixel(w+int32(at[2*i]), h+int32(at[2*i+1]))) << shift
+			for k := 0; k < activeWinCount; k++ {
+				item := activeWinATs[k]
+				atWins[k] = loadRowWindow(atRows[item.idx], w+item.dx)
 			}
-			if decoder.Decode(&gbContexts[context]) != 0 {
-				img.SetPixel(w, h, 1)
+			var outByte byte
+			if skipByte == 0 {
+				for range 8 {
+					context := baseCtx
+					for k := 0; k < activeWinCount; k++ {
+						context |= uint32(atWins[k]>>15) << activeWinATs[k].shift
+						atWins[k] <<= 1
+					}
+					for k := 0; k < sameATCount; k++ {
+						context |= uint32((curHist>>sameATs[k].dist)&1) << sameATs[k].shift
+					}
+					cx := &gbContexts[context]
+					a -= arithQeShifted[cx.state]
+					var bVal int
+					if a <= cLimit {
+						bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+					} else {
+						bVal = int(cx.state & 1)
+					}
+					outByte = (outByte << 1) | byte(bVal)
+					curHist = (curHist << 1) | uint16(bVal)
+					baseCtx = (baseCtx<<1)&0x0180 | uint32(win1>>15)<<6 | uint32(bVal)
+					win1 <<= 1
+				}
+			} else {
+				for range 8 {
+					bVal := 0
+					if skipByte&0x80 == 0 {
+						context := baseCtx
+						for k := 0; k < activeWinCount; k++ {
+							context |= uint32(atWins[k]>>15) << activeWinATs[k].shift
+						}
+						for k := 0; k < sameATCount; k++ {
+							context |= uint32((curHist>>sameATs[k].dist)&1) << sameATs[k].shift
+						}
+						cx := &gbContexts[context]
+						a -= arithQeShifted[cx.state]
+						if a <= cLimit {
+							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+						} else {
+							bVal = int(cx.state & 1)
+						}
+					}
+					for k := 0; k < activeWinCount; k++ {
+						atWins[k] <<= 1
+					}
+					outByte = (outByte << 1) | byte(bVal)
+					curHist = (curHist << 1) | uint16(bVal)
+					baseCtx = (baseCtx<<1)&0x0180 | uint32(win1>>15)<<6 | uint32(bVal)
+					win1 <<= 1
+					skipByte <<= 1
+				}
 			}
+			row[index] = outByte
+			w += 8
+		}
+		for ; w < gbw; w++ {
+			bVal := 0
+			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
+				if complete {
+					decoder.a = a
+					return JBig2SegmentError
+				}
+				context := baseCtx
+				for i := 0; i < 12; i++ {
+					context |= getPixelFromRow(atRows[i], w+atX[i], width) << shifts[i]
+				}
+				cx := &gbContexts[context]
+				a -= arithQeShifted[cx.state]
+				if a <= cLimit {
+					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+				} else {
+					bVal = int(cx.state & 1)
+				}
+			}
+			if bVal != 0 {
+				setPixelInRow(row, w)
+			}
+			baseCtx = (baseCtx<<1)&0x0180 | getPixelFromRow(row1, w+2, width)<<6 | uint32(bVal)
 		}
 	}
+	decoder.a = a
 	return JBig2SegmentParseComplete
 }
 
@@ -162,7 +553,296 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 // 入参: state 解码状态
 // 返回: JBig2SegmentState 状态
 func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2SegmentState {
-	return g.decodeTemplateUnopt(state, 0)
+	img := *state.Image
+	gbContexts := state.GbContexts
+	decoder := state.ArithDecoder
+	hasSkip := g.USESKIP && g.SKIP != nil
+	complete := decoder.IsComplete()
+	if g.loopIndex < g.GBH && complete && (g.TPGDON || (g.GBW > 0 && !hasSkip)) {
+		return JBig2SegmentError
+	}
+	ax0, ay0 := int32(g.GBAT[0]), int32(g.GBAT[1])
+	ax1, ay1 := int32(g.GBAT[2]), int32(g.GBAT[3])
+	ax2, ay2 := int32(g.GBAT[4]), int32(g.GBAT[5])
+	ax3, ay3 := int32(g.GBAT[6]), int32(g.GBAT[7])
+	canWindow := !(ay0 > 0 || (ay0 == 0 && ax0 >= 0) ||
+		ay1 > 0 || (ay1 == 0 && ax1 >= 0) ||
+		ay2 > 0 || (ay2 == 0 && ax2 >= 0) ||
+		ay3 > 0 || (ay3 == 0 && ax3 >= 0))
+	same0 := ay0 == 0 && ax0 >= -7 && ax0 <= -1
+	same1 := ay1 == 0 && ax1 >= -7 && ax1 <= -1
+	same2 := ay2 == 0 && ax2 >= -7 && ax2 <= -1
+	same3 := ay3 == 0 && ax3 >= -7 && ax3 <= -1
+	dist0 := uint(-ax0 - 1)
+	dist1 := uint(-ax1 - 1)
+	dist2 := uint(-ax2 - 1)
+	dist3 := uint(-ax3 - 1)
+	a, cLimit := decoder.a, decoder.cLimit
+	gbw := int32(g.GBW)
+	width := img.width
+	stride := img.stride
+	for ; g.loopIndex < g.GBH; g.loopIndex++ {
+		if g.loopIndex&63 == 0 {
+			if err := checkContext(g.ctx); err != nil {
+				decoder.a = a
+				g.err = err
+				return JBig2SegmentError
+			}
+		}
+		h := int32(g.loopIndex)
+		if g.TPGDON {
+			cx := &gbContexts[0x9b25]
+			a -= arithQeShifted[cx.state]
+			var bit int
+			if a <= cLimit {
+				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+			} else {
+				bit = int(cx.state & 1)
+			}
+			if bit != 0 {
+				g.ltp ^= 1
+			}
+		}
+		if g.ltp == 1 {
+			img.CopyLine(h, h-1)
+			continue
+		}
+		row := img.row(h)
+		row1 := img.row(h - 1)
+		row2 := img.row(h - 2)
+		at0Row := img.row(h + ay0)
+		at1Row := img.row(h + ay1)
+		at2Row := img.row(h + ay2)
+		at3Row := img.row(h + ay3)
+		var skipRow []byte
+		var skipWidth int32
+		if hasSkip {
+			skipRow = g.SKIP.row(h)
+			skipWidth = g.SKIP.width
+		}
+		line1 := getPixelFromRow(row2, 1, width) | getPixelFromRow(row2, 0, width)<<1
+		line2 := getPixelFromRow(row1, 2, width) | getPixelFromRow(row1, 1, width)<<1 | getPixelFromRow(row1, 0, width)<<2
+		baseCtx := line1<<12 | line2<<5
+		var curHist uint16
+		safeStart := int32(0)
+		safeEnd := int32(0)
+		if canWindow {
+			safeEnd = gbw &^ 7
+			if row2 != nil {
+				safeStart, safeEnd = clampWindowRange(safeStart, safeEnd, 2, width, stride)
+			}
+			if row1 != nil {
+				safeStart, safeEnd = clampWindowRange(safeStart, safeEnd, 3, width, stride)
+			}
+			if !same0 && at0Row != nil {
+				safeStart, safeEnd = clampWindowRange(safeStart, safeEnd, ax0, width, stride)
+			}
+			if !same1 && at1Row != nil {
+				safeStart, safeEnd = clampWindowRange(safeStart, safeEnd, ax1, width, stride)
+			}
+			if !same2 && at2Row != nil {
+				safeStart, safeEnd = clampWindowRange(safeStart, safeEnd, ax2, width, stride)
+			}
+			if !same3 && at3Row != nil {
+				safeStart, safeEnd = clampWindowRange(safeStart, safeEnd, ax3, width, stride)
+			}
+			if skipRow != nil {
+				safeEnd = min(safeEnd, skipWidth&^7)
+			}
+			if safeStart >= safeEnd {
+				safeStart = gbw
+				safeEnd = gbw
+			}
+		} else {
+			safeStart = gbw
+			safeEnd = gbw
+		}
+		w := int32(0)
+		for ; w < safeStart; w++ {
+			bVal := 0
+			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
+				if complete {
+					decoder.a = a
+					return JBig2SegmentError
+				}
+				context := baseCtx |
+					getPixelFromRow(at0Row, w+ax0, width)<<4 |
+					getPixelFromRow(at1Row, w+ax1, width)<<10 |
+					getPixelFromRow(at2Row, w+ax2, width)<<11 |
+					getPixelFromRow(at3Row, w+ax3, width)<<15
+				cx := &gbContexts[context]
+				a -= arithQeShifted[cx.state]
+				if a <= cLimit {
+					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+				} else {
+					bVal = int(cx.state & 1)
+				}
+			}
+			if bVal != 0 {
+				setPixelInRow(row, w)
+			}
+			curHist = (curHist << 1) | uint16(bVal)
+			baseCtx = (baseCtx<<1)&0x63ce | getPixelFromRow(row2, w+2, width)<<12 | getPixelFromRow(row1, w+3, width)<<5 | uint32(bVal)
+		}
+		for w < safeEnd {
+			index := w >> 3
+			var skipByte byte
+			if skipRow != nil {
+				skipByte = skipRow[index]
+			}
+			var win1, win2 uint16
+			if row1 != nil {
+				win1 = loadRowWindow(row1, w+3)
+			}
+			if row2 != nil {
+				win2 = loadRowWindow(row2, w+2)
+			}
+			if skipByte == 0xff {
+				curHist <<= 8
+				baseCtx = (uint32(win2>>8)&0x07)<<12 | (uint32(win1>>8)&0x1f)<<5
+				w += 8
+				continue
+			}
+			if complete {
+				decoder.a = a
+				return JBig2SegmentError
+			}
+			var atW0, atW1, atW2, atW3 uint16
+			if !same0 && at0Row != nil {
+				atW0 = loadRowWindow(at0Row, w+ax0)
+			}
+			if !same1 && at1Row != nil {
+				atW1 = loadRowWindow(at1Row, w+ax1)
+			}
+			if !same2 && at2Row != nil {
+				atW2 = loadRowWindow(at2Row, w+ax2)
+			}
+			if !same3 && at3Row != nil {
+				atW3 = loadRowWindow(at3Row, w+ax3)
+			}
+			var outByte byte
+			if skipByte == 0 && !same1 && !same2 && !same3 {
+				if same0 {
+					for range 8 {
+						context := baseCtx | uint32((curHist>>dist0)&1)<<4 |
+							uint32(atW1>>15)<<10 | uint32(atW2>>15)<<11 | uint32(atW3>>15)<<15
+						cx := &gbContexts[context]
+						a -= arithQeShifted[cx.state]
+						var bVal int
+						if a <= cLimit {
+							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+						} else {
+							bVal = int(cx.state & 1)
+						}
+						outByte = (outByte << 1) | byte(bVal)
+						curHist = (curHist << 1) | uint16(bVal)
+						baseCtx = (baseCtx<<1)&0x63ce | uint32(win2>>15)<<12 | uint32(win1>>15)<<5 | uint32(bVal)
+						win1 <<= 1
+						win2 <<= 1
+						atW1 <<= 1
+						atW2 <<= 1
+						atW3 <<= 1
+					}
+				} else {
+					for range 8 {
+						context := baseCtx | uint32(atW0>>15)<<4 |
+							uint32(atW1>>15)<<10 | uint32(atW2>>15)<<11 | uint32(atW3>>15)<<15
+						cx := &gbContexts[context]
+						a -= arithQeShifted[cx.state]
+						var bVal int
+						if a <= cLimit {
+							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+						} else {
+							bVal = int(cx.state & 1)
+						}
+						outByte = (outByte << 1) | byte(bVal)
+						curHist = (curHist << 1) | uint16(bVal)
+						baseCtx = (baseCtx<<1)&0x63ce | uint32(win2>>15)<<12 | uint32(win1>>15)<<5 | uint32(bVal)
+						win1 <<= 1
+						win2 <<= 1
+						atW0 <<= 1
+						atW1 <<= 1
+						atW2 <<= 1
+						atW3 <<= 1
+					}
+				}
+			} else {
+				for range 8 {
+					bVal := 0
+					if skipByte&0x80 == 0 {
+						var b0, b1, b2, b3 uint32
+						if same0 {
+							b0 = uint32((curHist >> dist0) & 1)
+						} else {
+							b0 = uint32(atW0 >> 15)
+						}
+						if same1 {
+							b1 = uint32((curHist >> dist1) & 1)
+						} else {
+							b1 = uint32(atW1 >> 15)
+						}
+						if same2 {
+							b2 = uint32((curHist >> dist2) & 1)
+						} else {
+							b2 = uint32(atW2 >> 15)
+						}
+						if same3 {
+							b3 = uint32((curHist >> dist3) & 1)
+						} else {
+							b3 = uint32(atW3 >> 15)
+						}
+						context := baseCtx | b0<<4 | b1<<10 | b2<<11 | b3<<15
+						cx := &gbContexts[context]
+						a -= arithQeShifted[cx.state]
+						if a <= cLimit {
+							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+						} else {
+							bVal = int(cx.state & 1)
+						}
+					}
+					outByte = (outByte << 1) | byte(bVal)
+					curHist = (curHist << 1) | uint16(bVal)
+					baseCtx = (baseCtx<<1)&0x63ce | uint32(win2>>15)<<12 | uint32(win1>>15)<<5 | uint32(bVal)
+					win1 <<= 1
+					win2 <<= 1
+					atW0 <<= 1
+					atW1 <<= 1
+					atW2 <<= 1
+					atW3 <<= 1
+					skipByte <<= 1
+				}
+			}
+			row[index] = outByte
+			w += 8
+		}
+		for ; w < gbw; w++ {
+			bVal := 0
+			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
+				if complete {
+					decoder.a = a
+					return JBig2SegmentError
+				}
+				context := baseCtx |
+					getPixelFromRow(at0Row, w+ax0, width)<<4 |
+					getPixelFromRow(at1Row, w+ax1, width)<<10 |
+					getPixelFromRow(at2Row, w+ax2, width)<<11 |
+					getPixelFromRow(at3Row, w+ax3, width)<<15
+				cx := &gbContexts[context]
+				a -= arithQeShifted[cx.state]
+				if a <= cLimit {
+					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+				} else {
+					bVal = int(cx.state & 1)
+				}
+			}
+			if bVal != 0 {
+				setPixelInRow(row, w)
+			}
+			baseCtx = (baseCtx<<1)&0x63ce | getPixelFromRow(row2, w+2, width)<<12 | getPixelFromRow(row1, w+3, width)<<5 | uint32(bVal)
+		}
+	}
+	decoder.a = a
+	return JBig2SegmentParseComplete
 }
 
 // decodeTemplate1Opt3 使用固定自适应像素位置解码模板1
@@ -177,16 +857,27 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 	if g.loopIndex < g.GBH && complete && (g.TPGDON || (g.GBW > 0 && !hasSkip)) {
 		return JBig2SegmentError
 	}
+	a, cLimit := decoder.a, decoder.cLimit
+	gbw := int32(g.GBW)
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
+				decoder.a = a
 				g.err = err
 				return JBig2SegmentError
 			}
 		}
 		h := int32(g.loopIndex)
 		if g.TPGDON {
-			if decoder.Decode(&gbContexts[0x0795]) != 0 {
+			cx := &gbContexts[0x0795]
+			a -= arithQeShifted[cx.state]
+			var bit int
+			if a <= cLimit {
+				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+			} else {
+				bit = int(cx.state & 1)
+			}
+			if bit != 0 {
 				g.ltp ^= 1
 			}
 		}
@@ -197,6 +888,12 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 		row2 := img.row(h - 2)
 		row1 := img.row(h - 1)
 		row := img.row(h)
+		var skipRow []byte
+		var skipWidth int32
+		if hasSkip {
+			skipRow = g.SKIP.row(h)
+			skipWidth = g.SKIP.width
+		}
 		line1 := getPixelFromRow(row2, 2, img.width)
 		line1 |= getPixelFromRow(row2, 1, img.width) << 1
 		line1 |= getPixelFromRow(row2, 0, img.width) << 2
@@ -204,35 +901,114 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 		line2 |= getPixelFromRow(row1, 1, img.width) << 1
 		line2 |= getPixelFromRow(row1, 0, img.width) << 2
 		context := line2<<4 | line1<<9
-		interiorEnd := min(int32(g.GBW), img.width-3) &^ 7
-		if row1 == nil || row2 == nil || hasSkip {
+		interiorEnd := min(gbw, img.width-3) &^ 7
+		if row1 == nil || row2 == nil {
 			interiorEnd = 0
+		} else if skipRow != nil {
+			interiorEnd = min(interiorEnd, skipWidth&^7)
 		}
 		w := int32(0)
-		for w < interiorEnd {
-			index := w >> 3
-			window1 := (uint16(row1[index])<<8 | uint16(row1[index+1])) << 3
-			window2 := (uint16(row2[index])<<8 | uint16(row2[index+1])) << 3
-			var outByte byte
-			for range 8 {
-				context |= uint32(window1>>15) << 3
-				bVal := decoder.Decode(&gbContexts[context])
-				outByte = (outByte << 1) | byte(bVal)
-				context = (context<<1)&0x1df6 | uint32(window2>>15)<<9 | uint32(bVal)
-				window1 <<= 1
-				window2 <<= 1
+		if skipRow == nil {
+			if complete && interiorEnd > 0 {
+				decoder.a = a
+				return JBig2SegmentError
 			}
-			row[index] = outByte
-			w += 8
-		}
-		for ; w < int32(g.GBW); w++ {
-			bVal := 0
-			context |= getPixelFromRow(row1, w+3, img.width) << 3
-			if !hasSkip || g.SKIP.GetPixel(w, h) == 0 {
+			for w < interiorEnd {
+				index := w >> 3
+				window1 := (uint16(row1[index])<<8 | uint16(row1[index+1])) << 3
+				window2 := (uint16(row2[index])<<8 | uint16(row2[index+1])) << 3
+				var outByte byte
+				for range 8 {
+					context |= uint32(window1>>15) << 3
+					cx := &gbContexts[context]
+					a -= arithQeShifted[cx.state]
+					var bVal int
+					if a <= cLimit {
+						bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+					} else {
+						bVal = int(cx.state & 1)
+					}
+					outByte = (outByte << 1) | byte(bVal)
+					context = (context<<1)&0x1df6 | uint32(window2>>15)<<9 | uint32(bVal)
+					window1 <<= 1
+					window2 <<= 1
+				}
+				row[index] = outByte
+				w += 8
+			}
+		} else {
+			for w < interiorEnd {
+				index := w >> 3
+				skipByte := skipRow[index]
+				if skipByte == 0xff {
+					pair1 := uint32(row1[index])<<8 | uint32(row1[index+1])
+					pair2 := uint32(row2[index])<<8 | uint32(row2[index+1])
+					context = ((pair1 >> 1) & 0x01f0) | ((pair2 << 4) & 0x1e00)
+					w += 8
+					continue
+				}
 				if complete {
+					decoder.a = a
 					return JBig2SegmentError
 				}
-				bVal = decoder.Decode(&gbContexts[context])
+				window1 := (uint16(row1[index])<<8 | uint16(row1[index+1])) << 3
+				window2 := (uint16(row2[index])<<8 | uint16(row2[index+1])) << 3
+				var outByte byte
+				if skipByte == 0 {
+					for range 8 {
+						context |= uint32(window1>>15) << 3
+						cx := &gbContexts[context]
+						a -= arithQeShifted[cx.state]
+						var bVal int
+						if a <= cLimit {
+							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+						} else {
+							bVal = int(cx.state & 1)
+						}
+						outByte = (outByte << 1) | byte(bVal)
+						context = (context<<1)&0x1df6 | uint32(window2>>15)<<9 | uint32(bVal)
+						window1 <<= 1
+						window2 <<= 1
+					}
+				} else {
+					for range 8 {
+						context |= uint32(window1>>15) << 3
+						bVal := 0
+						if skipByte&0x80 == 0 {
+							cx := &gbContexts[context]
+							a -= arithQeShifted[cx.state]
+							if a <= cLimit {
+								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							} else {
+								bVal = int(cx.state & 1)
+							}
+						}
+						outByte = (outByte << 1) | byte(bVal)
+						context = (context<<1)&0x1df6 | uint32(window2>>15)<<9 | uint32(bVal)
+						window1 <<= 1
+						window2 <<= 1
+						skipByte <<= 1
+					}
+				}
+				row[index] = outByte
+				w += 8
+			}
+		}
+		for ; w < gbw; w++ {
+			bVal := 0
+			context |= getPixelFromRow(row1, w+3, img.width) << 3
+			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
+				if complete {
+					decoder.a = a
+					return JBig2SegmentError
+				}
+				cx := &gbContexts[context]
+				a -= arithQeShifted[cx.state]
+				if a <= cLimit {
+					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+				} else {
+					bVal = int(cx.state & 1)
+				}
 			}
 			if bVal != 0 {
 				setPixelInRow(row, w)
@@ -240,6 +1016,7 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 			context = (context<<1)&0x1df6 | getPixelFromRow(row2, w+3, img.width)<<9 | uint32(bVal)
 		}
 	}
+	decoder.a = a
 	return JBig2SegmentParseComplete
 }
 
@@ -262,16 +1039,27 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 	if g.loopIndex < g.GBH && complete && (g.TPGDON || (g.GBW > 0 && !hasSkip)) {
 		return JBig2SegmentError
 	}
+	a, cLimit := decoder.a, decoder.cLimit
+	gbw := int32(g.GBW)
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
+				decoder.a = a
 				g.err = err
 				return JBig2SegmentError
 			}
 		}
 		h := int32(g.loopIndex)
 		if g.TPGDON {
-			if decoder.Decode(&gbContexts[0x00e5]) != 0 {
+			cx := &gbContexts[0x00e5]
+			a -= arithQeShifted[cx.state]
+			var bit int
+			if a <= cLimit {
+				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+			} else {
+				bit = int(cx.state & 1)
+			}
+			if bit != 0 {
 				g.ltp ^= 1
 			}
 		}
@@ -282,40 +1070,125 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 		row2 := img.row(h - 2)
 		row1 := img.row(h - 1)
 		row := img.row(h)
+		var skipRow []byte
+		var skipWidth int32
+		if hasSkip {
+			skipRow = g.SKIP.row(h)
+			skipWidth = g.SKIP.width
+		}
 		line1 := getPixelFromRow(row2, 1, img.width)
 		line1 |= getPixelFromRow(row2, 0, img.width) << 1
 		line2 := getPixelFromRow(row1, 1, img.width)
 		line2 |= getPixelFromRow(row1, 0, img.width) << 1
 		context := line2<<3 | line1<<7
-		interiorEnd := min(int32(g.GBW), img.width-2) &^ 7
-		if row1 == nil || row2 == nil || hasSkip {
+		interiorEnd := min(gbw, img.width-2) &^ 7
+		if row1 == nil || row2 == nil {
 			interiorEnd = 0
+		} else if skipRow != nil {
+			interiorEnd = min(interiorEnd, skipWidth&^7)
 		}
 		w := int32(0)
-		for w < interiorEnd {
-			index := w >> 3
-			window1 := (uint16(row1[index])<<8 | uint16(row1[index+1])) << 2
-			window2 := (uint16(row2[index])<<8 | uint16(row2[index+1])) << 2
-			var outByte byte
-			for range 8 {
-				context |= uint32(window1>>15) << 2
-				bVal := decoder.Decode(&gbContexts[context])
-				outByte = (outByte << 1) | byte(bVal)
-				context = (context<<1)&0x037a | uint32(window2>>15)<<7 | uint32(bVal)
-				window1 <<= 1
-				window2 <<= 1
+		if skipRow == nil {
+			if complete && interiorEnd > 0 {
+				decoder.a = a
+				return JBig2SegmentError
 			}
-			row[index] = outByte
-			w += 8
-		}
-		for ; w < int32(g.GBW); w++ {
-			bVal := 0
-			context |= getPixelFromRow(row1, w+2, img.width) << 2
-			if !hasSkip || g.SKIP.GetPixel(w, h) == 0 {
+			for w < interiorEnd {
+				index := w >> 3
+				window1 := (uint16(row1[index])<<8 | uint16(row1[index+1])) << 2
+				window2 := (uint16(row2[index])<<8 | uint16(row2[index+1])) << 2
+				var outByte byte
+				for range 8 {
+					context |= uint32(window1>>15) << 2
+					cx := &gbContexts[context]
+					a -= arithQeShifted[cx.state]
+					var bVal int
+					if a <= cLimit {
+						bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+					} else {
+						bVal = int(cx.state & 1)
+					}
+					outByte = (outByte << 1) | byte(bVal)
+					context = (context<<1)&0x037a | uint32(window2>>15)<<7 | uint32(bVal)
+					window1 <<= 1
+					window2 <<= 1
+				}
+				row[index] = outByte
+				w += 8
+			}
+		} else {
+			for w < interiorEnd {
+				index := w >> 3
+				skipByte := skipRow[index]
+				if skipByte == 0xff {
+					pair1 := uint32(row1[index])<<8 | uint32(row1[index+1])
+					pair2 := uint32(row2[index])<<8 | uint32(row2[index+1])
+					context = ((pair1 >> 3) & 0x0078) | ((pair2 << 1) & 0x0380)
+					w += 8
+					continue
+				}
 				if complete {
+					decoder.a = a
 					return JBig2SegmentError
 				}
-				bVal = decoder.Decode(&gbContexts[context])
+				window1 := (uint16(row1[index])<<8 | uint16(row1[index+1])) << 2
+				window2 := (uint16(row2[index])<<8 | uint16(row2[index+1])) << 2
+				var outByte byte
+				if skipByte == 0 {
+					for range 8 {
+						context |= uint32(window1>>15) << 2
+						cx := &gbContexts[context]
+						a -= arithQeShifted[cx.state]
+						var bVal int
+						if a <= cLimit {
+							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+						} else {
+							bVal = int(cx.state & 1)
+						}
+						outByte = (outByte << 1) | byte(bVal)
+						context = (context<<1)&0x037a | uint32(window2>>15)<<7 | uint32(bVal)
+						window1 <<= 1
+						window2 <<= 1
+					}
+				} else {
+					for range 8 {
+						context |= uint32(window1>>15) << 2
+						bVal := 0
+						if skipByte&0x80 == 0 {
+							cx := &gbContexts[context]
+							a -= arithQeShifted[cx.state]
+							if a <= cLimit {
+								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							} else {
+								bVal = int(cx.state & 1)
+							}
+						}
+						outByte = (outByte << 1) | byte(bVal)
+						context = (context<<1)&0x037a | uint32(window2>>15)<<7 | uint32(bVal)
+						window1 <<= 1
+						window2 <<= 1
+						skipByte <<= 1
+					}
+				}
+				row[index] = outByte
+				w += 8
+			}
+		}
+		for ; w < gbw; w++ {
+			bVal := 0
+			context |= getPixelFromRow(row1, w+2, img.width) << 2
+			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
+				if complete {
+					decoder.a = a
+					return JBig2SegmentError
+				}
+				cx := &gbContexts[context]
+				a -= arithQeShifted[cx.state]
+				if a <= cLimit {
+					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+				} else {
+					bVal = int(cx.state & 1)
+				}
 			}
 			if bVal != 0 {
 				setPixelInRow(row, w)
@@ -323,6 +1196,7 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 			context = (context<<1)&0x037a | getPixelFromRow(row2, w+2, img.width)<<7 | uint32(bVal)
 		}
 	}
+	decoder.a = a
 	return JBig2SegmentParseComplete
 }
 
@@ -338,16 +1212,27 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 	if g.loopIndex < g.GBH && complete && (g.TPGDON || (g.GBW > 0 && !hasSkip)) {
 		return JBig2SegmentError
 	}
+	a, cLimit := decoder.a, decoder.cLimit
+	gbw := int32(g.GBW)
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
+				decoder.a = a
 				g.err = err
 				return JBig2SegmentError
 			}
 		}
 		h := int32(g.loopIndex)
 		if g.TPGDON {
-			if decoder.Decode(&gbContexts[0x0195]) != 0 {
+			cx := &gbContexts[0x0195]
+			a -= arithQeShifted[cx.state]
+			var bit int
+			if a <= cLimit {
+				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+			} else {
+				bit = int(cx.state & 1)
+			}
+			if bit != 0 {
 				g.ltp ^= 1
 			}
 		}
@@ -357,35 +1242,116 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 		}
 		previousRow := img.row(h - 1)
 		row := img.row(h)
+		var skipRow []byte
+		var skipWidth int32
+		if hasSkip {
+			skipRow = g.SKIP.row(h)
+			skipWidth = g.SKIP.width
+		}
 		context := getPixelFromRow(previousRow, 1, img.width) << 5
 		context |= getPixelFromRow(previousRow, 0, img.width) << 6
-		interiorEnd := min(int32(g.GBW), img.width-2) &^ 7
-		if previousRow == nil || hasSkip {
+		interiorEnd := min(gbw, img.width-2) &^ 7
+		if previousRow == nil {
 			interiorEnd = 0
+		} else if skipRow != nil {
+			interiorEnd = min(interiorEnd, skipWidth&^7)
 		}
 		w := int32(0)
-		for w < interiorEnd {
-			index := w >> 3
-			window1 := (uint16(previousRow[index])<<8 | uint16(previousRow[index+1])) << 2
-			var outByte byte
-			for range 8 {
-				context |= uint32(window1>>15) << 4
-				bVal := decoder.Decode(&gbContexts[context])
-				outByte = (outByte << 1) | byte(bVal)
-				context = (context<<1)&0x03ee | uint32(bVal)
-				window1 <<= 1
+		if skipRow == nil {
+			if complete && interiorEnd > 0 {
+				decoder.a = a
+				return JBig2SegmentError
 			}
-			row[index] = outByte
-			w += 8
-		}
-		for ; w < int32(g.GBW); w++ {
-			bVal := 0
-			context |= getPixelFromRow(previousRow, w+2, img.width) << 4
-			if !hasSkip || g.SKIP.GetPixel(w, h) == 0 {
+			for w < interiorEnd {
+				index := w >> 3
+				window1 := (uint16(previousRow[index])<<8 | uint16(previousRow[index+1])) << 2
+				var outByte byte
+				for range 8 {
+					context |= uint32(window1>>15) << 4
+					cx := &gbContexts[context]
+					a -= arithQeShifted[cx.state]
+					var bVal int
+					if a <= cLimit {
+						bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+					} else {
+						bVal = int(cx.state & 1)
+					}
+					outByte = (outByte << 1) | byte(bVal)
+					context = (context<<1)&0x03ee | uint32(bVal)
+					window1 <<= 1
+				}
+				row[index] = outByte
+				w += 8
+			}
+		} else {
+			for w < interiorEnd {
+				index := w >> 3
+				skipByte := skipRow[index]
+				if skipByte == 0xff {
+					pair1 := uint32(previousRow[index])<<8 | uint32(previousRow[index+1])
+					context = (pair1 >> 1) & 0x03e0
+					w += 8
+					continue
+				}
 				if complete {
+					decoder.a = a
 					return JBig2SegmentError
 				}
-				bVal = decoder.Decode(&gbContexts[context])
+				window1 := (uint16(previousRow[index])<<8 | uint16(previousRow[index+1])) << 2
+				var outByte byte
+				if skipByte == 0 {
+					for range 8 {
+						context |= uint32(window1>>15) << 4
+						cx := &gbContexts[context]
+						a -= arithQeShifted[cx.state]
+						var bVal int
+						if a <= cLimit {
+							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+						} else {
+							bVal = int(cx.state & 1)
+						}
+						outByte = (outByte << 1) | byte(bVal)
+						context = (context<<1)&0x03ee | uint32(bVal)
+						window1 <<= 1
+					}
+				} else {
+					for range 8 {
+						context |= uint32(window1>>15) << 4
+						bVal := 0
+						if skipByte&0x80 == 0 {
+							cx := &gbContexts[context]
+							a -= arithQeShifted[cx.state]
+							if a <= cLimit {
+								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							} else {
+								bVal = int(cx.state & 1)
+							}
+						}
+						outByte = (outByte << 1) | byte(bVal)
+						context = (context<<1)&0x03ee | uint32(bVal)
+						window1 <<= 1
+						skipByte <<= 1
+					}
+				}
+				row[index] = outByte
+				w += 8
+			}
+		}
+		for ; w < gbw; w++ {
+			bVal := 0
+			context |= getPixelFromRow(previousRow, w+2, img.width) << 4
+			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
+				if complete {
+					decoder.a = a
+					return JBig2SegmentError
+				}
+				cx := &gbContexts[context]
+				a -= arithQeShifted[cx.state]
+				if a <= cLimit {
+					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+				} else {
+					bVal = int(cx.state & 1)
+				}
 			}
 			if bVal != 0 {
 				setPixelInRow(row, w)
@@ -393,13 +1359,17 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 			context = (context<<1)&0x03ee | uint32(bVal)
 		}
 	}
+	decoder.a = a
 	return JBig2SegmentParseComplete
 }
 
-// decodeTemplateUnopt 按模板及自适应像素位置逐像素解码
+// decodeTemplateUnopt 按模板及自适应像素位置解码模板0至2
 // 入参: state 解码状态, opt 模板编号
 // 返回: JBig2SegmentState 状态
 func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt int) JBig2SegmentState {
+	if opt == 0 {
+		return g.decodeTemplate0Unopt(state)
+	}
 	img := *state.Image
 	gbContexts := state.GbContexts
 	decoder := state.ArithDecoder
@@ -408,20 +1378,52 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 	if g.loopIndex < g.GBH && complete && (g.TPGDON || (g.GBW > 0 && !hasSkip)) {
 		return JBig2SegmentError
 	}
-	mod2 := int32(opt % 2)
-	div2 := int32(opt / 2)
-	shift := uint(4 - opt)
-	shiftC9 := kOptConstant9[opt]
+	ax0, ay0 := int32(g.GBAT[0]), int32(g.GBAT[1])
+	canWindow := !(ay0 > 0 || (ay0 == 0 && ax0 >= 0))
+	same0 := ay0 == 0 && ax0 >= -7 && ax0 <= -1
+	dist0 := uint(-ax0 - 1)
+	a, cLimit := decoder.a, decoder.cLimit
+	gbw := int32(g.GBW)
+	width := img.width
+	stride := img.stride
+	var tpgdCtx uint32
+	var atShift, r1Shift, r2Shift uint
+	var ctxMask uint32
+	var rowNextDx int32
+	if opt == 1 {
+		tpgdCtx = 0x0795
+		atShift = 3
+		r1Shift = 4
+		r2Shift = 9
+		ctxMask = 0x1de6
+		rowNextDx = 3
+	} else {
+		tpgdCtx = 0x00e5
+		atShift = 2
+		r1Shift = 3
+		r2Shift = 7
+		ctxMask = 0x0372
+		rowNextDx = 2
+	}
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
+				decoder.a = a
 				g.err = err
 				return JBig2SegmentError
 			}
 		}
 		h := int32(g.loopIndex)
 		if g.TPGDON {
-			if decoder.Decode(&gbContexts[kOptConstant1[opt]]) != 0 {
+			cx := &gbContexts[tpgdCtx]
+			a -= arithQeShifted[cx.state]
+			var bit int
+			if a <= cLimit {
+				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+			} else {
+				bit = int(cx.state & 1)
+			}
+			if bit != 0 {
 				g.ltp ^= 1
 			}
 		}
@@ -429,42 +1431,194 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 			img.CopyLine(h, h-1)
 			continue
 		}
-		line1 := uint32(img.GetPixel(1+mod2, h-2))
-		line1 |= uint32(img.GetPixel(mod2, h-2)) << 1
+		row := img.row(h)
+		row1 := img.row(h - 1)
+		row2 := img.row(h - 2)
+		at0Row := img.row(h + ay0)
+		var skipRow []byte
+		var skipWidth int32
+		if hasSkip {
+			skipRow = g.SKIP.row(h)
+			skipWidth = g.SKIP.width
+		}
+		var baseCtx uint32
 		if opt == 1 {
-			line1 |= uint32(img.GetPixel(0, h-2)) << 2
+			line1 := getPixelFromRow(row2, 2, width) | getPixelFromRow(row2, 1, width)<<1 | getPixelFromRow(row2, 0, width)<<2
+			line2 := getPixelFromRow(row1, 2, width) | getPixelFromRow(row1, 1, width)<<1 | getPixelFromRow(row1, 0, width)<<2
+			baseCtx = line1<<9 | line2<<4
+		} else {
+			line1 := getPixelFromRow(row2, 1, width) | getPixelFromRow(row2, 0, width)<<1
+			line2 := getPixelFromRow(row1, 1, width) | getPixelFromRow(row1, 0, width)<<1
+			baseCtx = line1<<7 | line2<<3
 		}
-		line2 := uint32(img.GetPixel(2-div2, h-1))
-		line2 |= uint32(img.GetPixel(1-div2, h-1)) << 1
-		if opt < 2 {
-			line2 |= uint32(img.GetPixel(0, h-1)) << 2
+		var curHist uint16
+		safeStart := int32(0)
+		safeEnd := int32(0)
+		if canWindow {
+			safeEnd = gbw &^ 7
+			if row1 != nil || row2 != nil {
+				safeStart, safeEnd = clampWindowRange(safeStart, safeEnd, rowNextDx, width, stride)
+			}
+			if !same0 && at0Row != nil {
+				safeStart, safeEnd = clampWindowRange(safeStart, safeEnd, ax0, width, stride)
+			}
+			if skipRow != nil {
+				safeEnd = min(safeEnd, skipWidth&^7)
+			}
+			if safeStart >= safeEnd {
+				safeStart = gbw
+				safeEnd = gbw
+			}
+		} else {
+			safeStart = gbw
+			safeEnd = gbw
 		}
-		line3 := uint32(0)
-		for w := int32(0); w < int32(g.GBW); w++ {
+		w := int32(0)
+		for ; w < safeStart; w++ {
 			bVal := 0
-			if !hasSkip || g.SKIP.GetPixel(w, h) == 0 {
+			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
 				if complete {
+					decoder.a = a
 					return JBig2SegmentError
 				}
-				CONTEXT := line3
-				CONTEXT |= uint32(img.GetPixel(w+int32(g.GBAT[0]), h+int32(g.GBAT[1]))) << shift
-				CONTEXT |= line2 << (shift + 1)
-				CONTEXT |= line1 << shiftC9
-				if opt == 0 {
-					CONTEXT |= uint32(img.GetPixel(w+int32(g.GBAT[2]), h+int32(g.GBAT[3]))) << 10
-					CONTEXT |= uint32(img.GetPixel(w+int32(g.GBAT[4]), h+int32(g.GBAT[5]))) << 11
-					CONTEXT |= uint32(img.GetPixel(w+int32(g.GBAT[6]), h+int32(g.GBAT[7]))) << 15
+				context := baseCtx | getPixelFromRow(at0Row, w+ax0, width)<<atShift
+				cx := &gbContexts[context]
+				a -= arithQeShifted[cx.state]
+				if a <= cLimit {
+					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+				} else {
+					bVal = int(cx.state & 1)
 				}
-				bVal = decoder.Decode(&gbContexts[CONTEXT])
 			}
 			if bVal != 0 {
-				img.SetPixel(w, h, bVal)
+				setPixelInRow(row, w)
 			}
-			line1 = ((line1 << 1) | uint32(img.GetPixel(w+2+mod2, h-2))) & kOptConstant10[opt]
-			line2 = ((line2 << 1) | uint32(img.GetPixel(w+3-div2, h-1))) & kOptConstant11[opt]
-			line3 = ((line3 << 1) | uint32(bVal)) & kOptConstant12[opt]
+			curHist = (curHist << 1) | uint16(bVal)
+			baseCtx = (baseCtx<<1)&ctxMask | getPixelFromRow(row2, w+rowNextDx, width)<<r2Shift | getPixelFromRow(row1, w+rowNextDx, width)<<r1Shift | uint32(bVal)
+		}
+		for w < safeEnd {
+			index := w >> 3
+			var skipByte byte
+			if skipRow != nil {
+				skipByte = skipRow[index]
+			}
+			var win1, win2 uint16
+			if row1 != nil {
+				win1 = loadRowWindow(row1, w+rowNextDx)
+			}
+			if row2 != nil {
+				win2 = loadRowWindow(row2, w+rowNextDx)
+			}
+			if skipByte == 0xff {
+				curHist <<= 8
+				if opt == 1 {
+					baseCtx = (uint32(win2>>8)&0x0f)<<9 | (uint32(win1>>8)&0x1f)<<4
+				} else {
+					baseCtx = (uint32(win2>>8)&0x07)<<7 | (uint32(win1>>8)&0x0f)<<3
+				}
+				w += 8
+				continue
+			}
+			if complete {
+				decoder.a = a
+				return JBig2SegmentError
+			}
+			var atW0 uint16
+			if !same0 && at0Row != nil {
+				atW0 = loadRowWindow(at0Row, w+ax0)
+			}
+			var outByte byte
+			if skipByte == 0 {
+				if same0 {
+					for range 8 {
+						context := baseCtx | uint32((curHist>>dist0)&1)<<atShift
+						cx := &gbContexts[context]
+						a -= arithQeShifted[cx.state]
+						var bVal int
+						if a <= cLimit {
+							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+						} else {
+							bVal = int(cx.state & 1)
+						}
+						outByte = (outByte << 1) | byte(bVal)
+						curHist = (curHist << 1) | uint16(bVal)
+						baseCtx = (baseCtx<<1)&ctxMask | uint32(win2>>15)<<r2Shift | uint32(win1>>15)<<r1Shift | uint32(bVal)
+						win1 <<= 1
+						win2 <<= 1
+					}
+				} else {
+					for range 8 {
+						context := baseCtx | uint32(atW0>>15)<<atShift
+						cx := &gbContexts[context]
+						a -= arithQeShifted[cx.state]
+						var bVal int
+						if a <= cLimit {
+							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+						} else {
+							bVal = int(cx.state & 1)
+						}
+						outByte = (outByte << 1) | byte(bVal)
+						curHist = (curHist << 1) | uint16(bVal)
+						baseCtx = (baseCtx<<1)&ctxMask | uint32(win2>>15)<<r2Shift | uint32(win1>>15)<<r1Shift | uint32(bVal)
+						win1 <<= 1
+						win2 <<= 1
+						atW0 <<= 1
+					}
+				}
+			} else {
+				for range 8 {
+					bVal := 0
+					if skipByte&0x80 == 0 {
+						var atBit uint32
+						if same0 {
+							atBit = uint32((curHist >> dist0) & 1)
+						} else {
+							atBit = uint32(atW0 >> 15)
+						}
+						context := baseCtx | atBit<<atShift
+						cx := &gbContexts[context]
+						a -= arithQeShifted[cx.state]
+						if a <= cLimit {
+							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+						} else {
+							bVal = int(cx.state & 1)
+						}
+					}
+					outByte = (outByte << 1) | byte(bVal)
+					curHist = (curHist << 1) | uint16(bVal)
+					baseCtx = (baseCtx<<1)&ctxMask | uint32(win2>>15)<<r2Shift | uint32(win1>>15)<<r1Shift | uint32(bVal)
+					win1 <<= 1
+					win2 <<= 1
+					atW0 <<= 1
+					skipByte <<= 1
+				}
+			}
+			row[index] = outByte
+			w += 8
+		}
+		for ; w < gbw; w++ {
+			bVal := 0
+			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
+				if complete {
+					decoder.a = a
+					return JBig2SegmentError
+				}
+				context := baseCtx | getPixelFromRow(at0Row, w+ax0, width)<<atShift
+				cx := &gbContexts[context]
+				a -= arithQeShifted[cx.state]
+				if a <= cLimit {
+					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+				} else {
+					bVal = int(cx.state & 1)
+				}
+			}
+			if bVal != 0 {
+				setPixelInRow(row, w)
+			}
+			baseCtx = (baseCtx<<1)&ctxMask | getPixelFromRow(row2, w+rowNextDx, width)<<r2Shift | getPixelFromRow(row1, w+rowNextDx, width)<<r1Shift | uint32(bVal)
 		}
 	}
+	decoder.a = a
 	return JBig2SegmentParseComplete
 }
 
@@ -480,16 +1634,33 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 	if g.loopIndex < g.GBH && complete && (g.TPGDON || (g.GBW > 0 && !hasSkip)) {
 		return JBig2SegmentError
 	}
+	ax0, ay0 := int32(g.GBAT[0]), int32(g.GBAT[1])
+	canWindow := !(ay0 > 0 || (ay0 == 0 && ax0 >= 0))
+	same0 := ay0 == 0 && ax0 >= -7 && ax0 <= -1
+	dist0 := uint(-ax0 - 1)
+	a, cLimit := decoder.a, decoder.cLimit
+	gbw := int32(g.GBW)
+	width := img.width
+	stride := img.stride
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
+				decoder.a = a
 				g.err = err
 				return JBig2SegmentError
 			}
 		}
 		h := int32(g.loopIndex)
 		if g.TPGDON {
-			if decoder.Decode(&gbContexts[0x0195]) != 0 {
+			cx := &gbContexts[0x0195]
+			a -= arithQeShifted[cx.state]
+			var bit int
+			if a <= cLimit {
+				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+			} else {
+				bit = int(cx.state & 1)
+			}
+			if bit != 0 {
 				g.ltp ^= 1
 			}
 		}
@@ -497,26 +1668,173 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 			img.CopyLine(h, h-1)
 			continue
 		}
-		line1 := uint32(img.GetPixel(1, h-1))
-		line1 |= uint32(img.GetPixel(0, h-1)) << 1
-		line2 := uint32(0)
-		for w := int32(0); w < int32(g.GBW); w++ {
+		row := img.row(h)
+		row1 := img.row(h - 1)
+		at0Row := img.row(h + ay0)
+		var skipRow []byte
+		var skipWidth int32
+		if hasSkip {
+			skipRow = g.SKIP.row(h)
+			skipWidth = g.SKIP.width
+		}
+		baseCtx := (getPixelFromRow(row1, 1, width) | getPixelFromRow(row1, 0, width)<<1) << 5
+		var curHist uint16
+		safeStart := int32(0)
+		safeEnd := int32(0)
+		if canWindow {
+			safeEnd = gbw &^ 7
+			if row1 != nil {
+				safeStart, safeEnd = clampWindowRange(safeStart, safeEnd, 2, width, stride)
+			}
+			if !same0 && at0Row != nil {
+				safeStart, safeEnd = clampWindowRange(safeStart, safeEnd, ax0, width, stride)
+			}
+			if skipRow != nil {
+				safeEnd = min(safeEnd, skipWidth&^7)
+			}
+			if safeStart >= safeEnd {
+				safeStart = gbw
+				safeEnd = gbw
+			}
+		} else {
+			safeStart = gbw
+			safeEnd = gbw
+		}
+		w := int32(0)
+		for ; w < safeStart; w++ {
 			bVal := 0
-			if !hasSkip || g.SKIP.GetPixel(w, h) == 0 {
+			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
 				if complete {
+					decoder.a = a
 					return JBig2SegmentError
 				}
-				CONTEXT := line2
-				CONTEXT |= uint32(img.GetPixel(w+int32(g.GBAT[0]), h+int32(g.GBAT[1]))) << 4
-				CONTEXT |= line1 << 5
-				bVal = decoder.Decode(&gbContexts[CONTEXT])
+				context := baseCtx | getPixelFromRow(at0Row, w+ax0, width)<<4
+				cx := &gbContexts[context]
+				a -= arithQeShifted[cx.state]
+				if a <= cLimit {
+					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+				} else {
+					bVal = int(cx.state & 1)
+				}
 			}
 			if bVal != 0 {
-				img.SetPixel(w, h, bVal)
+				setPixelInRow(row, w)
 			}
-			line1 = ((line1 << 1) | uint32(img.GetPixel(w+2, h-1))) & 0x1f
-			line2 = ((line2 << 1) | uint32(bVal)) & 0x0f
+			curHist = (curHist << 1) | uint16(bVal)
+			baseCtx = (baseCtx<<1)&0x03ce | getPixelFromRow(row1, w+2, width)<<5 | uint32(bVal)
+		}
+		for w < safeEnd {
+			index := w >> 3
+			var skipByte byte
+			if skipRow != nil {
+				skipByte = skipRow[index]
+			}
+			var win1 uint16
+			if row1 != nil {
+				win1 = loadRowWindow(row1, w+2)
+			}
+			if skipByte == 0xff {
+				curHist <<= 8
+				baseCtx = (uint32(win1>>8) & 0x1f) << 5
+				w += 8
+				continue
+			}
+			if complete {
+				decoder.a = a
+				return JBig2SegmentError
+			}
+			var atW0 uint16
+			if !same0 && at0Row != nil {
+				atW0 = loadRowWindow(at0Row, w+ax0)
+			}
+			var outByte byte
+			if skipByte == 0 {
+				if same0 {
+					for range 8 {
+						context := baseCtx | uint32((curHist>>dist0)&1)<<4
+						cx := &gbContexts[context]
+						a -= arithQeShifted[cx.state]
+						var bVal int
+						if a <= cLimit {
+							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+						} else {
+							bVal = int(cx.state & 1)
+						}
+						outByte = (outByte << 1) | byte(bVal)
+						curHist = (curHist << 1) | uint16(bVal)
+						baseCtx = (baseCtx<<1)&0x03ce | uint32(win1>>15)<<5 | uint32(bVal)
+						win1 <<= 1
+					}
+				} else {
+					for range 8 {
+						context := baseCtx | uint32(atW0>>15)<<4
+						cx := &gbContexts[context]
+						a -= arithQeShifted[cx.state]
+						var bVal int
+						if a <= cLimit {
+							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+						} else {
+							bVal = int(cx.state & 1)
+						}
+						outByte = (outByte << 1) | byte(bVal)
+						curHist = (curHist << 1) | uint16(bVal)
+						baseCtx = (baseCtx<<1)&0x03ce | uint32(win1>>15)<<5 | uint32(bVal)
+						win1 <<= 1
+						atW0 <<= 1
+					}
+				}
+			} else {
+				for range 8 {
+					bVal := 0
+					if skipByte&0x80 == 0 {
+						var atBit uint32
+						if same0 {
+							atBit = uint32((curHist >> dist0) & 1)
+						} else {
+							atBit = uint32(atW0 >> 15)
+						}
+						context := baseCtx | atBit<<4
+						cx := &gbContexts[context]
+						a -= arithQeShifted[cx.state]
+						if a <= cLimit {
+							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+						} else {
+							bVal = int(cx.state & 1)
+						}
+					}
+					outByte = (outByte << 1) | byte(bVal)
+					curHist = (curHist << 1) | uint16(bVal)
+					baseCtx = (baseCtx<<1)&0x03ce | uint32(win1>>15)<<5 | uint32(bVal)
+					win1 <<= 1
+					atW0 <<= 1
+					skipByte <<= 1
+				}
+			}
+			row[index] = outByte
+			w += 8
+		}
+		for ; w < gbw; w++ {
+			bVal := 0
+			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
+				if complete {
+					decoder.a = a
+					return JBig2SegmentError
+				}
+				context := baseCtx | getPixelFromRow(at0Row, w+ax0, width)<<4
+				cx := &gbContexts[context]
+				a -= arithQeShifted[cx.state]
+				if a <= cLimit {
+					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+				} else {
+					bVal = int(cx.state & 1)
+				}
+			}
+			if bVal != 0 {
+				setPixelInRow(row, w)
+			}
+			baseCtx = (baseCtx<<1)&0x03ce | getPixelFromRow(row1, w+2, width)<<5 | uint32(bVal)
 		}
 	}
+	decoder.a = a
 	return JBig2SegmentParseComplete
 }

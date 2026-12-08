@@ -22,25 +22,11 @@ import (
 // maxHuffmanCodeLength 最大霍夫曼码长
 const maxHuffmanCodeLength = 32
 
-// kHuffmanTables 标准霍夫曼表集
-var kHuffmanTables = []standardTableDef{
-	{false, nil},
-	{false, []TableLine{{1, 4, 0}, {2, 8, 16}, {3, 16, 272}, {3, 32, 65808}}},
-	{true, []TableLine{{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 3, 3}, {5, 6, 11}, {6, 32, 75}, {6, -1, 0}}},
-	{true, []TableLine{{8, 8, -256}, {1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 3, 3}, {5, 6, 11}, {8, 32, -257}, {7, 32, 75}, {6, -1, 0}}},
-	{false, []TableLine{{1, 0, 1}, {2, 0, 2}, {3, 0, 3}, {4, 3, 4}, {5, 6, 12}, {5, 32, 76}}},
-	{false, []TableLine{{7, 8, -255}, {1, 0, 1}, {2, 0, 2}, {3, 0, 3}, {4, 3, 4}, {5, 6, 12}, {7, 32, -256}, {6, 32, 76}}},
-	{false, []TableLine{{5, 10, -2048}, {4, 9, -1024}, {4, 8, -512}, {4, 7, -256}, {5, 6, -128}, {5, 5, -64}, {4, 5, -32}, {2, 7, 0}, {3, 7, 128}, {3, 8, 256}, {4, 9, 512}, {4, 10, 1024}, {6, 32, -2049}, {6, 32, 2048}}},
-	{false, []TableLine{{4, 9, -1024}, {3, 8, -512}, {4, 7, -256}, {5, 6, -128}, {5, 5, -64}, {4, 5, -32}, {4, 5, 0}, {5, 5, 32}, {5, 6, 64}, {4, 7, 128}, {3, 8, 256}, {3, 9, 512}, {3, 10, 1024}, {5, 32, -1025}, {5, 32, 2048}}},
-	{true, []TableLine{{8, 3, -15}, {9, 1, -7}, {8, 1, -5}, {9, 0, -3}, {7, 0, -2}, {4, 0, -1}, {2, 1, 0}, {5, 0, 2}, {6, 0, 3}, {3, 4, 4}, {6, 1, 20}, {4, 4, 22}, {4, 5, 38}, {5, 6, 70}, {5, 7, 134}, {6, 7, 262}, {7, 8, 390}, {6, 10, 646}, {9, 32, -16}, {9, 32, 1670}, {2, -1, 0}}},
-	{true, []TableLine{{8, 4, -31}, {9, 2, -15}, {8, 2, -11}, {9, 1, -7}, {7, 1, -5}, {4, 1, -3}, {3, 1, -1}, {3, 1, 1}, {5, 1, 3}, {6, 1, 5}, {3, 5, 7}, {6, 2, 39}, {4, 5, 43}, {4, 6, 75}, {5, 7, 139}, {5, 8, 267}, {6, 8, 523}, {7, 9, 779}, {6, 11, 1291}, {9, 32, -32}, {9, 32, 3339}, {2, -1, 0}}},
-	{true, []TableLine{{7, 4, -21}, {8, 0, -5}, {7, 0, -4}, {5, 0, -3}, {2, 2, -2}, {5, 0, 2}, {6, 0, 3}, {7, 0, 4}, {8, 0, 5}, {2, 6, 6}, {5, 5, 70}, {6, 5, 102}, {6, 6, 134}, {6, 7, 198}, {6, 8, 326}, {6, 9, 582}, {6, 10, 1094}, {7, 11, 2118}, {8, 32, -22}, {8, 32, 4166}, {2, -1, 0}}},
-	{false, []TableLine{{1, 0, 1}, {2, 1, 2}, {4, 0, 4}, {4, 1, 5}, {5, 1, 7}, {5, 2, 9}, {6, 2, 13}, {7, 2, 17}, {7, 3, 21}, {7, 4, 29}, {7, 5, 45}, {7, 6, 77}, {7, 32, 141}}},
-	{false, []TableLine{{1, 0, 1}, {2, 0, 2}, {3, 1, 3}, {5, 0, 5}, {5, 1, 6}, {6, 1, 8}, {7, 0, 10}, {7, 1, 11}, {7, 2, 13}, {7, 3, 17}, {7, 4, 25}, {8, 5, 41}, {8, 32, 73}}},
-	{false, []TableLine{{1, 0, 1}, {3, 0, 2}, {4, 0, 3}, {5, 0, 4}, {4, 1, 5}, {3, 3, 7}, {6, 1, 15}, {6, 2, 17}, {6, 3, 21}, {6, 4, 29}, {6, 5, 45}, {7, 6, 77}, {7, 32, 141}}},
-	{false, []TableLine{{3, 0, -2}, {3, 0, -1}, {1, 0, 0}, {3, 0, 1}, {3, 0, 2}}},
-	{false, []TableLine{{7, 4, -24}, {6, 2, -8}, {5, 1, -4}, {4, 0, -2}, {3, 0, -1}, {1, 0, 0}, {3, 0, 1}, {4, 0, 2}, {5, 1, 3}, {6, 2, 5}, {7, 4, 9}, {7, 32, -25}, {7, 32, 25}}},
-}
+// huffmanLUTBits 首级霍夫曼直查表位宽
+const huffmanLUTBits = 9
+
+// huffmanLUTSize 首级霍夫曼直查表条目数
+const huffmanLUTSize = 1 << huffmanLUTBits
 
 // TableLine 霍夫曼表条目的前缀长度、范围位数及基值
 type TableLine struct {
@@ -64,6 +50,8 @@ type HuffmanTable struct {
 // huffmanCodeIndex 规范霍夫曼解码索引
 type huffmanCodeIndex struct {
 	maxCodeLen   uint32
+	lutBits      uint32
+	lut          [huffmanLUTSize]uint32
 	firstCodes   [maxHuffmanCodeLength + 1]uint32
 	codeCounts   [maxHuffmanCodeLength + 1]uint32
 	firstIndexes [maxHuffmanCodeLength + 1]int
@@ -81,31 +69,31 @@ type standardTableDef struct {
 	Lines []TableLine
 }
 
+// kHuffmanTables 标准霍夫曼表集
+var kHuffmanTables = []standardTableDef{
+	{false, nil},
+	{false, []TableLine{{1, 4, 0}, {2, 8, 16}, {3, 16, 272}, {3, 32, 65808}}},
+	{true, []TableLine{{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 3, 3}, {5, 6, 11}, {6, 32, 75}, {6, -1, 0}}},
+	{true, []TableLine{{8, 8, -256}, {1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 3, 3}, {5, 6, 11}, {8, 32, -257}, {7, 32, 75}, {6, -1, 0}}},
+	{false, []TableLine{{1, 0, 1}, {2, 0, 2}, {3, 0, 3}, {4, 3, 4}, {5, 6, 12}, {5, 32, 76}}},
+	{false, []TableLine{{7, 8, -255}, {1, 0, 1}, {2, 0, 2}, {3, 0, 3}, {4, 3, 4}, {5, 6, 12}, {7, 32, -256}, {6, 32, 76}}},
+	{false, []TableLine{{5, 10, -2048}, {4, 9, -1024}, {4, 8, -512}, {4, 7, -256}, {5, 6, -128}, {5, 5, -64}, {4, 5, -32}, {2, 7, 0}, {3, 7, 128}, {3, 8, 256}, {4, 9, 512}, {4, 10, 1024}, {6, 32, -2049}, {6, 32, 2048}}},
+	{false, []TableLine{{4, 9, -1024}, {3, 8, -512}, {4, 7, -256}, {5, 6, -128}, {5, 5, -64}, {4, 5, -32}, {4, 5, 0}, {5, 5, 32}, {5, 6, 64}, {4, 7, 128}, {3, 8, 256}, {3, 9, 512}, {3, 10, 1024}, {5, 32, -1025}, {5, 32, 2048}}},
+	{true, []TableLine{{8, 3, -15}, {9, 1, -7}, {8, 1, -5}, {9, 0, -3}, {7, 0, -2}, {4, 0, -1}, {2, 1, 0}, {5, 0, 2}, {6, 0, 3}, {3, 4, 4}, {6, 1, 20}, {4, 4, 22}, {4, 5, 38}, {5, 6, 70}, {5, 7, 134}, {6, 7, 262}, {7, 8, 390}, {6, 10, 646}, {9, 32, -16}, {9, 32, 1670}, {2, -1, 0}}},
+	{true, []TableLine{{8, 4, -31}, {9, 2, -15}, {8, 2, -11}, {9, 1, -7}, {7, 1, -5}, {4, 1, -3}, {3, 1, -1}, {3, 1, 1}, {5, 1, 3}, {6, 1, 5}, {3, 5, 7}, {6, 2, 39}, {4, 5, 43}, {4, 6, 75}, {5, 7, 139}, {5, 8, 267}, {6, 8, 523}, {7, 9, 779}, {6, 11, 1291}, {9, 32, -32}, {9, 32, 3339}, {2, -1, 0}}},
+	{true, []TableLine{{7, 4, -21}, {8, 0, -5}, {7, 0, -4}, {5, 0, -3}, {2, 2, -2}, {5, 0, 2}, {6, 0, 3}, {7, 0, 4}, {8, 0, 5}, {2, 6, 6}, {5, 5, 70}, {6, 5, 102}, {6, 6, 134}, {6, 7, 198}, {6, 8, 326}, {6, 9, 582}, {6, 10, 1094}, {7, 11, 2118}, {8, 32, -22}, {8, 32, 4166}, {2, -1, 0}}},
+	{false, []TableLine{{1, 0, 1}, {2, 1, 2}, {4, 0, 4}, {4, 1, 5}, {5, 1, 7}, {5, 2, 9}, {6, 2, 13}, {7, 2, 17}, {7, 3, 21}, {7, 4, 29}, {7, 5, 45}, {7, 6, 77}, {7, 32, 141}}},
+	{false, []TableLine{{1, 0, 1}, {2, 0, 2}, {3, 1, 3}, {5, 0, 5}, {5, 1, 6}, {6, 1, 8}, {7, 0, 10}, {7, 1, 11}, {7, 2, 13}, {7, 3, 17}, {7, 4, 25}, {8, 5, 41}, {8, 32, 73}}},
+	{false, []TableLine{{1, 0, 1}, {3, 0, 2}, {4, 0, 3}, {5, 0, 4}, {4, 1, 5}, {3, 3, 7}, {6, 1, 15}, {6, 2, 17}, {6, 3, 21}, {6, 4, 29}, {6, 5, 45}, {7, 6, 77}, {7, 32, 141}}},
+	{false, []TableLine{{3, 0, -2}, {3, 0, -1}, {1, 0, 0}, {3, 0, 1}, {3, 0, 2}}},
+	{false, []TableLine{{7, 4, -24}, {6, 2, -8}, {5, 1, -4}, {4, 0, -2}, {3, 0, -1}, {1, 0, 0}, {3, 0, 1}, {4, 0, 2}, {5, 1, 3}, {6, 2, 5}, {7, 4, 9}, {7, 32, -25}, {7, 32, 25}}},
+}
+
 // standardHuffmanOnce与standardHuffmanTables缓存只读标准霍夫曼表单例
 var (
 	standardHuffmanOnce   sync.Once
 	standardHuffmanTables [16]*HuffmanTable
 )
-
-// initStandardHuffmanTables 预构建ITU-T T.88标准霍夫曼表1至15
-func initStandardHuffmanTables() {
-	for idx := 1; idx < len(kHuffmanTables); idx++ {
-		ht := &HuffmanTable{}
-		ht.parseFromStandardTable(idx)
-		standardHuffmanTables[idx] = ht
-	}
-}
-
-// standardTable 返回内部共享只读标准霍夫曼表单例，调用方不得修改
-// 入参: idx 表索引，范围为1至15
-// 返回: *HuffmanTable 霍夫曼表
-func standardTable(idx int) *HuffmanTable {
-	if idx < 1 || idx >= len(kHuffmanTables) {
-		return &HuffmanTable{}
-	}
-	standardHuffmanOnce.Do(initStandardHuffmanTables)
-	return standardHuffmanTables[idx]
-}
 
 // NewStandardTable 获取预构建的标准霍夫曼表独立副本，共享只读解码索引
 // 索引无效时返回无效表，表的IsOK方法返回false
@@ -149,6 +137,117 @@ func (h *HuffmanTable) IsHTOOB() bool {
 // 返回: bool 是否有效
 func (h *HuffmanTable) IsOK() bool {
 	return h.Ok
+}
+
+// NewHuffmanDecoder 创建霍夫曼解码器
+// 入参: stream 位流
+// 返回: *HuffmanDecoder 解码器
+func NewHuffmanDecoder(stream *BitStream) *HuffmanDecoder {
+	return &HuffmanDecoder{stream: stream}
+}
+
+// DecodeAValue 解码一个数值
+// 成功时写入result，遇到OOB或解码失败时不修改result
+// 入参: table 霍夫曼表, result 解码数值的接收地址
+// 返回: int 状态码，0表示成功，JBig2OOB表示越界符，-1表示解码失败
+func (h *HuffmanDecoder) DecodeAValue(table *HuffmanTable, result *int32) int {
+	dec := table.decoder
+	if dec == nil {
+		var err error
+		dec, err = newHuffmanCodeIndex(table.CODES)
+		if err != nil {
+			return -1
+		}
+		table.decoder = dec
+	}
+	buf, avail := h.stream.peekBits64()
+	i, bitLen, err := dec.decodeFromBits(buf, avail)
+	if err != nil {
+		return -1
+	}
+	if table.HTOOB && i == len(table.CODES)-1 {
+		h.stream.skipBits(bitLen)
+		return JBig2OOB
+	}
+	code := table.CODES[i]
+	rlen := code.Val1
+	rlow := code.Val2
+	if rlen < 0 {
+		h.stream.skipBits(bitLen)
+		return JBig2OOB
+	}
+	if rlen > 0 {
+		need := uint32(rlen)
+		if need > maxHuffmanCodeLength {
+			return -1
+		}
+		var offset uint32
+		if bitLen+need <= avail {
+			offset = uint32((buf << bitLen) >> (64 - need))
+			h.stream.skipBits(bitLen + need)
+		} else {
+			h.stream.skipBits(bitLen)
+			offset, err = h.stream.ReadNBits(need)
+			if err != nil {
+				return -1
+			}
+		}
+		if code.LowerRange {
+			*result = rlow - int32(offset)
+		} else {
+			*result = rlow + int32(offset)
+		}
+	} else {
+		h.stream.skipBits(bitLen)
+		*result = rlow
+	}
+	return 0
+}
+
+// HuffmanAssignCode 为霍夫曼表分配编码
+// 根据Codelen生成规范编码并写入原切片的Code字段，不改变条目顺序
+// 入参: symcodes 霍夫曼编码列表
+// 返回: error 错误信息
+func HuffmanAssignCode(symcodes []HuffmanCode) error {
+	_, _, firstCodes, err := huffmanCodeLayout(symcodes)
+	if err != nil {
+		return err
+	}
+	assignHuffmanCodes(symcodes, firstCodes)
+	return nil
+}
+
+// Decode 读取一个霍夫曼码字并返回对应条目索引
+// 入参: stream 位流
+// 返回: int 编码索引, error 错误信息
+func (h *huffmanCodeIndex) Decode(stream *BitStream) (int, error) {
+	buf, avail := stream.peekBits64()
+	i, bitLen, err := h.decodeFromBits(buf, avail)
+	if err != nil {
+		return 0, err
+	}
+	stream.skipBits(bitLen)
+	return i, nil
+}
+
+// initStandardHuffmanTables 预构建ITU-T T.88标准霍夫曼表1至15
+func initStandardHuffmanTables() {
+	for idx := 1; idx < len(kHuffmanTables); idx++ {
+		ht := &HuffmanTable{}
+		ht.parseFromStandardTable(idx)
+		standardHuffmanTables[idx] = ht
+	}
+}
+
+// standardTable 返回内部共享只读标准霍夫曼表单例，调用方不得修改
+// 入参: idx 表索引，范围为1至15
+// 返回: *HuffmanTable 霍夫曼表
+func standardTable(idx int) *HuffmanTable {
+	if idx < 1 || idx >= len(kHuffmanTables) {
+		return &HuffmanTable{}
+	}
+	standardHuffmanOnce.Do(initStandardHuffmanTables)
+	return standardHuffmanTables[idx]
 }
 
 // parseFromStandardTable 根据标准表定义构建解码表
@@ -269,66 +368,6 @@ func (h *HuffmanTable) finalize() bool {
 	return true
 }
 
-// NewHuffmanDecoder 创建霍夫曼解码器
-// 入参: stream 位流
-// 返回: *HuffmanDecoder 解码器
-func NewHuffmanDecoder(stream *BitStream) *HuffmanDecoder {
-	return &HuffmanDecoder{stream: stream}
-}
-
-// DecodeAValue 解码一个数值
-// 成功时写入result，遇到OOB或解码失败时不修改result
-// 入参: table 霍夫曼表, result 解码数值的接收地址
-// 返回: int 状态码，0表示成功，JBig2OOB表示越界符，-1表示解码失败
-func (h *HuffmanDecoder) DecodeAValue(table *HuffmanTable, result *int32) int {
-	if table.decoder == nil {
-		decoder, err := newHuffmanCodeIndex(table.CODES)
-		if err != nil {
-			return -1
-		}
-		table.decoder = decoder
-	}
-	i, err := table.decoder.Decode(h.stream)
-	if err != nil {
-		return -1
-	}
-	if table.HTOOB && i == len(table.CODES)-1 {
-		return JBig2OOB
-	}
-	rlen := table.CODES[i].Val1
-	rlow := table.CODES[i].Val2
-	if rlen < 0 {
-		return JBig2OOB
-	}
-	if rlen > 0 {
-		offset, err := h.stream.ReadNBits(uint32(rlen))
-		if err != nil {
-			return -1
-		}
-		if table.CODES[i].LowerRange {
-			*result = rlow - int32(offset)
-		} else {
-			*result = rlow + int32(offset)
-		}
-	} else {
-		*result = rlow
-	}
-	return 0
-}
-
-// HuffmanAssignCode 为霍夫曼表分配编码
-// 根据Codelen生成规范编码并写入原切片的Code字段，不改变条目顺序
-// 入参: symcodes 霍夫曼编码列表
-// 返回: error 错误信息
-func HuffmanAssignCode(symcodes []HuffmanCode) error {
-	_, _, firstCodes, err := huffmanCodeLayout(symcodes)
-	if err != nil {
-		return err
-	}
-	assignHuffmanCodes(symcodes, firstCodes)
-	return nil
-}
-
 // assignHuffmanCodes 分配规范霍夫曼编码
 // 入参: symcodes 霍夫曼编码列表, firstCodes 各码长首码
 func assignHuffmanCodes(symcodes []HuffmanCode, firstCodes [maxHuffmanCodeLength + 1]uint32) {
@@ -379,34 +418,93 @@ func buildHuffmanCodeIndex(
 		indexes[nextIndexes[length]] = index
 		nextIndexes[length]++
 	}
-	return &huffmanCodeIndex{
+	idx := &huffmanCodeIndex{
 		maxCodeLen:   maxCodeLen,
 		firstCodes:   firstCodes,
 		codeCounts:   codeCounts,
 		firstIndexes: firstIndexes,
 		indexes:      indexes,
 	}
+	if maxCodeLen > 0 && len(codes) < 1<<28 {
+		lutBits := min(maxCodeLen, huffmanLUTBits)
+		idx.lutBits = lutBits
+		for length := uint32(1); length <= lutBits; length++ {
+			count := codeCounts[length]
+			if count == 0 {
+				continue
+			}
+			firstCode := firstCodes[length]
+			firstIndex := firstIndexes[length]
+			shift := lutBits - length
+			span := uint32(1) << shift
+			for k := uint32(0); k < count; k++ {
+				entry := (uint32(indexes[firstIndex+int(k)]) << 4) | length
+				base := (firstCode + k) << shift
+				for j := uint32(0); j < span; j++ {
+					idx.lut[base+j] = entry
+				}
+			}
+		}
+	}
+	return idx
 }
 
-// Decode 读取一个霍夫曼码字并返回对应条目索引
-// 入参: stream 位流
-// 返回: int 编码索引, error 错误信息
-func (h *huffmanCodeIndex) Decode(stream *BitStream) (int, error) {
-	var code uint32
-	for length := uint32(1); length <= h.maxCodeLen; length++ {
-		bit, err := stream.Read1Bit()
-		if err != nil {
-			return 0, err
+// decodeFromBits 使用首级直查表和局部64位缓冲解码规范霍夫曼码字
+// 入参: buf 高位对齐的位窗口, avail 有效位数
+// 返回: int 条目索引, uint32 消耗位数, error 错误信息
+func (h *huffmanCodeIndex) decodeFromBits(buf uint64, avail uint32) (int, uint32, error) {
+	if h.maxCodeLen == 0 {
+		return 0, 0, errors.New("invalid huffman code")
+	}
+	if avail == 0 {
+		return 0, 0, errors.New("out of bounds")
+	}
+	if h.lutBits > 0 {
+		entry := h.lut[buf>>(64-h.lutBits)]
+		if bitLen := entry & 0x0f; bitLen != 0 {
+			if bitLen > avail {
+				return 0, 0, errors.New("out of bounds")
+			}
+			return int(entry >> 4), bitLen, nil
 		}
-		code = (code << 1) | bit
+		if h.maxCodeLen <= h.lutBits {
+			if avail < h.maxCodeLen {
+				return 0, 0, errors.New("out of bounds")
+			}
+			return 0, 0, errors.New("invalid huffman code")
+		}
+		if avail <= h.lutBits {
+			return 0, 0, errors.New("out of bounds")
+		}
+		code := uint32(buf >> (64 - h.lutBits))
+		limit := min(h.maxCodeLen, avail)
+		for length := h.lutBits + 1; length <= limit; length++ {
+			code = (code << 1) | uint32((buf>>(64-length))&1)
+			count := h.codeCounts[length]
+			firstCode := h.firstCodes[length]
+			if code >= firstCode && code-firstCode < count {
+				return h.indexes[h.firstIndexes[length]+int(code-firstCode)], length, nil
+			}
+		}
+		if limit < h.maxCodeLen {
+			return 0, 0, errors.New("out of bounds")
+		}
+		return 0, 0, errors.New("invalid huffman code")
+	}
+	var code uint32
+	limit := min(h.maxCodeLen, avail)
+	for length := uint32(1); length <= limit; length++ {
+		code = (code << 1) | uint32((buf>>(64-length))&1)
 		count := h.codeCounts[length]
 		firstCode := h.firstCodes[length]
 		if code >= firstCode && code-firstCode < count {
-			index := h.firstIndexes[length] + int(code-firstCode)
-			return h.indexes[index], nil
+			return h.indexes[h.firstIndexes[length]+int(code-firstCode)], length, nil
 		}
 	}
-	return 0, errors.New("invalid huffman code")
+	if limit < h.maxCodeLen {
+		return 0, 0, errors.New("out of bounds")
+	}
+	return 0, 0, errors.New("invalid huffman code")
 }
 
 // huffmanCodeLayout 计算规范霍夫曼编码布局

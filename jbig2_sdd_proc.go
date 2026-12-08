@@ -256,7 +256,7 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 	return s.exportSymbols(SDNEWSYMS, EXFLAGS, num_ex_syms, implicit), nil
 }
 
-// exportSymbols 构建导出符号字典
+// exportSymbols 构建导出符号字典，直接共享只读输入符号位图指针
 // 入参: symbols 新符号, flags 导出标志, count 导出数量, implicit 隐式引用标志
 // 返回: *SymbolDict 符号字典
 func (s *SDDProc) exportSymbols(symbols []*Image, flags []bool, count uint32, implicit bool) *SymbolDict {
@@ -270,7 +270,8 @@ func (s *SDDProc) exportSymbols(symbols []*Image, flags []bool, count uint32, im
 			continue
 		}
 		if i < s.SDNUMINSYMS {
-			dict.AddImage(s.SDINSYMS[i].Duplicate())
+			dict.AddImage(s.SDINSYMS[i])
+			dict.inheritedCount++
 		} else {
 			dict.AddImage(symbols[i-s.SDNUMINSYMS])
 		}
@@ -285,7 +286,9 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 	if err := checkContext(s.ctx); err != nil {
 		return nil, err
 	}
-	huffmanDecoder := NewHuffmanDecoder(stream)
+	huffmanDecoder := HuffmanDecoder{stream: stream}
+	var subStream BitStream
+	var arithDecoder ArithDecoder
 	SBSYMCODELEN := max(uint32(ceilLog2(s.SDNUMINSYMS+s.SDNUMNEWSYMS)), 1)
 	individualMMR := false
 	var SDNEWSYMS []*Image
@@ -435,10 +438,9 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 					grrd.GRREFERENCE = sbsyms_idi
 					grrd.GRREFERENCEDX = RDXI
 					grrd.GRREFERENCEDY = RDYI
-					subStream := NewBitStream(stream.GetPointer()[:nVal], stream.GetKey())
-					subStream.SetLittleEndian(stream.littleEndian)
-					arithDecoder := NewArithDecoder(subStream)
-					BS, err = grrd.Decode(arithDecoder, grContexts)
+					subStream.reset(stream.GetPointer()[:nVal], stream.GetKey(), stream.littleEndian)
+					arithDecoder.reset(&subStream)
+					BS, err = grrd.Decode(&arithDecoder, grContexts)
 					if err != nil {
 						return nil, err
 					}
@@ -486,11 +488,11 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 				mmrData := stream.GetPointer()[:BMSIZE]
 				mmrStart := stream.GetOffset()
 				stream.AddOffset(uint32(BMSIZE))
-				mmrStream := NewBitStream(mmrData, 0)
+				subStream.reset(mmrData, 0, false)
 				var mmrFailed bool
 				var mmrErr error
 				if TOTWIDTH > JBig2MaxImageSize {
-					mmrDec := NewMMRDecompressor(int(TOTWIDTH), int(HCHEIGHT), mmrStream)
+					mmrDec := NewMMRDecompressor(int(TOTWIDTH), int(HCHEIGHT), &subStream)
 					mmrDec.ctx = s.ctx
 					mmrDec.budget = s.budget
 					BHC, mmrErr = mmrDec.Uncompress()
@@ -498,7 +500,7 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 				} else {
 					grd.GBW = TOTWIDTH
 					grd.GBH = HCHEIGHT
-					mmrFailed = grd.StartDecodeMMR(&BHC, mmrStream) == JBig2SegmentError
+					mmrFailed = grd.StartDecodeMMR(&BHC, &subStream) == JBig2SegmentError
 					mmrErr = grd.err
 				}
 				if mmrFailed || BHC == nil {
