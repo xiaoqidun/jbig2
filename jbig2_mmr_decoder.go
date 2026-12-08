@@ -16,34 +16,33 @@ package jbig2
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 )
 
 // MMR二维编码模式及行结束、数据结束和无效码标志
 const (
-	mmrPass    = 0
-	mmrHoriz   = 1
-	mmrV0      = 2
-	mmrVR1     = 3
-	mmrVR2     = 4
-	mmrVR3     = 5
-	mmrVL1     = 6
-	mmrVL2     = 7
-	mmrVL3     = 8
-	mmrExt2D   = 9
-	mmrExt1D   = 10
-	mmrEOL     = -1
-	mmrEOF     = -3
-	mmrInvalid = -2
+	mmrPass  = 0
+	mmrHoriz = 1
+	mmrV0    = 2
+	mmrVR1   = 3
+	mmrVR2   = 4
+	mmrVR3   = 5
+	mmrVL1   = 6
+	mmrVL2   = 7
+	mmrVL3   = 8
+	mmrExt2D = 9
+	mmrExt1D = 10
+	mmrEOL   = -1
+	mmrEOF   = -3
 )
 
-// MMR两级查找表的索引位数、掩码及码字对齐位置
+// MMR两级查找表的索引位数与掩码
 const (
 	firstLevelTableSize  = 8
 	firstLevelTableMask  = (1 << firstLevelTableSize) - 1
 	secondLevelTableSize = 5
 	secondLevelTableMask = (1 << secondLevelTableSize) - 1
-	codeOffset           = 24
 )
 
 // MMR模式码、黑白游程码及其查找表
@@ -106,9 +105,10 @@ var (
 		{13, 0x65, 1728}, {13, 0x6C, 512}, {13, 0x6D, 576}, {13, 0x72, 896}, {13, 0x73, 960},
 		{13, 0x74, 1024}, {13, 0x75, 1088}, {13, 0x76, 1152}, {13, 0x77, 1216},
 	}
-	whiteTable []*mmrCode
-	blackTable []*mmrCode
-	modeTable  []*mmrCode
+	whiteTable         []*mmrCode
+	blackTable         []*mmrCode
+	modeTable          []*mmrCode
+	errInsufficientMMR = errors.New("insufficient mmr data")
 )
 
 // mmrCode MMR编码字
@@ -121,11 +121,15 @@ type mmrCode struct {
 
 // MMRDecompressor MMR解码器
 type MMRDecompressor struct {
-	width  int
-	height int
-	stream *BitStream
-	ctx    context.Context
-	budget *decodeBudget
+	width   int
+	height  int
+	stream  *BitStream
+	ctx     context.Context
+	budget  *decodeBudget
+	data    []byte
+	bytePos uint32
+	bitBuf  uint64
+	bitCnt  uint8
 }
 
 // init 构建MMR模式及黑白游程的查找表
@@ -178,34 +182,71 @@ func NewMMRDecompressor(width, height int, stream *BitStream) *MMRDecompressor {
 	}
 }
 
-// getNextCode 预读当前码字并查表，不推进位流位置
+// initBitCache 从底层位流初始化64位本地位缓存
+func (m *MMRDecompressor) initBitCache() {
+	m.bitBuf = 0
+	m.bitCnt = 0
+	if m.stream == nil {
+		m.data = nil
+		m.bytePos = 0
+		return
+	}
+	m.data = m.stream.data
+	m.bytePos = m.stream.byteIdx
+	if m.bytePos < uint32(len(m.data)) && m.stream.bitIdx != 0 {
+		m.bitBuf = uint64(m.data[m.bytePos]) << (56 + m.stream.bitIdx)
+		m.bitCnt = uint8(8 - m.stream.bitIdx)
+		m.bytePos++
+	}
+	m.refill()
+}
+
+// refill 向64位本地位缓存批量补充字节
+func (m *MMRDecompressor) refill() {
+	if uint64(m.bytePos)+8 <= uint64(len(m.data)) {
+		n := (64 - m.bitCnt) >> 3
+		word := binary.BigEndian.Uint64(m.data[m.bytePos:])
+		word &= ^uint64(0) << (64 - n*8)
+		m.bitBuf |= word >> m.bitCnt
+		m.bytePos += uint32(n)
+		m.bitCnt += n * 8
+		return
+	}
+	for m.bitCnt <= 56 && m.bytePos < uint32(len(m.data)) {
+		m.bitBuf |= uint64(m.data[m.bytePos]) << (56 - m.bitCnt)
+		m.bytePos++
+		m.bitCnt += 8
+	}
+}
+
+// syncBitStream 将本地位缓存的已消费位置写回底层位流
+func (m *MMRDecompressor) syncBitStream() {
+	if m.stream == nil {
+		return
+	}
+	bitPos := uint64(m.bytePos)*8 - uint64(m.bitCnt)
+	m.stream.byteIdx = uint32(bitPos >> 3)
+	m.stream.bitIdx = uint32(bitPos & 7)
+}
+
+// getNextCode 预读当前码字并查表，不推进缓存位置
 // 入参: table 解码表
 // 返回: *mmrCode 码字条目, error 错误信息
 func (m *MMRDecompressor) getNextCode(table []*mmrCode) (*mmrCode, error) {
-	codeWord, err := m.getNextCodeWord()
-	if err != nil {
-		return nil, err
+	if m.bitCnt < firstLevelTableSize+secondLevelTableSize {
+		m.refill()
 	}
-	idx := (codeWord >> (codeOffset - firstLevelTableSize)) & firstLevelTableMask
-	res := table[idx]
+	if m.bitCnt == 0 {
+		return nil, errInsufficientMMR
+	}
+	res := table[m.bitBuf>>(64-firstLevelTableSize)]
 	if res != nil && res.subTable != nil {
-		idx2 := (codeWord >> (codeOffset - firstLevelTableSize - secondLevelTableSize)) & secondLevelTableMask
-		res = res.subTable[idx2]
+		res = res.subTable[(m.bitBuf>>(64-firstLevelTableSize-secondLevelTableSize))&secondLevelTableMask]
 	}
-	if res != nil && uint64(res.bitLength)+uint64(m.stream.bitIdx) > uint64(m.stream.GetByteLeft())*8 {
-		return nil, errors.New("insufficient mmr data")
+	if res != nil && uint8(res.bitLength) > m.bitCnt {
+		return nil, errInsufficientMMR
 	}
 	return res, nil
-}
-
-// getNextCodeWord 预读查表所需的码字位并对齐到查表窗口高位
-// 返回: int 编码字, error 错误信息
-func (m *MMRDecompressor) getNextCodeWord() (int, error) {
-	if !m.stream.IsInBounds() {
-		return 0, errors.New("insufficient mmr data")
-	}
-	const tableBits = firstLevelTableSize + secondLevelTableSize
-	return int(m.stream.peekNBits(tableBits)) << (codeOffset - tableBits), nil
 }
 
 // Uncompress 按MMR游程解码二值图像
@@ -224,6 +265,7 @@ func (m *MMRDecompressor) Uncompress() (*Image, error) {
 	if img == nil {
 		return nil, errors.New("failed to create image")
 	}
+	m.initBitCache()
 	currOffsets := make([]int, m.width+5)
 	refOffsets := make([]int, m.width+5)
 	refOffsets[0] = m.width
@@ -231,11 +273,13 @@ func (m *MMRDecompressor) Uncompress() (*Image, error) {
 	for y := 0; y < m.height; y++ {
 		if y&63 == 0 {
 			if err := checkContext(m.ctx); err != nil {
+				m.syncBitStream()
 				return nil, err
 			}
 		}
 		count, err := m.uncompress2D(refOffsets, refRunLength, currOffsets)
 		if err != nil {
+			m.syncBitStream()
 			return nil, err
 		}
 		if count > 0 {
@@ -245,7 +289,10 @@ func (m *MMRDecompressor) Uncompress() (*Image, error) {
 		refRunLength = count
 	}
 	m.detectAndSkipEOL()
-	m.stream.AlignByte()
+	m.syncBitStream()
+	if m.stream != nil {
+		m.stream.AlignByte()
+	}
 	return img, nil
 }
 
@@ -269,7 +316,8 @@ func (m *MMRDecompressor) uncompress2D(refOffsets []int, refRunLength int, currO
 		if code == nil {
 			return 0, errors.New("invalid mmr mode")
 		}
-		m.stream.SetBitPos(m.stream.GetBitPos() + uint32(code.bitLength))
+		m.bitBuf <<= uint(code.bitLength)
+		m.bitCnt -= uint8(code.bitLength)
 		switch code.runLength {
 		case mmrPass:
 			refIdx++
@@ -300,7 +348,8 @@ func (m *MMRDecompressor) uncompress2D(refOffsets []int, refRunLength int, currO
 					if c == nil {
 						return 0, errors.New("invalid code in horiz run")
 					}
-					m.stream.SetBitPos(m.stream.GetBitPos() + uint32(c.bitLength))
+					m.bitBuf <<= uint(c.bitLength)
+					m.bitCnt -= uint8(c.bitLength)
 					if c.runLength < 0 || c.runLength > m.width-bitPos-run {
 						return 0, errors.New("mmr error in horiz run")
 					}
@@ -405,7 +454,8 @@ func (m *MMRDecompressor) detectAndSkipEOL() {
 			break
 		}
 		if code != nil && code.runLength == mmrEOL {
-			m.stream.SetBitPos(m.stream.GetBitPos() + uint32(code.bitLength))
+			m.bitBuf <<= uint(code.bitLength)
+			m.bitCnt -= uint8(code.bitLength)
 		} else {
 			break
 		}

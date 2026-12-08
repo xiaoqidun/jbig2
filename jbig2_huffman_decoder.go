@@ -14,7 +14,10 @@
 
 package jbig2
 
-import "errors"
+import (
+	"errors"
+	"sync"
+)
 
 // maxHuffmanCodeLength 最大霍夫曼码长
 const maxHuffmanCodeLength = 32
@@ -78,14 +81,46 @@ type standardTableDef struct {
 	Lines []TableLine
 }
 
-// NewStandardTable 从标准表创建霍夫曼表
-// 索引无效时，表的IsOK方法返回false
+// standardHuffmanOnce与standardHuffmanTables缓存只读标准霍夫曼表单例
+var (
+	standardHuffmanOnce   sync.Once
+	standardHuffmanTables [16]*HuffmanTable
+)
+
+// initStandardHuffmanTables 预构建ITU-T T.88标准霍夫曼表1至15
+func initStandardHuffmanTables() {
+	for idx := 1; idx < len(kHuffmanTables); idx++ {
+		ht := &HuffmanTable{}
+		ht.parseFromStandardTable(idx)
+		standardHuffmanTables[idx] = ht
+	}
+}
+
+// standardTable 返回内部共享只读标准霍夫曼表单例，调用方不得修改
+// 入参: idx 表索引，范围为1至15
+// 返回: *HuffmanTable 霍夫曼表
+func standardTable(idx int) *HuffmanTable {
+	if idx < 1 || idx >= len(kHuffmanTables) {
+		return &HuffmanTable{}
+	}
+	standardHuffmanOnce.Do(initStandardHuffmanTables)
+	return standardHuffmanTables[idx]
+}
+
+// NewStandardTable 获取预构建的标准霍夫曼表独立副本，共享只读解码索引
+// 索引无效时返回无效表，表的IsOK方法返回false
 // 入参: idx 表索引，范围为1至15
 // 返回: *HuffmanTable 霍夫曼表
 func NewStandardTable(idx int) *HuffmanTable {
-	ht := &HuffmanTable{}
-	ht.parseFromStandardTable(idx)
-	return ht
+	base := standardTable(idx)
+	if !base.Ok {
+		return &HuffmanTable{}
+	}
+	copied := *base
+	copied.CODES = append([]HuffmanCode(nil), base.CODES...)
+	copied.RANGELEN = append([]int32(nil), base.RANGELEN...)
+	copied.RANGELOW = append([]int32(nil), base.RANGELOW...)
+	return &copied
 }
 
 // NewTableFromStream 从流创建霍夫曼表

@@ -70,6 +70,7 @@ type TRDProc struct {
 	SBHUFFRDY          *HuffmanTable
 	SBHUFFRSIZE        *HuffmanTable
 	SBRAT              [4]int8
+	fixedSymCodeLen    uint8
 	ctx                context.Context
 	budget             *decodeBudget
 }
@@ -187,9 +188,20 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 		}
 	}
 	decoder := NewHuffmanDecoder(stream)
-	symbolDecoder, err := newHuffmanCodeIndex(t.SBSYMCODES)
-	if err != nil {
-		return nil, err
+	var symbolDecoder *huffmanCodeIndex
+	if t.fixedSymCodeLen == 0 {
+		var err error
+		symbolDecoder, err = newHuffmanCodeIndex(t.SBSYMCODES)
+		if err != nil {
+			return nil, err
+		}
+	}
+	grrd := GRRDProc{
+		GRTEMPLATE: t.SBRTEMPLATE,
+		TPGRON:     false,
+		GRAT:       t.SBRAT,
+		ctx:        t.ctx,
+		budget:     t.budget,
 	}
 	var initialStript int32
 	if res := decoder.DecodeAValue(t.SBHUFFDT, &initialStript); res != 0 {
@@ -252,13 +264,22 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 				CURT = int32(val)
 			}
 			TI := int32(STRIPT + int64(CURT))
-			symbolIndex, err := symbolDecoder.Decode(stream)
-			if err != nil {
-				return nil, errors.New("failed to decode symbol id")
-			}
-			IDI := uint32(symbolIndex)
-			if IDI >= t.SBNUMSYMS {
-				return nil, errors.New("symbol id out of bounds")
+			var IDI uint32
+			if t.fixedSymCodeLen > 0 {
+				val, err := stream.ReadNBits(uint32(t.fixedSymCodeLen))
+				if err != nil || val >= t.SBNUMSYMS {
+					return nil, errors.New("failed to decode symbol id")
+				}
+				IDI = val
+			} else {
+				symbolIndex, err := symbolDecoder.Decode(stream)
+				if err != nil {
+					return nil, errors.New("failed to decode symbol id")
+				}
+				IDI = uint32(symbolIndex)
+				if IDI >= t.SBNUMSYMS {
+					return nil, errors.New("symbol id out of bounds")
+				}
 			}
 			var RI uint32 = 0
 			if t.SBREFINE {
@@ -301,22 +322,16 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 				if !okDX || !okDY {
 					return nil, errors.New("ref check failed")
 				}
-				pGRRD := NewGRRDProc()
-				pGRRD.GRW = WOI
-				pGRRD.GRH = HOI
-				pGRRD.GRTEMPLATE = t.SBRTEMPLATE
-				pGRRD.GRREFERENCE = IBOI
-				pGRRD.GRREFERENCEDX = refDX
-				pGRRD.GRREFERENCEDY = refDY
-				pGRRD.TPGRON = false
-				pGRRD.GRAT = t.SBRAT
-				pGRRD.ctx = t.ctx
-				pGRRD.budget = t.budget
+				grrd.GRW = WOI
+				grrd.GRH = HOI
+				grrd.GRREFERENCE = IBOI
+				grrd.GRREFERENCEDX = refDX
+				grrd.GRREFERENCEDY = refDY
 				subStream := NewBitStream(stream.GetPointer()[:uffrsize], stream.GetKey())
 				subStream.SetLittleEndian(stream.littleEndian)
 				pArithDecoder := NewArithDecoder(subStream)
 				var err error
-				IBI, err = pGRRD.Decode(pArithDecoder, grContexts)
+				IBI, err = grrd.Decode(pArithDecoder, grContexts)
 				if err != nil {
 					return nil, err
 				}
@@ -421,6 +436,9 @@ func (t *TRDProc) decodeArithInto(arithDecoder *ArithDecoder, grContexts []Arith
 			sbReg.Fill(true)
 		}
 	}
+	if arithDecoder == nil || arithDecoder.IsComplete() {
+		return nil, errors.New("arith decoder is complete")
+	}
 	var initialStript int32
 	if res, ok := pIADT.Decode(arithDecoder); !ok {
 		return nil, errors.New("failed to decode initial stript")
@@ -432,6 +450,13 @@ func (t *TRDProc) decodeArithInto(arithDecoder *ArithDecoder, grContexts []Arith
 	FIRSTS := int64(0)
 	NINSTANCES := uint32(0)
 	var refinementImage *Image
+	grrd := GRRDProc{
+		GRTEMPLATE: t.SBRTEMPLATE,
+		TPGRON:     false,
+		GRAT:       t.SBRAT,
+		ctx:        t.ctx,
+		budget:     t.budget,
+	}
 	for NINSTANCES < t.SBNUMINSTANCES {
 		if err := checkContext(t.ctx); err != nil {
 			return nil, err
@@ -529,18 +554,12 @@ func (t *TRDProc) decodeArithInto(arithDecoder *ArithDecoder, grContexts []Arith
 					refDX, okDX := checkTRDReferenceDimension(rdwi, 1, rdxi)
 					refDY, okDY := checkTRDReferenceDimension(rdhi, 1, rdyi)
 					if okW && okH && okDX && okDY {
-						pGRRD := NewGRRDProc()
-						pGRRD.GRW = WOI
-						pGRRD.GRH = HOI
-						pGRRD.GRTEMPLATE = t.SBRTEMPLATE
-						pGRRD.GRREFERENCE = IBOI
-						pGRRD.GRREFERENCEDX = refDX
-						pGRRD.GRREFERENCEDY = refDY
-						pGRRD.TPGRON = false
-						pGRRD.GRAT = t.SBRAT
-						pGRRD.ctx = t.ctx
-						pGRRD.budget = t.budget
-						IBI, err = pGRRD.decodeInto(arithDecoder, grContexts, refinementImage)
+						grrd.GRW = WOI
+						grrd.GRH = HOI
+						grrd.GRREFERENCE = IBOI
+						grrd.GRREFERENCEDX = refDX
+						grrd.GRREFERENCEDY = refDY
+						IBI, err = grrd.decodeInto(arithDecoder, grContexts, refinementImage)
 						if err != nil {
 							return nil, err
 						}

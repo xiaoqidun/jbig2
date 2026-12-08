@@ -14,13 +14,16 @@
 
 package jbig2
 
-import "errors"
+import (
+	"errors"
+	"math/bits"
+)
 
 // defaultAValue 算术编码区间寄存器A的初始值及归一化阈值
 const defaultAValue = 0x8000
 
-// arithQeStateCount 算术编码的概率状态数量
-const arithQeStateCount = 47
+// defaultAShifted 算术解码区间寄存器A左移16位后的初始值及归一化阈值
+const defaultAShifted = defaultAValue << 16
 
 // maxIaidCodeLen 符号标识算术解码器的最大编码位宽
 const maxIaidCodeLen = 24
@@ -54,6 +57,14 @@ var arithDecodeStates = func() (table [256]arithDecodeState) {
 		if qe.Switch {
 			table[state].nlps ^= 1
 		}
+	}
+	return
+}()
+
+// arithQeShifted 按概率状态和MPS位预计算的左移16位概率估计表
+var arithQeShifted = func() (table [256]uint32) {
+	for state := range table {
+		table[state] = uint32(kQeTable[state>>1].Qe) << 16
 	}
 	return
 }()
@@ -92,8 +103,11 @@ type ArithCtx struct {
 // ArithDecoder 算术解码器
 type ArithDecoder struct {
 	stream   *BitStream
+	data     []byte
+	pos      uint32
 	b        uint8
 	c        uint32
+	cLimit   uint32
 	a        uint32
 	ct       uint32
 	complete bool
@@ -148,16 +162,19 @@ func (c *ArithCtx) I() uint8 {
 // 入参: stream 位流
 // 返回: *ArithDecoder 解码器
 func NewArithDecoder(stream *BitStream) *ArithDecoder {
-	ad := &ArithDecoder{stream: stream, a: defaultAValue}
+	ad := &ArithDecoder{stream: stream, a: defaultAShifted, cLimit: defaultAShifted - 1}
 	if stream == nil || !stream.IsInBounds() {
 		ad.complete = true
 		return ad
 	}
-	ad.b = stream.GetCurByteArith()
+	ad.data = stream.data
+	ad.pos = stream.byteIdx
+	ad.b = ad.data[ad.pos]
 	ad.c = (uint32(ad.b) ^ 0xff) << 16
 	ad.byteIn()
 	ad.c = ad.c << 7
 	ad.ct = ad.ct - 7
+	ad.cLimit = max(ad.c, defaultAShifted-1)
 	return ad
 }
 
@@ -165,47 +182,40 @@ func NewArithDecoder(stream *BitStream) *ArithDecoder {
 // 入参: cx 上下文
 // 返回: int 解码后的位值
 func (ad *ArithDecoder) Decode(cx *ArithCtx) int {
+	ad.a -= arithQeShifted[cx.state]
+	if ad.a <= ad.cLimit {
+		return ad.decodeSlow(cx)
+	}
+	return int(cx.state & 1)
+}
+
+// decodeSlow 处理需要归一化或LPS交换的算术解码慢路径
+// 入参: cx 上下文
+// 返回: int 解码后的位值
+func (ad *ArithDecoder) decodeSlow(cx *ArithCtx) int {
 	qe := &arithDecodeStates[cx.state]
-	qeValue := qe.qe
+	qeValue := qe.qe << 16
 	mps := int(cx.state & 1)
-	ad.a -= qeValue
-	if (ad.c >> 16) < ad.a {
-		if (ad.a & defaultAValue) != 0 {
-			return mps
-		}
-		d := mps
+	if ad.c < ad.a {
 		if ad.a < qeValue {
-			d ^= 1
+			mps ^= 1
 			cx.state = qe.nlps
 		} else {
 			cx.state = qe.nmps
 		}
-		ad.readValueA()
-		return d
-	}
-	ad.c -= ad.a << 16
-	d := mps
-	if ad.a < qeValue {
-		cx.state = qe.nmps
 	} else {
-		d ^= 1
-		cx.state = qe.nlps
+		ad.c -= ad.a
+		if ad.a < qeValue {
+			cx.state = qe.nmps
+		} else {
+			mps ^= 1
+			cx.state = qe.nlps
+		}
+		ad.a = qeValue
 	}
-	ad.a = qeValue
 	ad.readValueA()
-	return d
-}
-
-// tryDecodeFast 尝试无需重归一化的MPS解码
-// 入参: cx 上下文
-// 返回: int 解码值, bool 是否命中快速路径
-func (ad *ArithDecoder) tryDecodeFast(cx *ArithCtx) (int, bool) {
-	a := ad.a - arithDecodeStates[cx.state].qe
-	if (ad.c>>16) < a && (a&defaultAValue) != 0 {
-		ad.a = a
-		return int(cx.state & 1), true
-	}
-	return 0, false
+	ad.cLimit = max(ad.c, defaultAShifted-1)
+	return mps
 }
 
 // IsComplete 是否因无输入数据而无法继续算术解码
@@ -217,22 +227,41 @@ func (ad *ArithDecoder) IsComplete() bool {
 
 // byteIn 补充算术码字，处理字节填充和终止标记
 func (ad *ArithDecoder) byteIn() {
+	if ad.stream == nil {
+		ad.b = 0xff
+		ad.ct = 8
+		return
+	}
+	size := uint32(len(ad.data))
 	if ad.b == 0xff {
-		b1 := ad.stream.GetNextByteArith()
+		var b1 uint8 = 0xff
+		if uint64(ad.pos)+1 < uint64(size) {
+			b1 = ad.data[ad.pos+1]
+		}
 		if b1 > 0x8f {
 			ad.ct = 8
-		} else {
-			ad.stream.IncByteIdx()
-			ad.b = b1
-			ad.c = ad.c + 0xfe00 - (uint32(ad.b) << 9)
-			ad.ct = 7
+			return
 		}
-	} else {
-		ad.stream.IncByteIdx()
-		ad.b = ad.stream.GetCurByteArith()
-		ad.c = ad.c + 0xff00 - (uint32(ad.b) << 8)
-		ad.ct = 8
+		ad.pos++
+		ad.stream.byteIdx = ad.pos
+		ad.stream.bitIdx = 0
+		ad.b = b1
+		ad.c = ad.c + 0xfe00 - (uint32(b1) << 9)
+		ad.ct = 7
+		return
 	}
+	if ad.pos < size {
+		ad.pos++
+	}
+	ad.stream.byteIdx = ad.pos
+	ad.stream.bitIdx = 0
+	if ad.pos < size {
+		ad.b = ad.data[ad.pos]
+	} else {
+		ad.b = 0xff
+	}
+	ad.c = ad.c + 0xff00 - (uint32(ad.b) << 8)
+	ad.ct = 8
 }
 
 // advancePastArithTerminator 将位流定位到算术编码终止标记之后
@@ -251,16 +280,24 @@ func advancePastArithTerminator(stream *BitStream) {
 
 // readValueA 归一化算术编码区间并补充码字位
 func (ad *ArithDecoder) readValueA() {
+	shift := uint32(bits.LeadingZeros32(ad.a))
+	ad.a <<= shift
+	if shift <= ad.ct {
+		ad.c <<= shift
+		ad.ct -= shift
+		return
+	}
+	ad.c <<= ad.ct
+	shift -= ad.ct
 	for {
-		if ad.ct == 0 {
-			ad.byteIn()
+		ad.byteIn()
+		if shift <= ad.ct {
+			ad.c <<= shift
+			ad.ct -= shift
+			return
 		}
-		ad.a <<= 1
-		ad.c <<= 1
-		ad.ct--
-		if (ad.a & defaultAValue) != 0 {
-			break
-		}
+		ad.c <<= ad.ct
+		shift -= ad.ct
 	}
 }
 

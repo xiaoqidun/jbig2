@@ -71,6 +71,19 @@ func (b *BitStream) ReadNBits(bits uint32) (uint32, error) {
 	if bits == 0 {
 		return 0, nil
 	}
+	if available := uint32(8 - b.bitIdx); bits <= available {
+		if !b.IsInBounds() {
+			return 0, errors.New("insufficient data")
+		}
+		shift := available - bits
+		result := (uint32(b.data[b.byteIdx]) >> shift) & ((uint32(1) << bits) - 1)
+		b.bitIdx += bits
+		if b.bitIdx == 8 {
+			b.byteIdx++
+			b.bitIdx = 0
+		}
+		return result, nil
+	}
 	bitPos := uint64(b.byteIdx)*8 + uint64(b.bitIdx)
 	if bitPos+uint64(bits) > uint64(len(b.data))*8 {
 		return 0, errors.New("insufficient data")
@@ -93,39 +106,6 @@ func (b *BitStream) ReadNBits(bits uint32) (uint32, error) {
 		bits -= count
 	}
 	return result, nil
-}
-
-// peekNBits 预读指定位数，不推进位置，不足部分补零
-// 入参: bits 位数
-// 返回: uint32 读取值
-func (b *BitStream) peekNBits(bits uint32) uint32 {
-	bitPos := uint64(b.byteIdx)*8 + uint64(b.bitIdx)
-	available := uint64(len(b.data))*8 - bitPos
-	count := bits
-	if uint64(count) > available {
-		count = uint32(available)
-	}
-	byteIdx := b.byteIdx
-	bitIdx := b.bitIdx
-	remaining := count
-	var result uint32
-	for remaining > 0 {
-		byteBits := uint32(8 - bitIdx)
-		read := remaining
-		if read > byteBits {
-			read = byteBits
-		}
-		shift := byteBits - read
-		mask := uint32(1<<read) - 1
-		result = (result << read) | (uint32(b.data[byteIdx]>>shift) & mask)
-		bitIdx += read
-		if bitIdx == 8 {
-			byteIdx++
-			bitIdx = 0
-		}
-		remaining -= read
-	}
-	return result << (bits - count)
 }
 
 // ReadNBitsInt32 读取指定位数并转换为int32

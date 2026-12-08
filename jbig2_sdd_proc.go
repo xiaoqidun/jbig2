@@ -72,7 +72,39 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 	if err != nil {
 		return nil, err
 	}
-	SDNEWSYMS := make([]*Image, s.SDNUMNEWSYMS)
+	allSyms := make([]*Image, s.SDNUMINSYMS, s.SDNUMINSYMS+s.SDNUMNEWSYMS)
+	copy(allSyms, s.SDINSYMS)
+	grd := GRDProc{
+		GBTEMPLATE: s.SDTEMPLATE,
+		ctx:        s.ctx,
+		budget:     s.budget,
+	}
+	copy(grd.GBAT[:], s.SDAT[:])
+	grrd := GRRDProc{
+		GRTEMPLATE: s.SDRTEMPLATE,
+		GRAT:       s.SDRAT,
+		ctx:        s.ctx,
+		budget:     s.budget,
+	}
+	trd := TRDProc{
+		SBHUFF:      s.SDHUFF,
+		SBREFINE:    true,
+		SBSTRIPS:    1,
+		SBCOMBOP:    ComposeOr,
+		REFCORNER:   JBig2CornerTopLeft,
+		SBRTEMPLATE: s.SDRTEMPLATE,
+		SBRAT:       s.SDRAT,
+		ctx:         s.ctx,
+		budget:      s.budget,
+	}
+	ids := IntDecoderState{
+		IADT: IADT, IAFS: IAFS, IADS: IADS, IAIT: IAIT,
+		IARI: IARI, IARDW: IARDW, IARDH: IARDH, IARDX: IARDX, IARDY: IARDY,
+		IAID: IAID,
+	}
+	if arithDecoder == nil || arithDecoder.IsComplete() {
+		return nil, errors.New("arith decoder is complete")
+	}
 	HCHEIGHT := uint32(0)
 	NSYMSDECODED := uint32(0)
 	var symMem uint64
@@ -108,22 +140,14 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 				return nil, errors.New("image width too large")
 			}
 			if HCHEIGHT == 0 || SYMWIDTH == 0 {
+				allSyms = append(allSyms, nil)
 				NSYMSDECODED++
 				continue
 			}
 			if !s.SDREFAGG {
-				pGRD := NewGRDProc()
-				pGRD.MMR = false
-				pGRD.GBW = SYMWIDTH
-				pGRD.GBH = HCHEIGHT
-				pGRD.GBTEMPLATE = s.SDTEMPLATE
-				pGRD.TPGDON = false
-				pGRD.USESKIP = false
-				pGRD.ctx = s.ctx
-				pGRD.budget = s.budget
-				copy(pGRD.GBAT[:], s.SDAT[:])
-				var err error
-				BS, err = pGRD.DecodeArith(arithDecoder, gbContexts)
+				grd.GBW = SYMWIDTH
+				grd.GBH = HCHEIGHT
+				BS, err = grd.DecodeArith(arithDecoder, gbContexts)
 				if err != nil {
 					return nil, err
 				}
@@ -133,36 +157,14 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 					return nil, errors.New("failed to decode refaggninst")
 				}
 				if REFAGGNINST > 1 {
-					pDecoder := NewTRDProc()
-					pDecoder.SBHUFF = s.SDHUFF
-					pDecoder.SBREFINE = true
-					pDecoder.SBW = SYMWIDTH
-					pDecoder.SBH = HCHEIGHT
-					pDecoder.SBNUMINSTANCES = uint32(REFAGGNINST)
-					pDecoder.SBSTRIPS = 1
-					pDecoder.SBNUMSYMS = s.SDNUMINSYMS + NSYMSDECODED
-					pDecoder.SBSYMCODELEN = ceilLog2(pDecoder.SBNUMSYMS)
-					pDecoder.SBSYMS = make([]*Image, pDecoder.SBNUMSYMS)
-					copy(pDecoder.SBSYMS, s.SDINSYMS)
-					for i := 0; i < int(NSYMSDECODED); i++ {
-						pDecoder.SBSYMS[int(s.SDNUMINSYMS)+i] = SDNEWSYMS[i]
-					}
-					pDecoder.SBDEFPIXEL = false
-					pDecoder.SBCOMBOP = ComposeOr
-					pDecoder.TRANSPOSED = false
-					pDecoder.REFCORNER = JBig2CornerTopLeft
-					pDecoder.SBDSOFFSET = 0
-					pDecoder.SBRTEMPLATE = s.SDRTEMPLATE
-					pDecoder.SBRAT = s.SDRAT
-					pDecoder.ctx = s.ctx
-					pDecoder.budget = s.budget
-					ids := &IntDecoderState{
-						IADT: IADT, IAFS: IAFS, IADS: IADS, IAIT: IAIT,
-						IARI: IARI, IARDW: IARDW, IARDH: IARDH, IARDX: IARDX, IARDY: IARDY,
-						IAID: IAID,
-					}
-					var err error
-					BS, err = pDecoder.DecodeArith(arithDecoder, grContexts, ids)
+					count := s.SDNUMINSYMS + NSYMSDECODED
+					trd.SBW = SYMWIDTH
+					trd.SBH = HCHEIGHT
+					trd.SBNUMINSTANCES = uint32(REFAGGNINST)
+					trd.SBNUMSYMS = count
+					trd.SBSYMCODELEN = ceilLog2(count)
+					trd.SBSYMS = allSyms[:count:count]
+					BS, err = trd.DecodeArith(arithDecoder, grContexts, &ids)
 					if err != nil {
 						return nil, err
 					}
@@ -175,12 +177,7 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 					if uint32(IDI) >= SBNUMSYMS {
 						return nil, errors.New("idi out of bounds")
 					}
-					var sbsyms_idi *Image
-					if uint32(IDI) < s.SDNUMINSYMS {
-						sbsyms_idi = s.SDINSYMS[IDI]
-					} else {
-						sbsyms_idi = SDNEWSYMS[uint32(IDI)-s.SDNUMINSYMS]
-					}
+					sbsyms_idi := allSyms[IDI]
 					if sbsyms_idi == nil {
 						return nil, errors.New("referenced symbol is nil")
 					}
@@ -192,21 +189,15 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 					if !ok {
 						return nil, errors.New("failed to decode refinement y")
 					}
-					pGRRD := NewGRRDProc()
-					pGRRD.GRW = SYMWIDTH
-					pGRRD.GRH = HCHEIGHT
-					pGRRD.GRTEMPLATE = s.SDRTEMPLATE
-					pGRRD.GRREFERENCE = sbsyms_idi
-					pGRRD.GRREFERENCEDX = RDXI
-					pGRRD.GRREFERENCEDY = RDYI
-					pGRRD.TPGRON = false
-					pGRRD.GRAT = s.SDRAT
-					pGRRD.ctx = s.ctx
-					pGRRD.budget = s.budget
+					grrd.GRW = SYMWIDTH
+					grrd.GRH = HCHEIGHT
+					grrd.GRREFERENCE = sbsyms_idi
+					grrd.GRREFERENCEDX = RDXI
+					grrd.GRREFERENCEDY = RDYI
 					if s.implicitRefinement && !s.SDRTEMPLATE {
-						BS, err = pGRRD.decodeReferenceTemplate0(arithDecoder, grContexts)
+						BS, err = grrd.decodeReferenceTemplate0(arithDecoder, grContexts)
 					} else {
-						BS, err = pGRRD.Decode(arithDecoder, grContexts)
+						BS, err = grrd.Decode(arithDecoder, grContexts)
 					}
 					if err != nil {
 						return nil, err
@@ -219,13 +210,14 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 					return nil, err
 				}
 			}
-			SDNEWSYMS[NSYMSDECODED] = BS
+			allSyms = append(allSyms, BS)
 			NSYMSDECODED++
 			if s.implicitRefinement && NSYMSDECODED == s.SDNUMNEWSYMS {
 				break
 			}
 		}
 	}
+	SDNEWSYMS := allSyms[s.SDNUMINSYMS:]
 	EXFLAGS := make([]bool, s.SDNUMINSYMS+s.SDNUMNEWSYMS)
 	CUREXFLAG := false
 	EXINDEX := uint32(0)
@@ -296,22 +288,58 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 	huffmanDecoder := NewHuffmanDecoder(stream)
 	SBSYMCODELEN := max(uint32(ceilLog2(s.SDNUMINSYMS+s.SDNUMNEWSYMS)), 1)
 	individualMMR := false
-	SDNEWSYMS := make([]*Image, s.SDNUMNEWSYMS)
+	var SDNEWSYMS []*Image
+	var allSyms []*Image
 	var SDNEWSYMWIDTHS []uint32
-	if !s.SDREFAGG {
+	var aggregateTables [8]*HuffmanTable
+	var trd TRDProc
+	var grrd GRRDProc
+	grd := GRDProc{
+		MMR:    true,
+		ctx:    s.ctx,
+		budget: s.budget,
+	}
+	if s.SDREFAGG {
+		allSyms = make([]*Image, s.SDNUMINSYMS, s.SDNUMINSYMS+s.SDNUMNEWSYMS)
+		copy(allSyms, s.SDINSYMS)
+		aggregateTables = [8]*HuffmanTable{
+			standardTable(6), standardTable(8), standardTable(11),
+			standardTable(15), standardTable(15), standardTable(15),
+			standardTable(15), standardTable(1),
+		}
+		trd = TRDProc{
+			SBHUFF:          s.SDHUFF,
+			SBREFINE:        true,
+			SBSTRIPS:        1,
+			SBCOMBOP:        ComposeOr,
+			REFCORNER:       JBig2CornerTopLeft,
+			SBHUFFFS:        aggregateTables[0],
+			SBHUFFDS:        aggregateTables[1],
+			SBHUFFDT:        aggregateTables[2],
+			SBHUFFRDW:       aggregateTables[3],
+			SBHUFFRDH:       aggregateTables[4],
+			SBHUFFRDX:       aggregateTables[5],
+			SBHUFFRDY:       aggregateTables[6],
+			SBHUFFRSIZE:     aggregateTables[7],
+			SBRTEMPLATE:     s.SDRTEMPLATE,
+			SBRAT:           s.SDRAT,
+			fixedSymCodeLen: uint8(SBSYMCODELEN),
+			ctx:             s.ctx,
+			budget:          s.budget,
+		}
+		grrd = GRRDProc{
+			GRTEMPLATE: s.SDRTEMPLATE,
+			GRAT:       s.SDRAT,
+			ctx:        s.ctx,
+			budget:     s.budget,
+		}
+	} else {
+		SDNEWSYMS = make([]*Image, s.SDNUMNEWSYMS)
 		SDNEWSYMWIDTHS = make([]uint32, s.SDNUMNEWSYMS)
 	}
 	HCHEIGHT := uint32(0)
 	NSYMSDECODED := uint32(0)
 	var symMem uint64
-	var aggregateTables [8]*HuffmanTable
-	if s.SDREFAGG {
-		aggregateTables = [8]*HuffmanTable{
-			NewStandardTable(6), NewStandardTable(8), NewStandardTable(11),
-			NewStandardTable(15), NewStandardTable(15), NewStandardTable(15),
-			NewStandardTable(15), NewStandardTable(1),
-		}
-	}
 	for NSYMSDECODED < s.SDNUMNEWSYMS {
 		if err := checkContext(s.ctx); err != nil {
 			return nil, err
@@ -355,6 +383,9 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 				TOTWIDTH += SYMWIDTH
 			}
 			if HCHEIGHT == 0 || SYMWIDTH == 0 {
+				if s.SDREFAGG {
+					allSyms = append(allSyms, nil)
+				}
 				NSYMSDECODED++
 				continue
 			}
@@ -365,65 +396,27 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 					return nil, errors.New("failed to decode refaggninst")
 				}
 				if REFAGGNINST > 1 {
-					pDecoder := NewTRDProc()
-					pDecoder.SBHUFF = s.SDHUFF
-					pDecoder.SBREFINE = true
-					pDecoder.SBW = SYMWIDTH
-					pDecoder.SBH = HCHEIGHT
-					pDecoder.SBNUMINSTANCES = uint32(REFAGGNINST)
-					pDecoder.SBSTRIPS = 1
-					pDecoder.SBNUMSYMS = s.SDNUMINSYMS + NSYMSDECODED
-					pDecoder.SBSYMCODES = make([]HuffmanCode, pDecoder.SBNUMSYMS)
-					for i := uint32(0); i < pDecoder.SBNUMSYMS; i++ {
-						pDecoder.SBSYMCODES[i].Codelen = int32(SBSYMCODELEN)
-						pDecoder.SBSYMCODES[i].Code = int32(i)
-					}
-					pDecoder.SBSYMS = make([]*Image, pDecoder.SBNUMSYMS)
-					copy(pDecoder.SBSYMS, s.SDINSYMS)
-					for i := 0; i < int(NSYMSDECODED); i++ {
-						pDecoder.SBSYMS[int(s.SDNUMINSYMS)+i] = SDNEWSYMS[i]
-					}
-					pDecoder.SBDEFPIXEL = false
-					pDecoder.SBCOMBOP = ComposeOr
-					pDecoder.TRANSPOSED = false
-					pDecoder.REFCORNER = JBig2CornerTopLeft
-					pDecoder.SBDSOFFSET = 0
-					pDecoder.SBHUFFFS = aggregateTables[0]
-					pDecoder.SBHUFFDS = aggregateTables[1]
-					pDecoder.SBHUFFDT = aggregateTables[2]
-					pDecoder.SBHUFFRDW = aggregateTables[3]
-					pDecoder.SBHUFFRDH = aggregateTables[4]
-					pDecoder.SBHUFFRDX = aggregateTables[5]
-					pDecoder.SBHUFFRDY = aggregateTables[6]
-					pDecoder.SBHUFFRSIZE = aggregateTables[7]
-					pDecoder.SBRTEMPLATE = s.SDRTEMPLATE
-					pDecoder.SBRAT = s.SDRAT
-					pDecoder.ctx = s.ctx
-					pDecoder.budget = s.budget
+					count := s.SDNUMINSYMS + NSYMSDECODED
+					trd.SBW = SYMWIDTH
+					trd.SBH = HCHEIGHT
+					trd.SBNUMINSTANCES = uint32(REFAGGNINST)
+					trd.SBNUMSYMS = count
+					trd.SBSYMS = allSyms[:count:count]
 					var err error
-					BS, err = pDecoder.DecodeHuffman(stream, grContexts)
+					BS, err = trd.DecodeHuffman(stream, grContexts)
 					if err != nil {
 						return nil, err
 					}
 				} else if REFAGGNINST == 1 {
 					SBNUMSYMS := s.SDNUMINSYMS + NSYMSDECODED
-					IDI := uint32(0)
-					for n := uint32(0); n < SBSYMCODELEN; n++ {
-						val, err := stream.Read1Bit()
-						if err != nil {
-							return nil, err
-						}
-						IDI = (IDI << 1) | val
+					IDI, err := stream.ReadNBits(SBSYMCODELEN)
+					if err != nil {
+						return nil, err
 					}
 					if IDI >= SBNUMSYMS {
 						return nil, errors.New("idi out of bounds")
 					}
-					var sbsyms_idi *Image
-					if IDI < s.SDNUMINSYMS {
-						sbsyms_idi = s.SDINSYMS[IDI]
-					} else {
-						sbsyms_idi = SDNEWSYMS[IDI-s.SDNUMINSYMS]
-					}
+					sbsyms_idi := allSyms[IDI]
 					if sbsyms_idi == nil {
 						return nil, errors.New("referenced symbol is nil")
 					}
@@ -437,22 +430,15 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 					if nVal < 0 || uint64(nVal) > uint64(stream.GetByteLeft()) {
 						return nil, errors.New("invalid refinement size")
 					}
-					pGRRD := NewGRRDProc()
-					pGRRD.GRW = SYMWIDTH
-					pGRRD.GRH = HCHEIGHT
-					pGRRD.GRTEMPLATE = s.SDRTEMPLATE
-					pGRRD.GRREFERENCE = sbsyms_idi
-					pGRRD.GRREFERENCEDX = RDXI
-					pGRRD.GRREFERENCEDY = RDYI
-					pGRRD.TPGRON = false
-					pGRRD.GRAT = s.SDRAT
-					pGRRD.ctx = s.ctx
-					pGRRD.budget = s.budget
+					grrd.GRW = SYMWIDTH
+					grrd.GRH = HCHEIGHT
+					grrd.GRREFERENCE = sbsyms_idi
+					grrd.GRREFERENCEDX = RDXI
+					grrd.GRREFERENCEDY = RDYI
 					subStream := NewBitStream(stream.GetPointer()[:nVal], stream.GetKey())
 					subStream.SetLittleEndian(stream.littleEndian)
 					arithDecoder := NewArithDecoder(subStream)
-					var err error
-					BS, err = pGRRD.Decode(arithDecoder, grContexts)
+					BS, err = grrd.Decode(arithDecoder, grContexts)
 					if err != nil {
 						return nil, err
 					}
@@ -464,7 +450,7 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 						return nil, err
 					}
 				}
-				SDNEWSYMS[NSYMSDECODED] = BS
+				allSyms = append(allSyms, BS)
 			}
 			if !s.SDREFAGG {
 				SDNEWSYMWIDTHS[NSYMSDECODED] = SYMWIDTH
@@ -510,14 +496,10 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 					BHC, mmrErr = mmrDec.Uncompress()
 					mmrFailed = mmrErr != nil
 				} else {
-					pGRD := NewGRDProc()
-					pGRD.MMR = true
-					pGRD.GBW = TOTWIDTH
-					pGRD.GBH = HCHEIGHT
-					pGRD.ctx = s.ctx
-					pGRD.budget = s.budget
-					mmrFailed = pGRD.StartDecodeMMR(&BHC, mmrStream) == JBig2SegmentError
-					mmrErr = pGRD.err
+					grd.GBW = TOTWIDTH
+					grd.GBH = HCHEIGHT
+					mmrFailed = grd.StartDecodeMMR(&BHC, mmrStream) == JBig2SegmentError
+					mmrErr = grd.err
 				}
 				if mmrFailed || BHC == nil {
 					if mmrErr != nil && (errors.Is(mmrErr, ErrLimitExceeded) || checkContext(s.ctx) != nil) {
@@ -564,11 +546,14 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 			}
 		}
 	}
+	if s.SDREFAGG {
+		SDNEWSYMS = allSyms[s.SDNUMINSYMS:]
+	}
 	EXFLAGS := make([]bool, s.SDNUMINSYMS+s.SDNUMNEWSYMS)
 	CUREXFLAG := false
 	EXINDEX := uint32(0)
 	num_ex_syms := uint32(0)
-	pTable := NewStandardTable(1)
+	pTable := standardTable(1)
 	implicit := false
 	for EXINDEX < s.SDNUMINSYMS+s.SDNUMNEWSYMS {
 		var EXRUNLENGTH int32

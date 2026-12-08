@@ -894,9 +894,9 @@ func (d *Document) parseSymbolDict(segment *Segment) Result {
 		}
 		tableIdx := 0
 		if cSDHUFFDH == 0 {
-			sdd.SDHUFFDH = NewStandardTable(4)
+			sdd.SDHUFFDH = standardTable(4)
 		} else if cSDHUFFDH == 1 {
-			sdd.SDHUFFDH = NewStandardTable(5)
+			sdd.SDHUFFDH = standardTable(5)
 		} else {
 			if tableIdx < len(tableSegments) {
 				sdd.SDHUFFDH = tableSegments[tableIdx].HuffmanTable
@@ -906,9 +906,9 @@ func (d *Document) parseSymbolDict(segment *Segment) Result {
 			}
 		}
 		if cSDHUFFDW == 0 {
-			sdd.SDHUFFDW = NewStandardTable(2)
+			sdd.SDHUFFDW = standardTable(2)
 		} else if cSDHUFFDW == 1 {
-			sdd.SDHUFFDW = NewStandardTable(3)
+			sdd.SDHUFFDW = standardTable(3)
 		} else {
 			if tableIdx < len(tableSegments) {
 				sdd.SDHUFFDW = tableSegments[tableIdx].HuffmanTable
@@ -918,7 +918,7 @@ func (d *Document) parseSymbolDict(segment *Segment) Result {
 			}
 		}
 		if cSDHUFFBMSIZE == 0 {
-			sdd.SDHUFFBMSIZE = NewStandardTable(1)
+			sdd.SDHUFFBMSIZE = standardTable(1)
 		} else {
 			if tableIdx < len(tableSegments) {
 				sdd.SDHUFFBMSIZE = tableSegments[tableIdx].HuffmanTable
@@ -929,7 +929,7 @@ func (d *Document) parseSymbolDict(segment *Segment) Result {
 		}
 		if sdd.SDREFAGG {
 			if cSDHUFFAGGINST == 0 {
-				sdd.SDHUFFAGGINST = NewStandardTable(1)
+				sdd.SDHUFFAGGINST = standardTable(1)
 			} else {
 				if tableIdx < len(tableSegments) {
 					sdd.SDHUFFAGGINST = tableSegments[tableIdx].HuffmanTable
@@ -1402,60 +1402,60 @@ func (d *Document) parseTextRegionData(segment *Segment, includeRunCode bool) Re
 			return nil
 		}
 		if cSBHUFFFS == 0 {
-			pTRD.SBHUFFFS = d.GetHuffmanTable(6)
+			pTRD.SBHUFFFS = standardTable(6)
 		} else if cSBHUFFFS == 1 {
-			pTRD.SBHUFFFS = d.GetHuffmanTable(7)
+			pTRD.SBHUFFFS = standardTable(7)
 		} else {
 			pTRD.SBHUFFFS = getUserTable()
 		}
 		if cSBHUFFDS == 0 {
-			pTRD.SBHUFFDS = d.GetHuffmanTable(8)
+			pTRD.SBHUFFDS = standardTable(8)
 		} else if cSBHUFFDS == 1 {
-			pTRD.SBHUFFDS = d.GetHuffmanTable(9)
+			pTRD.SBHUFFDS = standardTable(9)
 		} else if cSBHUFFDS == 2 {
-			pTRD.SBHUFFDS = d.GetHuffmanTable(10)
+			pTRD.SBHUFFDS = standardTable(10)
 		} else {
 			pTRD.SBHUFFDS = getUserTable()
 		}
 		if cSBHUFFDT == 0 {
-			pTRD.SBHUFFDT = d.GetHuffmanTable(11)
+			pTRD.SBHUFFDT = standardTable(11)
 		} else if cSBHUFFDT == 1 {
-			pTRD.SBHUFFDT = d.GetHuffmanTable(12)
+			pTRD.SBHUFFDT = standardTable(12)
 		} else if cSBHUFFDT == 2 {
-			pTRD.SBHUFFDT = d.GetHuffmanTable(13)
+			pTRD.SBHUFFDT = standardTable(13)
 		} else {
 			pTRD.SBHUFFDT = getUserTable()
 		}
 		if cSBHUFFRDW == 0 {
-			pTRD.SBHUFFRDW = d.GetHuffmanTable(14)
+			pTRD.SBHUFFRDW = standardTable(14)
 		} else if cSBHUFFRDW == 1 {
-			pTRD.SBHUFFRDW = d.GetHuffmanTable(15)
+			pTRD.SBHUFFRDW = standardTable(15)
 		} else {
 			pTRD.SBHUFFRDW = getUserTable()
 		}
 		if cSBHUFFRDH == 0 {
-			pTRD.SBHUFFRDH = d.GetHuffmanTable(14)
+			pTRD.SBHUFFRDH = standardTable(14)
 		} else if cSBHUFFRDH == 1 {
-			pTRD.SBHUFFRDH = d.GetHuffmanTable(15)
+			pTRD.SBHUFFRDH = standardTable(15)
 		} else {
 			pTRD.SBHUFFRDH = getUserTable()
 		}
 		if cSBHUFFRDX == 0 {
-			pTRD.SBHUFFRDX = d.GetHuffmanTable(14)
+			pTRD.SBHUFFRDX = standardTable(14)
 		} else if cSBHUFFRDX == 1 {
-			pTRD.SBHUFFRDX = d.GetHuffmanTable(15)
+			pTRD.SBHUFFRDX = standardTable(15)
 		} else {
 			pTRD.SBHUFFRDX = getUserTable()
 		}
 		if cSBHUFFRDY == 0 {
-			pTRD.SBHUFFRDY = d.GetHuffmanTable(14)
+			pTRD.SBHUFFRDY = standardTable(14)
 		} else if cSBHUFFRDY == 1 {
-			pTRD.SBHUFFRDY = d.GetHuffmanTable(15)
+			pTRD.SBHUFFRDY = standardTable(15)
 		} else {
 			pTRD.SBHUFFRDY = getUserTable()
 		}
 		if cSBHUFFRSIZE == 0 {
-			pTRD.SBHUFFRSIZE = d.GetHuffmanTable(1)
+			pTRD.SBHUFFRSIZE = standardTable(1)
 		} else {
 			pTRD.SBHUFFRSIZE = getUserTable()
 		}

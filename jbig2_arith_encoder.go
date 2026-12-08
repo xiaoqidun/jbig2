@@ -14,6 +14,8 @@
 
 package jbig2
 
+import "math/bits"
+
 // arithEncoder 算术编码寄存器与输出缓冲
 type arithEncoder struct {
 	a       uint32
@@ -33,54 +35,57 @@ func newArithEncoder(limit int) *arithEncoder {
 	return &arithEncoder{a: defaultAValue, ct: 12, limit: limit}
 }
 
-// tryEncodeFast 尝试无需重归一化的MPS编码
-// 入参: cx 上下文, bit 像素位
-// 返回: bool 是否完成编码
-func (e *arithEncoder) tryEncodeFast(cx *ArithCtx, bit uint8) bool {
-	if bit != cx.state&1 {
-		return false
-	}
-	qe := arithDecodeStates[cx.state].qe
-	a := e.a - qe
-	if a&defaultAValue == 0 {
-		return false
-	}
-	e.a = a
-	e.c += qe
-	return true
-}
-
 // encode 编码一个二进制符号并更新上下文
 // 入参: cx 上下文, bit 像素位
 func (e *arithEncoder) encode(cx *ArithCtx, bit uint8) {
+	if !e.encodeFast(cx, bit) {
+		e.encodeSlow(cx, bit)
+	}
+}
+
+// encodeFast 执行无需重归一化的快速MPS编码并预减区间宽度
+// 入参: cx 上下文, bit 像素位
+// 返回: bool 是否完成编码
+func (e *arithEncoder) encodeFast(cx *ArithCtx, bit uint8) bool {
+	qe := arithDecodeStates[cx.state].qe
+	e.a -= qe
+	if bit == cx.state&1 && e.a >= defaultAValue {
+		e.c += qe
+		return true
+	}
+	return false
+}
+
+// encodeSlow 处理需要归一化或LPS交换的算术编码慢路径
+// 入参: cx 上下文, bit 像素位
+func (e *arithEncoder) encodeSlow(cx *ArithCtx, bit uint8) {
 	state := arithDecodeStates[cx.state]
-	e.a -= state.qe
+	qe := state.qe
 	if bit == cx.state&1 {
-		if e.a&defaultAValue != 0 {
-			e.c += state.qe
-			return
-		}
-		if e.a < state.qe {
-			e.a = state.qe
+		if e.a < qe {
+			e.a = qe
 		} else {
-			e.c += state.qe
+			e.c += qe
 		}
 		cx.state = state.nmps
 	} else {
-		if e.a < state.qe {
-			e.c += state.qe
+		if e.a < qe {
+			e.c += qe
 		} else {
-			e.a = state.qe
+			e.a = qe
 		}
 		cx.state = state.nlps
 	}
-	for e.a&defaultAValue == 0 {
-		e.a <<= 1
-		e.c <<= 1
-		e.ct--
-		if e.ct == 0 {
-			e.byteOut()
-		}
+	shift := uint(16 - bits.Len32(e.a))
+	e.a <<= shift
+	for shift >= e.ct {
+		e.c <<= e.ct
+		shift -= e.ct
+		e.byteOut()
+	}
+	if shift > 0 {
+		e.c <<= shift
+		e.ct -= shift
 	}
 }
 

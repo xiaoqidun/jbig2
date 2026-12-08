@@ -18,7 +18,15 @@ import (
 	"bytes"
 	"context"
 	"image"
+	"sync"
 )
+
+// grdEncodeContextPool 复用通用区域模板0编码所需的64KB算术上下文缓冲
+var grdEncodeContextPool = sync.Pool{
+	New: func() any {
+		return new([1 << 16]ArithCtx)
+	},
+}
 
 // encodedPage 已编码的单页数据
 type encodedPage struct {
@@ -72,7 +80,10 @@ func encodeGenericRegion(ctx context.Context, img *Image, limit int) ([]byte, er
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	contexts := make([]ArithCtx, 1<<16)
+	ctxBuf := grdEncodeContextPool.Get().(*[1 << 16]ArithCtx)
+	clear(ctxBuf[:])
+	defer grdEncodeContextPool.Put(ctxBuf)
+	contexts := ctxBuf[:]
 	encoder := newArithEncoder(limit)
 	var ltp uint8
 	for y := int32(0); y < img.height; y++ {
@@ -110,16 +121,19 @@ func encodeGenericRegion(ctx context.Context, img *Image, limit int) ([]byte, er
 		for ; x < interiorEnd; x += 8 {
 			index := x >> 3
 			pixels := row[index]
-			previousWindow := uint32(previous[index])<<8 | uint32(previous[index+1])
-			olderWindow := uint32(older[index])<<8 | uint32(older[index+1])
-			for shift := 7; shift >= 0; shift-- {
-				bit := pixels >> uint(shift) & 1
+			previousWindow := (uint16(previous[index])<<8 | uint16(previous[index+1])) << 4
+			olderWindow := (uint16(older[index])<<8 | uint16(older[index+1])) << 3
+			for range 8 {
+				bit := pixels >> 7
 				cx := &contexts[context]
-				if !encoder.tryEncodeFast(cx, bit) {
-					encoder.encode(cx, bit)
+				if !encoder.encodeFast(cx, bit) {
+					encoder.encodeSlow(cx, bit)
 				}
 				context = (context<<1)&0xf7ee | uint32(bit) |
-					(previousWindow>>uint(shift+4)&1)<<4 | (olderWindow>>uint(shift+5)&1)<<11
+					uint32(previousWindow>>15)<<4 | uint32(olderWindow>>15)<<11
+				pixels <<= 1
+				previousWindow <<= 1
+				olderWindow <<= 1
 			}
 		}
 		for ; x < img.width; x++ {

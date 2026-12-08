@@ -86,6 +86,9 @@ func (g *GRRDProc) decodeReferenceTemplate0(decoder *ArithDecoder, contexts []Ar
 	if img == nil {
 		return nil, errors.New("failed to create image")
 	}
+	if g.GRH > 0 && g.GRW > 0 && decoder.IsComplete() {
+		return nil, errors.New("decoder complete prematurely")
+	}
 	for y := int32(0); y < int32(g.GRH); y++ {
 		if y&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
@@ -106,9 +109,6 @@ func (g *GRRDProc) decodeReferenceTemplate0(decoder *ArithDecoder, contexts []Ar
 			context |= uint32(img.GetPixel(x+1, y-1)) << 10
 			context |= uint32(img.GetPixel(x, y-1)) << 11
 			context |= uint32(img.GetPixel(x+int32(g.GRAT[0]), y+int32(g.GRAT[1]))) << 12
-			if decoder.IsComplete() {
-				return nil, errors.New("decoder complete prematurely")
-			}
 			img.SetPixel(x, y, decoder.Decode(&contexts[context]))
 		}
 	}
@@ -123,6 +123,9 @@ func (g *GRRDProc) decodeTemplate0Opt(decoder *ArithDecoder, contexts []ArithCtx
 	if grReg == nil {
 		return nil, errors.New("failed to create image")
 	}
+	if g.GRH > 0 && (g.TPGRON || g.GRW > 0) && decoder.IsComplete() {
+		return nil, errors.New("decoder complete prematurely")
+	}
 	ltp := 0
 	width := int32(g.GRW)
 	referenceWidth := g.GRREFERENCE.width
@@ -134,9 +137,6 @@ func (g *GRRDProc) decodeTemplate0Opt(decoder *ArithDecoder, contexts []ArithCtx
 			}
 		}
 		if g.TPGRON {
-			if decoder.IsComplete() {
-				return nil, errors.New("decoder complete prematurely")
-			}
 			if decoder.Decode(&contexts[0x0010]) != 0 {
 				ltp ^= 1
 			}
@@ -180,8 +180,8 @@ func (g *GRRDProc) decodeTemplate0Opt(decoder *ArithDecoder, contexts []ArithCtx
 					uint64(refRow[referenceIndex])<<24 | uint64(refRow[referenceIndex+1])<<16 |
 					uint64(refNextRow[referenceIndex])<<8 | uint64(refNextRow[referenceIndex+1])
 				referenceWindow <<= uint(referenceNext & 7)
-				output := &row[index]
-				for shift := uint(8); shift > 0; shift-- {
+				var outByte byte
+				for range 8 {
 					bVal := 0
 					needDecode := ltp == 0
 					if ltp != 0 {
@@ -190,21 +190,15 @@ func (g *GRRDProc) decodeTemplate0Opt(decoder *ArithDecoder, contexts []ArithCtx
 						needDecode = pixels != 0 && pixels != 0x01ff
 					}
 					if needDecode {
-						if decoder.IsComplete() {
-							return nil, errors.New("decoder complete prematurely")
-						}
-						var fast bool
-						bVal, fast = decoder.tryDecodeFast(&contexts[context])
-						if !fast {
-							bVal = decoder.Decode(&contexts[context])
-						}
+						bVal = decoder.Decode(&contexts[context])
 					}
-					*output |= byte(bVal) << (shift - 1)
+					outByte = (outByte << 1) | byte(bVal)
 					context = ((context << 1) & 0x19b6) | (previousWindow>>3)&0x0400 | uint32(bVal)<<9 |
 						uint32((referenceWindow>>41)&0x40) | uint32((referenceWindow>>28)&0x08) | uint32((referenceWindow>>15)&1)
 					previousWindow <<= 1
 					referenceWindow <<= 1
 				}
+				row[index] = outByte
 				w += 8
 				continue
 			}
@@ -216,14 +210,7 @@ func (g *GRRDProc) decodeTemplate0Opt(decoder *ArithDecoder, contexts []ArithCtx
 				needDecode = pixels != 0 && pixels != 0x01ff
 			}
 			if needDecode {
-				if decoder.IsComplete() {
-					return nil, errors.New("decoder complete prematurely")
-				}
-				var fast bool
-				bVal, fast = decoder.tryDecodeFast(&contexts[context])
-				if !fast {
-					bVal = decoder.Decode(&contexts[context])
-				}
+				bVal = decoder.Decode(&contexts[context])
 			}
 			if bVal != 0 {
 				setPixelInRow(row, w)
@@ -257,6 +244,9 @@ func (g *GRRDProc) decodeTemplate1Opt(decoder *ArithDecoder, contexts []ArithCtx
 	if grReg == nil {
 		return nil, errors.New("failed to create image")
 	}
+	if g.GRH > 0 && (g.TPGRON || g.GRW > 0) && decoder.IsComplete() {
+		return nil, errors.New("decoder complete prematurely")
+	}
 	ltp := 0
 	width := int32(g.GRW)
 	referenceWidth := g.GRREFERENCE.width
@@ -268,9 +258,6 @@ func (g *GRRDProc) decodeTemplate1Opt(decoder *ArithDecoder, contexts []ArithCtx
 			}
 		}
 		if g.TPGRON {
-			if decoder.IsComplete() {
-				return nil, errors.New("decoder complete prematurely")
-			}
 			if decoder.Decode(&contexts[0x0008]) != 0 {
 				ltp ^= 1
 			}
@@ -304,22 +291,17 @@ func (g *GRRDProc) decodeTemplate1Opt(decoder *ArithDecoder, contexts []ArithCtx
 					uint64(refRow[referenceIndex])<<24 | uint64(refRow[referenceIndex+1])<<16 |
 					uint64(refNextRow[referenceIndex])<<8 | uint64(refNextRow[referenceIndex+1])
 				referenceWindow <<= uint(referenceNext & 7)
-				output := &row[index]
-				for shift := 7; shift >= 0; shift-- {
-					if decoder.IsComplete() {
-						return nil, errors.New("decoder complete prematurely")
-					}
-					bVal, fast := decoder.tryDecodeFast(&contexts[context])
-					if !fast {
-						bVal = decoder.Decode(&contexts[context])
-					}
-					*output |= byte(bVal) << uint(shift)
+				var outByte byte
+				for range 8 {
+					bVal := decoder.Decode(&contexts[context])
+					outByte = (outByte << 1) | byte(bVal)
 					context = (context<<1)&0x031a | uint32(bVal)<<6 |
 						(previousWindow>>13&1)<<7 | uint32(referenceWindow>>47&1)<<5 |
 						uint32(referenceWindow>>30&1)<<2 | uint32(referenceWindow>>14&1)
 					previousWindow <<= 1
 					referenceWindow <<= 1
 				}
+				row[index] = outByte
 				w += 8
 				continue
 			}
@@ -331,14 +313,7 @@ func (g *GRRDProc) decodeTemplate1Opt(decoder *ArithDecoder, contexts []ArithCtx
 				needDecode = !predictable
 			}
 			if needDecode {
-				if decoder.IsComplete() {
-					return nil, errors.New("decoder complete prematurely")
-				}
-				var fast bool
-				bVal, fast = decoder.tryDecodeFast(&contexts[context])
-				if !fast {
-					bVal = decoder.Decode(&contexts[context])
-				}
+				bVal = decoder.Decode(&contexts[context])
 			}
 			if bVal != 0 {
 				setPixelInRow(row, w)
@@ -378,6 +353,9 @@ func (g *GRRDProc) decodeTemplate0Custom(decoder *ArithDecoder, contexts []Arith
 	if grReg == nil {
 		return nil, errors.New("failed to create image")
 	}
+	if g.GRH > 0 && (g.TPGRON || g.GRW > 0) && decoder.IsComplete() {
+		return nil, errors.New("decoder complete prematurely")
+	}
 	ltp := 0
 	width := int32(g.GRW)
 	referenceWidth := g.GRREFERENCE.width
@@ -389,9 +367,6 @@ func (g *GRRDProc) decodeTemplate0Custom(decoder *ArithDecoder, contexts []Arith
 			}
 		}
 		if g.TPGRON {
-			if decoder.IsComplete() {
-				return nil, errors.New("decoder complete prematurely")
-			}
 			if decoder.Decode(&contexts[0x0010]) != 0 {
 				ltp ^= 1
 			}
@@ -427,14 +402,7 @@ func (g *GRRDProc) decodeTemplate0Custom(decoder *ArithDecoder, contexts []Arith
 				context := line5 | line4<<3 | line3<<6 | line2<<9 | line1<<10
 				context |= getPixelFromRow(refAdaptiveRow, referenceX+w+int32(g.GRAT[2]), referenceWidth) << 8
 				context |= getPixelFromRow(adaptiveRow, w+int32(g.GRAT[0]), width) << 12
-				if decoder.IsComplete() {
-					return nil, errors.New("decoder complete prematurely")
-				}
-				var fast bool
-				bVal, fast = decoder.tryDecodeFast(&contexts[context])
-				if !fast {
-					bVal = decoder.Decode(&contexts[context])
-				}
+				bVal = decoder.Decode(&contexts[context])
 			}
 			if bVal != 0 {
 				setPixelInRow(row, w)

@@ -183,13 +183,13 @@ func (g *GRDProc) ProgressiveDecodeArith(state *ProgressiveArithDecodeState) JBi
 		}
 	case 2:
 		if g.useTemplate23Opt3() {
-			res = g.decodeTemplate23Opt3(state, 2)
+			res = g.decodeTemplate2Opt(state)
 		} else {
 			res = g.decodeTemplateUnopt(state, 2)
 		}
 	default:
 		if g.useTemplate23Opt3() {
-			res = g.decodeTemplate23Opt3(state, 3)
+			res = g.decodeTemplate3Opt(state)
 		} else {
 			res = g.decodeTemplate3Unopt(state)
 		}

@@ -15,6 +15,7 @@
 package jbig2
 
 import (
+	"encoding/binary"
 	"image"
 	"image/color"
 )
@@ -49,10 +50,38 @@ func (i *Image) Bounds() image.Rectangle {
 // 入参: x 横坐标, y 纵坐标
 // 返回: color.Color 像素颜色
 func (i *Image) At(x, y int) color.Color {
+	return i.GrayAt(x, y)
+}
+
+// GrayAt 获取标准库灰度像素颜色
+// 位值0为白色，位值1为黑色，坐标越界或接收者为nil时返回零值灰度颜色
+// 入参: x 横坐标, y 纵坐标
+// 返回: color.Gray 灰度像素颜色
+func (i *Image) GrayAt(x, y int) color.Gray {
 	if i == nil || x < 0 || y < 0 || x >= int(i.width) || y >= int(i.height) {
 		return color.Gray{}
 	}
-	return color.Gray{Y: byte(255 * (1 - i.GetPixel(int32(x), int32(y))))}
+	bit := (i.data[int32(y)*i.stride+int32(x>>3)] >> uint(7-(x&7))) & 1
+	return color.Gray{Y: bit - 1}
+}
+
+// RGBA64At 获取标准库16位RGBA像素颜色
+// 位值0为白色，位值1为黑色，坐标越界或接收者为nil时返回零值颜色
+// 入参: x 横坐标, y 纵坐标
+// 返回: color.RGBA64 像素颜色
+func (i *Image) RGBA64At(x, y int) color.RGBA64 {
+	if i == nil || x < 0 || y < 0 || x >= int(i.width) || y >= int(i.height) {
+		return color.RGBA64{}
+	}
+	bit := (i.data[int32(y)*i.stride+int32(x>>3)] >> uint(7-(x&7))) & 1
+	v := uint16(bit) - 1
+	return color.RGBA64{R: v, G: v, B: v, A: 0xffff}
+}
+
+// Opaque 返回图像是否完全不透明
+// 返回: bool 恒返回true
+func (i *Image) Opaque() bool {
+	return true
 }
 
 // NewImage 创建新图像
@@ -121,6 +150,22 @@ func (i *Image) Stride() int32 {
 // 返回: []byte 数据切片
 func (i *Image) Data() []byte {
 	return i.data
+}
+
+// RowBytes 获取指定行的1位打包只读视图
+// 返回长度和容量均为行字节数的内部切片，不复制数据，行号越界或接收者为nil时返回nil
+// 入参: y 纵坐标
+// 返回: []byte 行数据切片
+func (i *Image) RowBytes(y int) []byte {
+	if i == nil || y < 0 || y >= int(i.height) {
+		return nil
+	}
+	start := int(int32(y) * i.stride)
+	end := start + int(i.stride)
+	if end > len(i.data) {
+		return nil
+	}
+	return i.data[start:end:end]
 }
 
 // row 获取图像行数据
@@ -215,7 +260,7 @@ func (i *Image) ComposeTo(dst *Image, x, y int32, op ComposeOp) {
 	if op < ComposeOr || op > ComposeReplace {
 		return
 	}
-	if op == ComposeOr && i != dst && x >= 0 && y >= 0 && x&7 != 0 &&
+	if op == ComposeOr && i != dst && i.width > 0 && i.height > 0 && x >= 0 && y >= 0 &&
 		int64(x)+int64(i.width) <= int64(dst.width) && int64(y)+int64(i.height) <= int64(dst.height) {
 		i.composeOrTo(dst, x, y)
 		return
@@ -277,24 +322,114 @@ func (i *Image) ComposeTo(dst *Image, x, y int32, op ComposeOp) {
 // 入参: dst 目标图像, x 横坐标, y 纵坐标
 func (i *Image) composeOrTo(dst *Image, x, y int32) {
 	shift := uint(x & 7)
+	xByte := x >> 3
 	fullBytes := i.width >> 3
 	tailBits := i.width & 7
 	tailMask := byte(0xff << uint(8-tailBits))
+	if shift == 0 {
+		for srcY := int32(0); srcY < i.height; srcY++ {
+			src := i.data[srcY*i.stride:]
+			dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
+			byteIndex := int32(0)
+			for ; byteIndex+8 <= fullBytes; byteIndex += 8 {
+				word := binary.LittleEndian.Uint64(dstRow[byteIndex:]) | binary.LittleEndian.Uint64(src[byteIndex:])
+				binary.LittleEndian.PutUint64(dstRow[byteIndex:], word)
+			}
+			for ; byteIndex < fullBytes; byteIndex++ {
+				dstRow[byteIndex] |= src[byteIndex]
+			}
+			if tailBits != 0 {
+				dstRow[fullBytes] |= src[fullBytes] & tailMask
+			}
+		}
+		return
+	}
+	if i.width <= 56 {
+		i.composeOrNarrowTo(dst, xByte, y, shift)
+		return
+	}
+	invShift := 64 - shift
+	invByteShift := 8 - shift
 	for srcY := int32(0); srcY < i.height; srcY++ {
 		src := i.data[srcY*i.stride:]
-		dst := dst.data[(y+srcY)*dst.stride+(x>>3):]
-		for byteIndex := int32(0); byteIndex < fullBytes; byteIndex++ {
+		dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
+		byteIndex := int32(0)
+		var carry uint64
+		for ; byteIndex+8 <= fullBytes; byteIndex += 8 {
+			word := binary.BigEndian.Uint64(src[byteIndex:])
+			dstWord := binary.BigEndian.Uint64(dstRow[byteIndex:]) | carry | (word >> shift)
+			binary.BigEndian.PutUint64(dstRow[byteIndex:], dstWord)
+			carry = word << invShift
+		}
+		if byteIndex > 0 {
+			dstRow[byteIndex] |= byte(carry >> 56)
+		}
+		for ; byteIndex < fullBytes; byteIndex++ {
 			value := src[byteIndex]
-			dst[byteIndex] |= value >> shift
-			dst[byteIndex+1] |= value << (8 - shift)
+			dstRow[byteIndex] |= value >> shift
+			dstRow[byteIndex+1] |= value << invByteShift
 		}
 		if tailBits != 0 {
 			value := src[fullBytes] & tailMask
-			dst[fullBytes] |= value >> shift
+			dstRow[fullBytes] |= value >> shift
 			if int32(shift)+tailBits > 8 {
-				dst[fullBytes+1] |= value << (8 - shift)
+				dstRow[fullBytes+1] |= value << invByteShift
 			}
 		}
+	}
+}
+
+// composeOrNarrowTo 使用单次uint64移位按位或合成窄位图
+// 入参: dst 目标图像, xByte 目标字节横偏移, y 目标纵坐标, shift 位右移量
+func (i *Image) composeOrNarrowTo(dst *Image, xByte, y int32, shift uint) {
+	srcBytes := (i.width + 7) >> 3
+	srcMask := ^uint64(0) << uint(64-i.width)
+	if xByte+8 <= dst.stride {
+		srcY := int32(0)
+		for ; srcY < i.height && int(srcY*i.stride)+8 <= len(i.data); srcY++ {
+			src := i.data[srcY*i.stride:]
+			dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
+			shifted := (binary.BigEndian.Uint64(src) & srcMask) >> shift
+			binary.BigEndian.PutUint64(dstRow, binary.BigEndian.Uint64(dstRow)|shifted)
+		}
+		for ; srcY < i.height; srcY++ {
+			src := i.data[srcY*i.stride:]
+			dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
+			shifted := (loadBigEndianBytes(src, srcBytes) & srcMask) >> shift
+			binary.BigEndian.PutUint64(dstRow, binary.BigEndian.Uint64(dstRow)|shifted)
+		}
+		return
+	}
+	dstSpan := (int32(shift) + i.width + 7) >> 3
+	for srcY := int32(0); srcY < i.height; srcY++ {
+		src := i.data[srcY*i.stride:]
+		dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
+		shifted := (loadBigEndianBytes(src, srcBytes) & srcMask) >> shift
+		for k := int32(0); k < dstSpan; k++ {
+			dstRow[k] |= byte(shifted >> uint(56-k*8))
+		}
+	}
+}
+
+// loadBigEndianBytes 将1至7字节按大端序加载至uint64高位
+// 入参: src 源切片, n 字节数
+// 返回: uint64 高位对齐的字节值
+func loadBigEndianBytes(src []byte, n int32) uint64 {
+	switch n {
+	case 1:
+		return uint64(src[0]) << 56
+	case 2:
+		return uint64(binary.BigEndian.Uint16(src)) << 48
+	case 3:
+		return uint64(binary.BigEndian.Uint16(src))<<48 | uint64(src[2])<<40
+	case 4:
+		return uint64(binary.BigEndian.Uint32(src)) << 32
+	case 5:
+		return uint64(binary.BigEndian.Uint32(src))<<32 | uint64(src[4])<<24
+	case 6:
+		return uint64(binary.BigEndian.Uint32(src))<<32 | uint64(binary.BigEndian.Uint16(src[4:]))<<16
+	default:
+		return uint64(binary.BigEndian.Uint32(src))<<32 | uint64(binary.BigEndian.Uint16(src[4:]))<<16 | uint64(src[6])<<8
 	}
 }
 

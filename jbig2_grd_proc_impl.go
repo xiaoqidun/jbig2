@@ -30,6 +30,11 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 	img := *state.Image
 	gbContexts := state.GbContexts
 	decoder := state.ArithDecoder
+	hasSkip := g.USESKIP && g.SKIP != nil
+	complete := decoder.IsComplete()
+	if g.loopIndex < g.GBH && complete && (g.TPGDON || (g.GBW > 0 && !hasSkip)) {
+		return JBig2SegmentError
+	}
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
@@ -39,9 +44,6 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 		}
 		h := int32(g.loopIndex)
 		if g.TPGDON {
-			if decoder.IsComplete() {
-				return JBig2SegmentError
-			}
 			if decoder.Decode(&gbContexts[0x9b25]) != 0 {
 				g.ltp ^= 1
 			}
@@ -61,32 +63,24 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 		line2 |= getPixelFromRow(row1, 0, img.width) << 2
 		context := line2<<5 | line1<<11
 		interiorEnd := min(int32(g.GBW), img.width-3) &^ 7
-		if row1 == nil || row2 == nil || g.USESKIP && g.SKIP != nil {
+		if row1 == nil || row2 == nil || hasSkip {
 			interiorEnd = 0
 		}
 		w := int32(0)
 		for w < interiorEnd {
 			index := w >> 3
-			window1 := uint32(row1[index])<<8 | uint32(row1[index+1])
-			window2 := uint32(row2[index])<<8 | uint32(row2[index+1])
-			output := &row[index]
-			for shift := uint(12); shift >= 5; shift-- {
-				if decoder.IsComplete() {
-					return JBig2SegmentError
-				}
-				row1Next := (window1 >> shift) & 1
-				row2Next := (window2 >> shift) & 1
-				context |= row1Next << 4
-				cx := &gbContexts[context]
-				bVal, ok := decoder.tryDecodeFast(cx)
-				if !ok {
-					bVal = decoder.Decode(cx)
-				}
-				if bVal != 0 {
-					*output |= 1 << (shift - 5)
-				}
-				context = (context<<1)&0xf7ee | row2Next<<11 | uint32(bVal)
+			window1 := (uint16(row1[index])<<8 | uint16(row1[index+1])) << 3
+			window2 := (uint16(row2[index])<<8 | uint16(row2[index+1])) << 3
+			var outByte byte
+			for range 8 {
+				context |= uint32(window1>>15) << 4
+				bVal := decoder.Decode(&gbContexts[context])
+				outByte = (outByte << 1) | byte(bVal)
+				context = (context<<1)&0xf7ee | uint32(window2>>15)<<11 | uint32(bVal)
+				window1 <<= 1
+				window2 <<= 1
 			}
+			row[index] = outByte
 			w += 8
 		}
 		for ; w < int32(g.GBW); w++ {
@@ -94,8 +88,8 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 			row1Next := getPixelFromRow(row1, w+3, img.width)
 			row2Next := getPixelFromRow(row2, w+3, img.width)
 			context |= row1Next << 4
-			if !g.USESKIP || g.SKIP == nil || g.SKIP.GetPixel(w, h) == 0 {
-				if decoder.IsComplete() {
+			if !hasSkip || g.SKIP.GetPixel(w, h) == 0 {
+				if complete {
 					return JBig2SegmentError
 				}
 				bVal = decoder.Decode(&gbContexts[context])
@@ -116,6 +110,11 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 	img := *state.Image
 	gbContexts := state.GbContexts
 	decoder := state.ArithDecoder
+	hasSkip := g.USESKIP && g.SKIP != nil
+	complete := decoder.IsComplete()
+	if g.loopIndex < g.GBH && complete && (g.TPGDON || (g.GBW > 0 && !hasSkip)) {
+		return JBig2SegmentError
+	}
 	var at [24]int8
 	copy(at[:8], g.GBAT[:])
 	copy(at[8:], g.GBATEXT[:])
@@ -129,9 +128,6 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 		}
 		h := int32(g.loopIndex)
 		if g.TPGDON {
-			if decoder.IsComplete() {
-				return JBig2SegmentError
-			}
 			if decoder.Decode(&gbContexts[0x9b25]) != 0 {
 				g.ltp ^= 1
 			}
@@ -141,10 +137,10 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 			continue
 		}
 		for w := int32(0); w < int32(g.GBW); w++ {
-			if g.USESKIP && g.SKIP != nil && g.SKIP.GetPixel(w, h) != 0 {
+			if hasSkip && g.SKIP.GetPixel(w, h) != 0 {
 				continue
 			}
-			if decoder.IsComplete() {
+			if complete {
 				return JBig2SegmentError
 			}
 			context := uint32(img.GetPixel(w-1, h))
@@ -173,48 +169,14 @@ func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2
 // 入参: state 解码状态
 // 返回: JBig2SegmentState 状态
 func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2SegmentState {
-	return g.decodeTemplateOpt(state, 1)
-}
-
-// decodeTemplate1Unopt 按指定的自适应像素位置解码模板1
-// 入参: state 解码状态
-// 返回: JBig2SegmentState 状态
-func (g *GRDProc) decodeTemplate1Unopt(state *ProgressiveArithDecodeState) JBig2SegmentState {
-	return g.decodeTemplateUnopt(state, 1)
-}
-
-// decodeTemplate23Opt3 使用固定自适应像素位置解码模板2或3
-// 入参: state 解码状态, opt 模板编号
-// 返回: JBig2SegmentState 状态
-func (g *GRDProc) decodeTemplate23Opt3(state *ProgressiveArithDecodeState, opt int) JBig2SegmentState {
-	if opt == 3 {
-		return g.decodeTemplate3Opt(state)
-	}
-	return g.decodeTemplateOpt(state, opt)
-}
-
-// decodeTemplateOpt 通过滚动更新像素上下文解码固定位置模板
-// 入参: state 解码状态, opt 模板编号
-// 返回: JBig2SegmentState 状态
-func (g *GRDProc) decodeTemplateOpt(state *ProgressiveArithDecodeState, opt int) JBig2SegmentState {
 	img := *state.Image
 	gbContexts := state.GbContexts
 	decoder := state.ArithDecoder
-	mod2 := int32(opt % 2)
-	div2 := int32(opt / 2)
-	shift := uint(4 - opt)
-	shiftC9 := kOptConstant9[opt]
-	line1Mask := kOptConstant10[opt]
-	line2Mask := kOptConstant11[opt]
-	line3Mask := kOptConstant12[opt]
-	row2Offset := 2 + mod2
-	if opt == 0 {
-		shiftC9 = 11
-		line1Mask = 0x1f
-		line2Mask = 0x3f
-		row2Offset = 3
+	hasSkip := g.USESKIP && g.SKIP != nil
+	complete := decoder.IsComplete()
+	if g.loopIndex < g.GBH && complete && (g.TPGDON || (g.GBW > 0 && !hasSkip)) {
+		return JBig2SegmentError
 	}
-	contextMask := (line3Mask &^ 1) | line2Mask<<(shift+1) | (line1Mask&^1)<<shiftC9
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
@@ -224,10 +186,7 @@ func (g *GRDProc) decodeTemplateOpt(state *ProgressiveArithDecodeState, opt int)
 		}
 		h := int32(g.loopIndex)
 		if g.TPGDON {
-			if decoder.IsComplete() {
-				return JBig2SegmentError
-			}
-			if decoder.Decode(&gbContexts[kOptConstant1[opt]]) != 0 {
+			if decoder.Decode(&gbContexts[0x0795]) != 0 {
 				g.ltp ^= 1
 			}
 		}
@@ -238,32 +197,39 @@ func (g *GRDProc) decodeTemplateOpt(state *ProgressiveArithDecodeState, opt int)
 		row2 := img.row(h - 2)
 		row1 := img.row(h - 1)
 		row := img.row(h)
-		var line1, line2 uint32
-		if opt == 0 {
-			line1 = getPixelFromRow(row2, 2, img.width)
-			line1 |= getPixelFromRow(row2, 1, img.width) << 1
-			line1 |= getPixelFromRow(row2, 0, img.width) << 2
-			line2 = getPixelFromRow(row1, 2, img.width)
-			line2 |= getPixelFromRow(row1, 1, img.width) << 1
-			line2 |= getPixelFromRow(row1, 0, img.width) << 2
-		} else {
-			line1 = getPixelFromRow(row2, 1+mod2, img.width)
-			line1 |= getPixelFromRow(row2, mod2, img.width) << 1
-			if opt == 1 {
-				line1 |= getPixelFromRow(row2, 0, img.width) << 2
-			}
-			line2 = getPixelFromRow(row1, 2-div2, img.width)
-			line2 |= getPixelFromRow(row1, 1-div2, img.width) << 1
-			if opt < 2 {
-				line2 |= getPixelFromRow(row1, 0, img.width) << 2
-			}
+		line1 := getPixelFromRow(row2, 2, img.width)
+		line1 |= getPixelFromRow(row2, 1, img.width) << 1
+		line1 |= getPixelFromRow(row2, 0, img.width) << 2
+		line2 := getPixelFromRow(row1, 2, img.width)
+		line2 |= getPixelFromRow(row1, 1, img.width) << 1
+		line2 |= getPixelFromRow(row1, 0, img.width) << 2
+		context := line2<<4 | line1<<9
+		interiorEnd := min(int32(g.GBW), img.width-3) &^ 7
+		if row1 == nil || row2 == nil || hasSkip {
+			interiorEnd = 0
 		}
-		context := line2<<(shift+1) | line1<<shiftC9
-		for w := int32(0); w < int32(g.GBW); w++ {
+		w := int32(0)
+		for w < interiorEnd {
+			index := w >> 3
+			window1 := (uint16(row1[index])<<8 | uint16(row1[index+1])) << 3
+			window2 := (uint16(row2[index])<<8 | uint16(row2[index+1])) << 3
+			var outByte byte
+			for range 8 {
+				context |= uint32(window1>>15) << 3
+				bVal := decoder.Decode(&gbContexts[context])
+				outByte = (outByte << 1) | byte(bVal)
+				context = (context<<1)&0x1df6 | uint32(window2>>15)<<9 | uint32(bVal)
+				window1 <<= 1
+				window2 <<= 1
+			}
+			row[index] = outByte
+			w += 8
+		}
+		for ; w < int32(g.GBW); w++ {
 			bVal := 0
-			context |= getPixelFromRow(row1, w+3-div2, img.width) << shift
-			if !g.USESKIP || g.SKIP == nil || g.SKIP.GetPixel(w, h) == 0 {
-				if decoder.IsComplete() {
+			context |= getPixelFromRow(row1, w+3, img.width) << 3
+			if !hasSkip || g.SKIP.GetPixel(w, h) == 0 {
+				if complete {
 					return JBig2SegmentError
 				}
 				bVal = decoder.Decode(&gbContexts[context])
@@ -271,19 +237,31 @@ func (g *GRDProc) decodeTemplateOpt(state *ProgressiveArithDecodeState, opt int)
 			if bVal != 0 {
 				setPixelInRow(row, w)
 			}
-			context = (context<<1)&contextMask | getPixelFromRow(row2, w+row2Offset, img.width)<<shiftC9 | uint32(bVal)
+			context = (context<<1)&0x1df6 | getPixelFromRow(row2, w+3, img.width)<<9 | uint32(bVal)
 		}
 	}
 	return JBig2SegmentParseComplete
 }
 
-// decodeTemplate3Opt 通过滚动更新像素上下文解码固定位置的模板3
+// decodeTemplate1Unopt 按指定的自适应像素位置解码模板1
 // 入参: state 解码状态
 // 返回: JBig2SegmentState 状态
-func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2SegmentState {
+func (g *GRDProc) decodeTemplate1Unopt(state *ProgressiveArithDecodeState) JBig2SegmentState {
+	return g.decodeTemplateUnopt(state, 1)
+}
+
+// decodeTemplate2Opt 通过字节滑窗和滚动上下文解码固定位置的模板2
+// 入参: state 解码状态
+// 返回: JBig2SegmentState 状态
+func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2SegmentState {
 	img := *state.Image
 	gbContexts := state.GbContexts
 	decoder := state.ArithDecoder
+	hasSkip := g.USESKIP && g.SKIP != nil
+	complete := decoder.IsComplete()
+	if g.loopIndex < g.GBH && complete && (g.TPGDON || (g.GBW > 0 && !hasSkip)) {
+		return JBig2SegmentError
+	}
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
@@ -293,9 +271,82 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 		}
 		h := int32(g.loopIndex)
 		if g.TPGDON {
-			if decoder.IsComplete() {
+			if decoder.Decode(&gbContexts[0x00e5]) != 0 {
+				g.ltp ^= 1
+			}
+		}
+		if g.ltp == 1 {
+			img.CopyLine(h, h-1)
+			continue
+		}
+		row2 := img.row(h - 2)
+		row1 := img.row(h - 1)
+		row := img.row(h)
+		line1 := getPixelFromRow(row2, 1, img.width)
+		line1 |= getPixelFromRow(row2, 0, img.width) << 1
+		line2 := getPixelFromRow(row1, 1, img.width)
+		line2 |= getPixelFromRow(row1, 0, img.width) << 1
+		context := line2<<3 | line1<<7
+		interiorEnd := min(int32(g.GBW), img.width-2) &^ 7
+		if row1 == nil || row2 == nil || hasSkip {
+			interiorEnd = 0
+		}
+		w := int32(0)
+		for w < interiorEnd {
+			index := w >> 3
+			window1 := (uint16(row1[index])<<8 | uint16(row1[index+1])) << 2
+			window2 := (uint16(row2[index])<<8 | uint16(row2[index+1])) << 2
+			var outByte byte
+			for range 8 {
+				context |= uint32(window1>>15) << 2
+				bVal := decoder.Decode(&gbContexts[context])
+				outByte = (outByte << 1) | byte(bVal)
+				context = (context<<1)&0x037a | uint32(window2>>15)<<7 | uint32(bVal)
+				window1 <<= 1
+				window2 <<= 1
+			}
+			row[index] = outByte
+			w += 8
+		}
+		for ; w < int32(g.GBW); w++ {
+			bVal := 0
+			context |= getPixelFromRow(row1, w+2, img.width) << 2
+			if !hasSkip || g.SKIP.GetPixel(w, h) == 0 {
+				if complete {
+					return JBig2SegmentError
+				}
+				bVal = decoder.Decode(&gbContexts[context])
+			}
+			if bVal != 0 {
+				setPixelInRow(row, w)
+			}
+			context = (context<<1)&0x037a | getPixelFromRow(row2, w+2, img.width)<<7 | uint32(bVal)
+		}
+	}
+	return JBig2SegmentParseComplete
+}
+
+// decodeTemplate3Opt 通过字节滑窗和滚动上下文解码固定位置的模板3
+// 入参: state 解码状态
+// 返回: JBig2SegmentState 状态
+func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2SegmentState {
+	img := *state.Image
+	gbContexts := state.GbContexts
+	decoder := state.ArithDecoder
+	hasSkip := g.USESKIP && g.SKIP != nil
+	complete := decoder.IsComplete()
+	if g.loopIndex < g.GBH && complete && (g.TPGDON || (g.GBW > 0 && !hasSkip)) {
+		return JBig2SegmentError
+	}
+	for ; g.loopIndex < g.GBH; g.loopIndex++ {
+		if g.loopIndex&63 == 0 {
+			if err := checkContext(g.ctx); err != nil {
+				g.err = err
 				return JBig2SegmentError
 			}
+		}
+		h := int32(g.loopIndex)
+		if g.TPGDON {
 			if decoder.Decode(&gbContexts[0x0195]) != 0 {
 				g.ltp ^= 1
 			}
@@ -308,11 +359,30 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 		row := img.row(h)
 		context := getPixelFromRow(previousRow, 1, img.width) << 5
 		context |= getPixelFromRow(previousRow, 0, img.width) << 6
-		for w := int32(0); w < int32(g.GBW); w++ {
+		interiorEnd := min(int32(g.GBW), img.width-2) &^ 7
+		if previousRow == nil || hasSkip {
+			interiorEnd = 0
+		}
+		w := int32(0)
+		for w < interiorEnd {
+			index := w >> 3
+			window1 := (uint16(previousRow[index])<<8 | uint16(previousRow[index+1])) << 2
+			var outByte byte
+			for range 8 {
+				context |= uint32(window1>>15) << 4
+				bVal := decoder.Decode(&gbContexts[context])
+				outByte = (outByte << 1) | byte(bVal)
+				context = (context<<1)&0x03ee | uint32(bVal)
+				window1 <<= 1
+			}
+			row[index] = outByte
+			w += 8
+		}
+		for ; w < int32(g.GBW); w++ {
 			bVal := 0
 			context |= getPixelFromRow(previousRow, w+2, img.width) << 4
-			if !g.USESKIP || g.SKIP == nil || g.SKIP.GetPixel(w, h) == 0 {
-				if decoder.IsComplete() {
+			if !hasSkip || g.SKIP.GetPixel(w, h) == 0 {
+				if complete {
 					return JBig2SegmentError
 				}
 				bVal = decoder.Decode(&gbContexts[context])
@@ -333,6 +403,11 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 	img := *state.Image
 	gbContexts := state.GbContexts
 	decoder := state.ArithDecoder
+	hasSkip := g.USESKIP && g.SKIP != nil
+	complete := decoder.IsComplete()
+	if g.loopIndex < g.GBH && complete && (g.TPGDON || (g.GBW > 0 && !hasSkip)) {
+		return JBig2SegmentError
+	}
 	mod2 := int32(opt % 2)
 	div2 := int32(opt / 2)
 	shift := uint(4 - opt)
@@ -346,11 +421,7 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 		}
 		h := int32(g.loopIndex)
 		if g.TPGDON {
-			if decoder.IsComplete() {
-				return JBig2SegmentError
-			}
-			bit := decoder.Decode(&gbContexts[kOptConstant1[opt]])
-			if bit != 0 {
+			if decoder.Decode(&gbContexts[kOptConstant1[opt]]) != 0 {
 				g.ltp ^= 1
 			}
 		}
@@ -371,13 +442,8 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 		line3 := uint32(0)
 		for w := int32(0); w < int32(g.GBW); w++ {
 			bVal := 0
-			skip := false
-			if g.USESKIP && g.SKIP != nil && g.SKIP.GetPixel(w, h) != 0 {
-				skip = true
-				bVal = 0
-			}
-			if !skip {
-				if decoder.IsComplete() {
+			if !hasSkip || g.SKIP.GetPixel(w, h) == 0 {
+				if complete {
 					return JBig2SegmentError
 				}
 				CONTEXT := line3
@@ -409,6 +475,11 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 	img := *state.Image
 	gbContexts := state.GbContexts
 	decoder := state.ArithDecoder
+	hasSkip := g.USESKIP && g.SKIP != nil
+	complete := decoder.IsComplete()
+	if g.loopIndex < g.GBH && complete && (g.TPGDON || (g.GBW > 0 && !hasSkip)) {
+		return JBig2SegmentError
+	}
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
@@ -418,11 +489,7 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 		}
 		h := int32(g.loopIndex)
 		if g.TPGDON {
-			if decoder.IsComplete() {
-				return JBig2SegmentError
-			}
-			bit := decoder.Decode(&gbContexts[0x0195])
-			if bit != 0 {
+			if decoder.Decode(&gbContexts[0x0195]) != 0 {
 				g.ltp ^= 1
 			}
 		}
@@ -435,13 +502,8 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 		line2 := uint32(0)
 		for w := int32(0); w < int32(g.GBW); w++ {
 			bVal := 0
-			skip := false
-			if g.USESKIP && g.SKIP != nil && g.SKIP.GetPixel(w, h) != 0 {
-				skip = true
-				bVal = 0
-			}
-			if !skip {
-				if decoder.IsComplete() {
+			if !hasSkip || g.SKIP.GetPixel(w, h) == 0 {
+				if complete {
 					return JBig2SegmentError
 				}
 				CONTEXT := line2
