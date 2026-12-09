@@ -19,32 +19,29 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
-	"encoding/binary"
 	"errors"
 	"image"
 	"image/color"
 	"io"
+	"strings"
 )
+
+// ErrColorPage 页面包含彩色数据，无法表示为1位打包黑白位图
+var ErrColorPage = errors.New("color page is not 1-bit binary")
 
 // jbig2Signature JBIG2文件签名
 var jbig2Signature = []byte{0x97, 0x4A, 0x42, 0x32, 0x0D, 0x0A, 0x1A, 0x0A}
-
-// grayByteTable 将每个打包字节展开为8个灰度像素的查找表
-var grayByteTable = func() (table [256]uint64) {
-	for value := range table {
-		pixels := uint64(value)
-		pixels = (pixels | pixels<<28) & 0x0000000F0000000F
-		pixels = (pixels | pixels<<14) & 0x0003000300030003
-		pixels = (pixels | pixels<<7) & 0x0101010101010101
-		table[value] = (pixels ^ 0x0101010101010101) * 0xFF
-	}
-	return
-}()
 
 // Decoder JBIG2解码器
 type Decoder struct {
 	doc       *Document
 	pageIndex uint32
+}
+
+// bytesSliceCapture 捕获bytes.Reader.WriteTo直出的底层切片
+type bytesSliceCapture struct {
+	data  []byte
+	calls int
 }
 
 // ParseGlobals 预解析全局段数据并返回可并发复用的全局段集合
@@ -93,19 +90,19 @@ func ParseGlobalsWithOptions(data []byte, opts *DecodeOptions) (*Globals, error)
 }
 
 // NewDecoder 创建解码器
-// 创建时读取r的全部数据，不关闭r，页面在调用Decode或DecodeAll时解码
+// 创建时读取r的全部数据，不关闭r，页面在调用Decode、DecodeNative、DecodePacked或DecodeAll时解码
 // 入参: r 读取器
 // 返回: *Decoder 解码器, error 错误信息
 func NewDecoder(r io.Reader) (*Decoder, error) {
-	return newDecoder(r, nil, nil, false, nil)
+	return newDecoder(r, nil, nil, false, nil, false)
 }
 
 // NewDecoderWithOptions 按指定选项创建解码器
-// 创建时在资源限制与上下文约束内读取r的全部数据，不关闭r
+// 创建时在资源限制与Context约束内读取r的全部数据，不关闭r
 // 入参: r 读取器, opts 解码选项，为nil时使用默认配置
 // 返回: *Decoder 解码器, error 错误信息
 func NewDecoderWithOptions(r io.Reader, opts *DecodeOptions) (*Decoder, error) {
-	return newDecoder(r, nil, nil, false, opts)
+	return newDecoder(r, nil, nil, false, opts, false)
 }
 
 // NewDecoderWithGlobals 创建带全局段的解码器
@@ -115,16 +112,16 @@ func NewDecoderWithOptions(r io.Reader, opts *DecodeOptions) (*Decoder, error) {
 // 入参: r 读取器, globals 全局段数据
 // 返回: *Decoder 解码器, error 错误信息
 func NewDecoderWithGlobals(r io.Reader, globals []byte) (*Decoder, error) {
-	return newDecoder(r, globals, nil, true, nil)
+	return newDecoder(r, globals, nil, true, nil, false)
 }
 
 // NewDecoderWithGlobalsAndOptions 按指定选项创建带全局段的解码器
-// 创建时在资源限制与上下文约束内读取r的全部数据并解析全局段，不关闭r
+// 创建时在资源限制与Context约束内读取r的全部数据并解析全局段，不关闭r
 // 直接引用globals，不复制全局段数据
 // 入参: r 读取器, globals 全局段数据, opts 解码选项，为nil时使用默认配置
 // 返回: *Decoder 解码器, error 错误信息
 func NewDecoderWithGlobalsAndOptions(r io.Reader, globals []byte, opts *DecodeOptions) (*Decoder, error) {
-	return newDecoder(r, globals, nil, true, opts)
+	return newDecoder(r, globals, nil, true, opts, false)
 }
 
 // NewDecoderWithParsedGlobals 使用预解析全局段创建解码器
@@ -132,21 +129,355 @@ func NewDecoderWithGlobalsAndOptions(r io.Reader, globals []byte, opts *DecodeOp
 // 入参: r 读取器, globals 预解析全局段集合，可为nil
 // 返回: *Decoder 解码器, error 错误信息
 func NewDecoderWithParsedGlobals(r io.Reader, globals *Globals) (*Decoder, error) {
-	return newDecoder(r, nil, globals, true, nil)
+	return newDecoder(r, nil, globals, true, nil, false)
 }
 
 // NewDecoderWithParsedGlobalsAndOptions 按指定选项使用预解析全局段创建解码器
-// 创建时在资源限制与上下文约束内读取r的全部数据，不关闭r，多个并发解码器可安全共享同一globals实例
+// 创建时在资源限制与Context约束内读取r的全部数据，不关闭r，多个并发解码器可安全共享同一globals实例
 // 入参: r 读取器, globals 预解析全局段集合，可为nil, opts 解码选项，为nil时使用默认配置
 // 返回: *Decoder 解码器, error 错误信息
 func NewDecoderWithParsedGlobalsAndOptions(r io.Reader, globals *Globals, opts *DecodeOptions) (*Decoder, error) {
-	return newDecoder(r, nil, globals, true, opts)
+	return newDecoder(r, nil, globals, true, opts, false)
 }
 
-// newDecoder 创建解码器并按需识别嵌入数据
-// 入参: r 读取器, globals 全局段数据, parsedGlobals 预解析全局段, embedded 是否允许嵌入数据, opts 解码选项
+// NewDecoderBytes 从字节切片零拷贝创建解码器
+// 直接引用data，不复制输入数据，解码完成前调用方不得修改data
+// 入参: data JBIG2数据切片
 // 返回: *Decoder 解码器, error 错误信息
-func newDecoder(r io.Reader, globals []byte, parsedGlobals *Globals, embedded bool, opts *DecodeOptions) (*Decoder, error) {
+func NewDecoderBytes(data []byte) (*Decoder, error) {
+	return newDecoderBytes(data, nil, nil, false, nil)
+}
+
+// NewDecoderBytesWithOptions 按指定选项从字节切片零拷贝创建解码器
+// 直接引用data，不复制输入数据，解码完成前调用方不得修改data
+// 入参: data JBIG2数据切片, opts 解码选项，为nil时使用默认配置
+// 返回: *Decoder 解码器, error 错误信息
+func NewDecoderBytesWithOptions(data []byte, opts *DecodeOptions) (*Decoder, error) {
+	return newDecoderBytes(data, nil, nil, false, opts)
+}
+
+// NewDecoderBytesWithGlobals 从字节切片零拷贝创建带全局段的解码器
+// data可为完整文件或不含文件头的嵌入段数据，直接引用data与globals，不复制输入数据
+// 入参: data JBIG2数据切片, globals 全局段数据
+// 返回: *Decoder 解码器, error 错误信息
+func NewDecoderBytesWithGlobals(data, globals []byte) (*Decoder, error) {
+	return newDecoderBytes(data, globals, nil, true, nil)
+}
+
+// NewDecoderBytesWithGlobalsAndOptions 按指定选项从字节切片零拷贝创建带全局段的解码器
+// data可为完整文件或不含文件头的嵌入段数据，直接引用data与globals，不复制输入数据
+// 入参: data JBIG2数据切片, globals 全局段数据, opts 解码选项，为nil时使用默认配置
+// 返回: *Decoder 解码器, error 错误信息
+func NewDecoderBytesWithGlobalsAndOptions(data, globals []byte, opts *DecodeOptions) (*Decoder, error) {
+	return newDecoderBytes(data, globals, nil, true, opts)
+}
+
+// NewDecoderBytesWithParsedGlobals 从字节切片零拷贝并使用预解析全局段创建解码器
+// 直接引用data，不复制输入数据，多个并发解码器可安全共享同一globals实例
+// 入参: data JBIG2数据切片, globals 预解析全局段集合，可为nil
+// 返回: *Decoder 解码器, error 错误信息
+func NewDecoderBytesWithParsedGlobals(data []byte, globals *Globals) (*Decoder, error) {
+	return newDecoderBytes(data, nil, globals, true, nil)
+}
+
+// NewDecoderBytesWithParsedGlobalsAndOptions 按指定选项从字节切片零拷贝并使用预解析全局段创建解码器
+// 直接引用data，不复制输入数据，多个并发解码器可安全共享同一globals实例
+// 入参: data JBIG2数据切片, globals 预解析全局段集合，可为nil, opts 解码选项，为nil时使用默认配置
+// 返回: *Decoder 解码器, error 错误信息
+func NewDecoderBytesWithParsedGlobalsAndOptions(data []byte, globals *Globals, opts *DecodeOptions) (*Decoder, error) {
+	return newDecoderBytes(data, nil, globals, true, opts)
+}
+
+// Decode 解码下一页
+// 黑白页面返回*image.Gray，彩色页面返回*image.NRGBA64
+// 页面耗尽时返回io.EOF，后续解码不会修改已返回的图像
+// 返回: image.Image 图像, error 错误信息
+func (d *Decoder) Decode() (image.Image, error) {
+	return d.decodeNext(false)
+}
+
+// DecodeNative 解码下一页为原生格式
+// 黑白页面直接返回1位打包*Image，彩色页面返回*image.NRGBA64
+// 页面耗尽时返回io.EOF，后续解码不会修改已返回的图像
+// 返回: image.Image 图像, error 错误信息
+func (d *Decoder) DecodeNative() (image.Image, error) {
+	return d.decodeNext(true)
+}
+
+// DecodePacked 解码下一页并直接返回只读1位打包黑白位图视图
+// 黑白页面零拷贝返回1位打包视图（Inverted为true，0为白色、1为黑色），避免展开8位灰度
+// 彩色页面返回ErrColorPage，页面耗尽时返回io.EOF，后续解码不会修改已返回的位图
+// 返回: PackedBitmap 只读打包位图视图, error 错误信息
+func (d *Decoder) DecodePacked() (PackedBitmap, error) {
+	if d.doc == nil {
+		return PackedBitmap{}, errors.New("decoder not initialized")
+	}
+	bm, err := d.doc.DecodePacked()
+	d.pageIndex = d.doc.pageIndex
+	return bm, err
+}
+
+// DecodeAll 解码所有剩余页面
+// 正常结束时错误为nil，解码失败时同时返回已完成的页面和错误
+// 返回: []image.Image 图像列表, error 错误信息
+func (d *Decoder) DecodeAll() ([]image.Image, error) {
+	var images []image.Image
+	for {
+		if d.doc != nil {
+			if err := checkContext(d.doc.ctx); err != nil {
+				return images, err
+			}
+		}
+		img, err := d.Decode()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return images, err
+		}
+		if d.doc != nil && d.doc.budget != nil {
+			var pageBytes uint64
+			switch im := img.(type) {
+			case *image.Gray:
+				pageBytes = uint64(len(im.Pix))
+			case *image.NRGBA64:
+				pageBytes = uint64(len(im.Pix))
+			}
+			if err := d.doc.budget.reserveMemory(pageBytes); err != nil {
+				return images, err
+			}
+		}
+		images = append(images, img)
+	}
+	return images, nil
+}
+
+// DecodeAllPacked 将所有剩余黑白页面解码为只读1位打包位图视图列表
+// 正常结束时错误为nil，遇彩色页面或解码失败时同时返回已完成的页面与错误
+// 返回: []PackedBitmap 打包位图列表, error 错误信息
+func (d *Decoder) DecodeAllPacked() ([]PackedBitmap, error) {
+	var bitmaps []PackedBitmap
+	for {
+		if d.doc != nil {
+			if err := checkContext(d.doc.ctx); err != nil {
+				return bitmaps, err
+			}
+		}
+		bm, err := d.DecodePacked()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return bitmaps, err
+		}
+		if d.doc != nil && d.doc.budget != nil {
+			if err := d.doc.budget.reserveMemory(uint64(len(bm.Pix))); err != nil {
+				return bitmaps, err
+			}
+		}
+		bitmaps = append(bitmaps, bm)
+	}
+	return bitmaps, nil
+}
+
+// GetDocument 获取文档对象
+// 返回解码器使用的内部对象而非副本，其状态随解码推进而变化
+// 返回: *Document 文档对象
+func (d *Decoder) GetDocument() *Document {
+	return d.doc
+}
+
+// Decode 解码JBIG2数据包含的第一页
+// 黑白页面返回*image.Gray，彩色页面返回*image.NRGBA64，无页面时返回io.EOF
+// 传入*bytes.Reader或*bytes.Buffer时采用零拷贝直读，读取r的全部数据且不关闭r
+// 入参: r 读取器
+// 返回: image.Image 图像, error 错误信息
+func Decode(r io.Reader) (image.Image, error) {
+	return DecodeWithOptions(r, nil)
+}
+
+// DecodeContext 在Context约束内解码JBIG2数据包含的第一页
+// 黑白页面返回*image.Gray，彩色页面返回*image.NRGBA64，无页面时返回io.EOF
+// 传入*bytes.Reader或*bytes.Buffer时采用零拷贝直读，读取r的全部数据且不关闭r
+// 入参: ctx Context, r 读取器
+// 返回: image.Image 图像, error 错误信息
+func DecodeContext(ctx context.Context, r io.Reader) (image.Image, error) {
+	return DecodeWithOptions(r, &DecodeOptions{Context: ctx})
+}
+
+// DecodeWithOptions 按指定选项解码JBIG2数据包含的第一页
+// 黑白页面返回*image.Gray，彩色页面返回*image.NRGBA64，无页面时返回io.EOF
+// 传入*bytes.Reader或*bytes.Buffer时采用零拷贝直读，在资源限制与Context约束内读取r且不关闭r
+// 入参: r 读取器, opts 解码选项，为nil时使用默认配置
+// 返回: image.Image 图像, error 错误信息
+func DecodeWithOptions(r io.Reader, opts *DecodeOptions) (image.Image, error) {
+	dec, err := newDecoder(r, nil, nil, false, opts, true)
+	if err != nil {
+		return nil, err
+	}
+	return dec.Decode()
+}
+
+// DecodeBytes 零拷贝直读字节切片并解码第一页
+// 黑白页面返回*image.Gray，彩色页面返回*image.NRGBA64，无页面时返回io.EOF
+// 入参: data JBIG2数据切片
+// 返回: image.Image 图像, error 错误信息
+func DecodeBytes(data []byte) (image.Image, error) {
+	return DecodeBytesWithOptions(data, nil)
+}
+
+// DecodeBytesContext 在Context约束内零拷贝直读字节切片并解码第一页
+// 黑白页面返回*image.Gray，彩色页面返回*image.NRGBA64，无页面时返回io.EOF
+// 入参: ctx Context, data JBIG2数据切片
+// 返回: image.Image 图像, error 错误信息
+func DecodeBytesContext(ctx context.Context, data []byte) (image.Image, error) {
+	return DecodeBytesWithOptions(data, &DecodeOptions{Context: ctx})
+}
+
+// DecodeBytesWithOptions 按指定选项零拷贝直读字节切片并解码第一页
+// 黑白页面返回*image.Gray，彩色页面返回*image.NRGBA64，无页面时返回io.EOF
+// 入参: data JBIG2数据切片, opts 解码选项，为nil时使用默认配置
+// 返回: image.Image 图像, error 错误信息
+func DecodeBytesWithOptions(data []byte, opts *DecodeOptions) (image.Image, error) {
+	dec, err := newDecoderBytes(data, nil, nil, false, opts)
+	if err != nil {
+		return nil, err
+	}
+	return dec.Decode()
+}
+
+// DecodeNative 解码JBIG2数据包含的第一页为原生格式
+// 黑白页面直接返回1位打包*Image，彩色页面返回*image.NRGBA64，无页面时返回io.EOF
+// 传入*bytes.Reader或*bytes.Buffer时采用零拷贝直读，读取r的全部数据且不关闭r
+// 入参: r 读取器
+// 返回: image.Image 图像, error 错误信息
+func DecodeNative(r io.Reader) (image.Image, error) {
+	return DecodeNativeWithOptions(r, nil)
+}
+
+// DecodeNativeWithOptions 按指定选项解码JBIG2数据包含的第一页为原生格式
+// 黑白页面直接返回1位打包*Image，彩色页面返回*image.NRGBA64，无页面时返回io.EOF
+// 传入*bytes.Reader或*bytes.Buffer时采用零拷贝直读，在资源限制与Context约束内读取r且不关闭r
+// 入参: r 读取器, opts 解码选项，为nil时使用默认配置
+// 返回: image.Image 图像, error 错误信息
+func DecodeNativeWithOptions(r io.Reader, opts *DecodeOptions) (image.Image, error) {
+	dec, err := newDecoder(r, nil, nil, false, opts, true)
+	if err != nil {
+		return nil, err
+	}
+	return dec.DecodeNative()
+}
+
+// DecodePacked 解码JBIG2数据包含的第一页并直接返回只读1位打包黑白位图视图
+// 黑白页面零拷贝返回1位打包视图（Inverted为true，0为白色、1为黑色），彩色页面返回ErrColorPage，无页面时返回io.EOF
+// 传入*bytes.Reader或*bytes.Buffer时采用零拷贝直读，读取r的全部数据且不关闭r
+// 入参: r 读取器
+// 返回: PackedBitmap 只读打包位图视图, error 错误信息
+func DecodePacked(r io.Reader) (PackedBitmap, error) {
+	return DecodePackedWithOptions(r, nil)
+}
+
+// DecodePackedContext 在Context约束内解码JBIG2第一页并直接返回只读1位打包黑白位图视图
+// 黑白页面零拷贝返回1位打包视图（Inverted为true，0为白色、1为黑色），彩色页面返回ErrColorPage，无页面时返回io.EOF
+// 传入*bytes.Reader或*bytes.Buffer时采用零拷贝直读，读取r的全部数据且不关闭r
+// 入参: ctx Context, r 读取器
+// 返回: PackedBitmap 只读打包位图视图, error 错误信息
+func DecodePackedContext(ctx context.Context, r io.Reader) (PackedBitmap, error) {
+	return DecodePackedWithOptions(r, &DecodeOptions{Context: ctx})
+}
+
+// DecodePackedWithOptions 按指定选项解码JBIG2第一页并直接返回只读1位打包黑白位图视图
+// 黑白页面零拷贝返回1位打包视图（Inverted为true，0为白色、1为黑色），彩色页面返回ErrColorPage，无页面时返回io.EOF
+// 传入*bytes.Reader或*bytes.Buffer时采用零拷贝直读，在资源限制与Context约束内读取r且不关闭r
+// 入参: r 读取器, opts 解码选项，为nil时使用默认配置
+// 返回: PackedBitmap 只读打包位图视图, error 错误信息
+func DecodePackedWithOptions(r io.Reader, opts *DecodeOptions) (PackedBitmap, error) {
+	dec, err := newDecoder(r, nil, nil, false, opts, true)
+	if err != nil {
+		return PackedBitmap{}, err
+	}
+	return dec.DecodePacked()
+}
+
+// DecodePackedBytes 零拷贝直读字节切片并解码第一页为只读1位打包黑白位图视图
+// 黑白页面返回1位打包视图（Inverted为true，0为白色、1为黑色），彩色页面返回ErrColorPage，无页面时返回io.EOF
+// 入参: data JBIG2数据切片
+// 返回: PackedBitmap 只读打包位图视图, error 错误信息
+func DecodePackedBytes(data []byte) (PackedBitmap, error) {
+	return DecodePackedBytesWithOptions(data, nil)
+}
+
+// DecodePackedBytesContext 在Context约束内零拷贝直读字节切片并解码第一页为只读1位打包黑白位图视图
+// 黑白页面返回1位打包视图（Inverted为true，0为白色、1为黑色），彩色页面返回ErrColorPage，无页面时返回io.EOF
+// 入参: ctx Context, data JBIG2数据切片
+// 返回: PackedBitmap 只读打包位图视图, error 错误信息
+func DecodePackedBytesContext(ctx context.Context, data []byte) (PackedBitmap, error) {
+	return DecodePackedBytesWithOptions(data, &DecodeOptions{Context: ctx})
+}
+
+// DecodePackedBytesWithOptions 按指定选项零拷贝直读字节切片并解码第一页为只读1位打包黑白位图视图
+// 黑白页面返回1位打包视图（Inverted为true，0为白色、1为黑色），彩色页面返回ErrColorPage，无页面时返回io.EOF
+// 入参: data JBIG2数据切片, opts 解码选项，为nil时使用默认配置
+// 返回: PackedBitmap 只读打包位图视图, error 错误信息
+func DecodePackedBytesWithOptions(data []byte, opts *DecodeOptions) (PackedBitmap, error) {
+	dec, err := newDecoderBytes(data, nil, nil, false, opts)
+	if err != nil {
+		return PackedBitmap{}, err
+	}
+	return dec.DecodePacked()
+}
+
+// DecodeConfig 获取JBIG2首页配置
+// 黑白页面使用color.GrayModel，彩色页面使用color.NRGBA64Model
+// 传入*bytes.Reader或*bytes.Buffer时采用零拷贝直读，页面头未指定高度时使用已解析的页面高度，读取r的全部数据且不关闭r
+// 入参: r 读取器
+// 返回: image.Config 图像配置, error 错误信息
+func DecodeConfig(r io.Reader) (image.Config, error) {
+	return DecodeConfigWithOptions(r, nil)
+}
+
+// DecodeConfigWithOptions 按指定选项获取JBIG2首页配置
+// 黑白页面使用color.GrayModel，彩色页面使用color.NRGBA64Model
+// 传入*bytes.Reader或*bytes.Buffer时采用零拷贝直读，页面头未指定高度时使用已解析的页面高度，在资源限制与Context约束内读取r且不关闭r
+// 入参: r 读取器, opts 解码选项，为nil时使用默认配置
+// 返回: image.Config 图像配置, error 错误信息
+func DecodeConfigWithOptions(r io.Reader, opts *DecodeOptions) (image.Config, error) {
+	dec, err := newDecoder(r, nil, nil, false, opts, true)
+	if err != nil {
+		return image.Config{}, err
+	}
+	return decodeConfig(dec)
+}
+
+// DecodeConfigBytes 零拷贝直读字节切片并获取JBIG2首页配置
+// 黑白页面使用color.GrayModel，彩色页面使用color.NRGBA64Model
+// 入参: data JBIG2数据切片
+// 返回: image.Config 图像配置, error 错误信息
+func DecodeConfigBytes(data []byte) (image.Config, error) {
+	return DecodeConfigBytesWithOptions(data, nil)
+}
+
+// DecodeConfigBytesWithOptions 按指定选项零拷贝直读字节切片并获取JBIG2首页配置
+// 黑白页面使用color.GrayModel，彩色页面使用color.NRGBA64Model
+// 入参: data JBIG2数据切片, opts 解码选项，为nil时使用默认配置
+// 返回: image.Config 图像配置, error 错误信息
+func DecodeConfigBytesWithOptions(data []byte, opts *DecodeOptions) (image.Config, error) {
+	dec, err := newDecoderBytes(data, nil, nil, false, opts)
+	if err != nil {
+		return image.Config{}, err
+	}
+	return decodeConfig(dec)
+}
+
+// init 向image包注册JBIG2解码器
+func init() {
+	image.RegisterFormat("jbig2", "\x97\x4A\x42\x32\x0D\x0A\x1A\x0A", Decode, DecodeConfig)
+}
+
+// newDecoder 从读取器创建解码器并按需识别嵌入数据
+// 入参: r 读取器, globals 全局段数据, parsedGlobals 预解析全局段, embedded 是否允许嵌入数据, opts 解码选项, borrow 是否允许零拷贝借用只读切片
+// 返回: *Decoder 解码器, error 错误信息
+func newDecoder(r io.Reader, globals []byte, parsedGlobals *Globals, embedded bool, opts *DecodeOptions, borrow bool) (*Decoder, error) {
 	ctx, limits := normalizeDecodeOptions(opts)
 	if err := checkContext(ctx); err != nil {
 		return nil, err
@@ -164,10 +495,48 @@ func newDecoder(r io.Reader, globals []byte, parsedGlobals *Globals, embedded bo
 			return nil, err
 		}
 	}
-	data, err := readDecoderData(ctx, r, limits)
+	data, err := readDecoderData(ctx, r, limits, borrow)
 	if err != nil {
 		return nil, err
 	}
+	return buildDecoder(ctx, budget, data, globals, parsedGlobals, embedded)
+}
+
+// newDecoderBytes 从字节切片零拷贝创建解码器并按需识别嵌入数据
+// 入参: data 数据切片, globals 全局段数据, parsedGlobals 预解析全局段, embedded 是否允许嵌入数据, opts 解码选项
+// 返回: *Decoder 解码器, error 错误信息
+func newDecoderBytes(data, globals []byte, parsedGlobals *Globals, embedded bool, opts *DecodeOptions) (*Decoder, error) {
+	ctx, limits := normalizeDecodeOptions(opts)
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	globalBytes := uint64(len(globals))
+	if parsedGlobals != nil {
+		globalBytes = parsedGlobals.inputBytes
+	}
+	if globalBytes > limits.MaxInputBytes {
+		return nil, &LimitError{Resource: "global input bytes", Limit: limits.MaxInputBytes, Required: globalBytes}
+	}
+	budget := newDecodeBudget(limits)
+	if parsedGlobals != nil && parsedGlobals.memBytes > 0 {
+		if err := budget.reserveMemory(parsedGlobals.memBytes); err != nil {
+			return nil, err
+		}
+	}
+	if uint64(len(data)) > limits.MaxInputBytes {
+		return nil, &LimitError{Resource: "input bytes", Limit: limits.MaxInputBytes, Required: uint64(len(data))}
+	}
+	normalized, err := normalizeDecoderData(ctx, data, limits)
+	if err != nil {
+		return nil, err
+	}
+	return buildDecoder(ctx, budget, normalized, globals, parsedGlobals, embedded)
+}
+
+// buildDecoder 探测配置并初始化解码器与文档状态
+// 入参: ctx Context, budget 内存预算, data 规范化数据, globals 全局段数据, parsedGlobals 预解析全局段, embedded 是否允许嵌入数据
+// 返回: *Decoder 解码器, error 错误信息
+func buildDecoder(ctx context.Context, budget *decodeBudget, data, globals []byte, parsedGlobals *Globals, embedded bool) (*Decoder, error) {
 	hasGlobals := len(globals) > 0 || (parsedGlobals != nil && parsedGlobals.hasData)
 	probedData, randomAccess, littleEndian, orgMode, grouped := probeConfigs(data)
 	if probedData == nil {
@@ -244,19 +613,116 @@ func (d *Document) parseGlobalSegments() error {
 	return d.globalContext.decodeGlobalSegments()
 }
 
-// readDecoderData 读取解码数据
-// 入参: ctx 上下文, r 读取器, limits 资源限制
+// Write 捕获写入切片，单次写入零拷贝保留，多次写入自动合并
+// 入参: p 写入切片
+// 返回: int 写入字节数, error 错误信息
+func (w *bytesSliceCapture) Write(p []byte) (int, error) {
+	w.calls++
+	if w.calls == 1 {
+		w.data = p
+	} else {
+		if w.calls == 2 {
+			copied := make([]byte, len(w.data), len(w.data)+len(p))
+			copy(copied, w.data)
+			w.data = copied
+		}
+		w.data = append(w.data, p...)
+	}
+	return len(p), nil
+}
+
+// readDecoderData 读取解码数据并按读取器类型启用零拷贝或精确单次分配优化
+// 入参: ctx Context, r 读取器, limits 资源限制, borrow 是否允许零拷贝借用底层只读切片
 // 返回: []byte 数据, error 错误信息
-func readDecoderData(ctx context.Context, r io.Reader, limits Limits) ([]byte, error) {
-	data, err := readAllLimited(ctx, r, limits.MaxInputBytes, "input bytes")
+func readDecoderData(ctx context.Context, r io.Reader, limits Limits, borrow bool) ([]byte, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	var data []byte
+	var err error
+	switch src := r.(type) {
+	case *bytes.Reader:
+		if borrow {
+			data, err = borrowBytesReader(src, limits.MaxInputBytes)
+		} else {
+			data, err = readExactReader(src, src.Len(), limits.MaxInputBytes)
+		}
+	case *bytes.Buffer:
+		if borrow {
+			data, err = borrowBytesBuffer(src, limits.MaxInputBytes)
+		} else {
+			n := src.Len()
+			if uint64(n) > limits.MaxInputBytes {
+				return nil, &LimitError{Resource: "input bytes", Limit: limits.MaxInputBytes, Required: uint64(n)}
+			}
+			if n > 0 {
+				data = make([]byte, n)
+				copy(data, src.Next(n))
+			}
+		}
+	case *strings.Reader:
+		data, err = readExactReader(src, src.Len(), limits.MaxInputBytes)
+	default:
+		data, err = readAllLimited(ctx, r, limits.MaxInputBytes, "input bytes")
+	}
 	if err != nil {
 		return nil, err
 	}
 	return normalizeDecoderData(ctx, data, limits)
 }
 
+// borrowBytesReader 零拷贝获取bytes.Reader未读底层切片并将读取位置推进至末尾
+// 入参: r 字节读取器, limit 最大输入字节数
+// 返回: []byte 底层切片, error 错误信息
+func borrowBytesReader(r *bytes.Reader, limit uint64) ([]byte, error) {
+	n := r.Len()
+	if uint64(n) > limit {
+		return nil, &LimitError{Resource: "input bytes", Limit: limit, Required: uint64(n)}
+	}
+	if n <= 0 {
+		return nil, nil
+	}
+	var capture bytesSliceCapture
+	if _, err := r.WriteTo(&capture); err != nil {
+		return nil, err
+	}
+	return capture.data, nil
+}
+
+// borrowBytesBuffer 零拷贝获取bytes.Buffer未读底层切片并将读取位置推进至末尾
+// 入参: b 字节缓冲, limit 最大输入字节数
+// 返回: []byte 底层切片, error 错误信息
+func borrowBytesBuffer(b *bytes.Buffer, limit uint64) ([]byte, error) {
+	n := b.Len()
+	if uint64(n) > limit {
+		return nil, &LimitError{Resource: "input bytes", Limit: limit, Required: uint64(n)}
+	}
+	if n <= 0 {
+		return nil, nil
+	}
+	return b.Next(n), nil
+}
+
+// readExactReader 按已知剩余长度执行单次精确分配读取
+// 入参: r 读取器, n 已知剩余字节数, limit 最大输入字节数
+// 返回: []byte 数据切片, error 错误信息
+func readExactReader(r io.Reader, n int, limit uint64) ([]byte, error) {
+	if uint64(n) > limit {
+		return nil, &LimitError{Resource: "input bytes", Limit: limit, Required: uint64(n)}
+	}
+	if n <= 0 {
+		return nil, nil
+	}
+	out := make([]byte, n)
+	readN, err := io.ReadFull(r, out)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return nil, err
+	}
+	return out[:readN], nil
+}
+
 // normalizeDecoderData 解压CWS封装并定位其中的JBIG2数据，其他输入保持不变
-// 入参: ctx 上下文, data 数据, limits 资源限制
+// 入参: ctx Context, data 数据, limits 资源限制
 // 返回: []byte 数据, error 错误信息
 func normalizeDecoderData(ctx context.Context, data []byte, limits Limits) ([]byte, error) {
 	if len(data) <= 8 || data[0] != 'C' || data[1] != 'W' || data[2] != 'S' {
@@ -326,22 +792,6 @@ func skipSWFHeader(data []byte) []byte {
 	return data
 }
 
-// Decode 解码下一页
-// 黑白页面返回*image.Gray，彩色页面返回*image.NRGBA64
-// 页面耗尽时返回io.EOF，后续解码不会修改已返回的图像
-// 返回: image.Image 图像, error 错误信息
-func (d *Decoder) Decode() (image.Image, error) {
-	return d.decodeNext(false)
-}
-
-// DecodeNative 解码下一页为原生格式
-// 黑白页面直接返回1位打包*Image，彩色页面返回*image.NRGBA64
-// 页面耗尽时返回io.EOF，后续解码不会修改已返回的图像
-// 返回: image.Image 图像, error 错误信息
-func (d *Decoder) DecodeNative() (image.Image, error) {
-	return d.decodeNext(true)
-}
-
 // decodeNext 解码下一页并按需返回标准图像或原生1位打包图像
 // 入参: native 是否返回原生图像
 // 返回: image.Image 图像, error 错误信息
@@ -349,162 +799,34 @@ func (d *Decoder) decodeNext(native bool) (image.Image, error) {
 	if d.doc == nil {
 		return nil, errors.New("decoder not initialized")
 	}
-	for {
-		if err := checkContext(d.doc.ctx); err != nil {
+	if err := d.doc.stepToNextPage(); err != nil {
+		return nil, err
+	}
+	d.doc.pageIndex++
+	d.pageIndex = d.doc.pageIndex
+	if !native && d.doc.colorPage == nil && d.doc.budget != nil {
+		outBytes, err := checkProduct("memory", uint64(d.doc.page.Width()), uint64(d.doc.page.Height()), d.doc.budget.limits.MaxMemoryBytes)
+		if err != nil {
 			return nil, err
 		}
-		res := d.doc.DecodeSequential()
-		switch res {
-		case ResultEndReached:
-			if !d.doc.inPage || d.doc.page == nil {
-				return nil, io.EOF
-			}
-			d.doc.inPage = false
-		case ResultPageCompleted:
-			if d.doc.page == nil {
-				return nil, errors.New("page completed but no image found")
-			}
-		case ResultFailure:
-			if d.doc.err != nil {
-				return nil, d.doc.err
-			}
-			return nil, errors.New("decoding failed")
-		default:
-			continue
+		if err := d.doc.budget.checkAddMemory(outBytes); err != nil {
+			return nil, err
 		}
-		d.pageIndex++
-		if !native && d.doc.colorPage == nil && d.doc.budget != nil {
-			outBytes, err := checkProduct("memory", uint64(d.doc.page.Width()), uint64(d.doc.page.Height()), d.doc.budget.limits.MaxMemoryBytes)
-			if err != nil {
-				return nil, err
-			}
-			if err := d.doc.budget.checkAddMemory(outBytes); err != nil {
-				return nil, err
-			}
-		}
-		var img image.Image
-		if native {
-			img = d.doc.pageNativeImage()
-		} else {
-			img = d.doc.pageImage()
-		}
-		pageAssoc := d.doc.currentPageAssoc
-		if pageAssoc == 0 {
-			pageAssoc = d.pageIndex
-		}
-		d.doc.ReleasePageSegments(pageAssoc)
-		d.doc.page = nil
-		d.doc.colorPage = nil
-		_ = d.doc.setPageMemory(0)
-		return img, nil
 	}
-}
-
-// DecodeAll 解码所有剩余页面
-// 正常结束时错误为nil，解码失败时同时返回已完成的页面和错误
-// 返回: []image.Image 图像列表, error 错误信息
-func (d *Decoder) DecodeAll() ([]image.Image, error) {
-	var images []image.Image
-	for {
-		if d.doc != nil {
-			if err := checkContext(d.doc.ctx); err != nil {
-				return images, err
-			}
-		}
-		img, err := d.Decode()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return images, err
-		}
-		if d.doc != nil && d.doc.budget != nil {
-			var pageBytes uint64
-			switch im := img.(type) {
-			case *image.Gray:
-				pageBytes = uint64(len(im.Pix))
-			case *image.NRGBA64:
-				pageBytes = uint64(len(im.Pix))
-			}
-			if err := d.doc.budget.reserveMemory(pageBytes); err != nil {
-				return images, err
-			}
-		}
-		images = append(images, img)
+	var img image.Image
+	if native {
+		img = d.doc.pageNativeImage()
+	} else {
+		img = d.doc.pageImage()
 	}
-	return images, nil
+	d.doc.releaseCurrentPage()
+	return img, nil
 }
 
-// GetDocument 获取文档对象
-// 返回解码器使用的内部对象而非副本，其状态随解码推进而变化
-// 返回: *Document 文档对象
-func (d *Decoder) GetDocument() *Document {
-	return d.doc
-}
-
-// Decode 解码JBIG2数据包含的第一页
-// 黑白页面返回*image.Gray，彩色页面返回*image.NRGBA64，无页面时返回io.EOF
-// 读取r的全部数据，不关闭r
-// 入参: r 读取器
-// 返回: image.Image 图像, error 错误信息
-func Decode(r io.Reader) (image.Image, error) {
-	return DecodeWithOptions(r, nil)
-}
-
-// DecodeWithOptions 按指定选项解码JBIG2数据包含的第一页
-// 黑白页面返回*image.Gray，彩色页面返回*image.NRGBA64，无页面时返回io.EOF
-// 在资源限制与上下文约束内读取r的全部数据，不关闭r
-// 入参: r 读取器, opts 解码选项，为nil时使用默认配置
-// 返回: image.Image 图像, error 错误信息
-func DecodeWithOptions(r io.Reader, opts *DecodeOptions) (image.Image, error) {
-	dec, err := NewDecoderWithOptions(r, opts)
-	if err != nil {
-		return nil, err
-	}
-	return dec.Decode()
-}
-
-// DecodeNative 解码JBIG2数据包含的第一页为原生格式
-// 黑白页面直接返回1位打包*Image，彩色页面返回*image.NRGBA64，无页面时返回io.EOF
-// 读取r的全部数据，不关闭r
-// 入参: r 读取器
-// 返回: image.Image 图像, error 错误信息
-func DecodeNative(r io.Reader) (image.Image, error) {
-	return DecodeNativeWithOptions(r, nil)
-}
-
-// DecodeNativeWithOptions 按指定选项解码JBIG2数据包含的第一页为原生格式
-// 黑白页面直接返回1位打包*Image，彩色页面返回*image.NRGBA64，无页面时返回io.EOF
-// 在资源限制与Context约束内读取r的全部数据，不关闭r
-// 入参: r 读取器, opts 解码选项，为nil时使用默认配置
-// 返回: image.Image 图像, error 错误信息
-func DecodeNativeWithOptions(r io.Reader, opts *DecodeOptions) (image.Image, error) {
-	dec, err := NewDecoderWithOptions(r, opts)
-	if err != nil {
-		return nil, err
-	}
-	return dec.DecodeNative()
-}
-
-// DecodeConfig 获取JBIG2首页配置
-// 黑白页面使用color.GrayModel，彩色页面使用color.NRGBA64Model
-// 页面头未指定高度时使用已解析的页面高度，读取r的全部数据且不关闭r
-// 入参: r 读取器
+// decodeConfig 从解码器中提取首页图像配置
+// 入参: dec 解码器
 // 返回: image.Config 图像配置, error 错误信息
-func DecodeConfig(r io.Reader) (image.Config, error) {
-	return DecodeConfigWithOptions(r, nil)
-}
-
-// DecodeConfigWithOptions 按指定选项获取JBIG2首页配置
-// 黑白页面使用color.GrayModel，彩色页面使用color.NRGBA64Model
-// 页面头未指定高度时使用已解析的页面高度，在资源限制与Context约束内读取r且不关闭r
-// 入参: r 读取器, opts 解码选项，为nil时使用默认配置
-// 返回: image.Config 图像配置, error 错误信息
-func DecodeConfigWithOptions(r io.Reader, opts *DecodeOptions) (image.Config, error) {
-	dec, err := NewDecoderWithOptions(r, opts)
-	if err != nil {
-		return image.Config{}, err
-	}
+func decodeConfig(dec *Decoder) (image.Config, error) {
 	if cfg, ok, err := dec.doc.peekFirstPageConfig(); ok {
 		return cfg, err
 	}
@@ -567,50 +889,4 @@ func probeConfigs(data []byte) (probed []byte, randomAccess bool, littleEndian b
 	}
 	randomAccess = (data[8] & 0x01) == 0
 	return data[offset:], randomAccess, false, 0, randomAccess
-}
-
-// init 向image包注册JBIG2解码器
-func init() {
-	image.RegisterFormat("jbig2", "\x97\x4A\x42\x32\x0D\x0A\x1A\x0A", Decode, DecodeConfig)
-}
-
-// ToGoImage 转换为Go标准库灰度图像
-// 返回独立的*image.Gray，位值0转换为白色，位值1转换为黑色，接收者为nil时返回nil
-// 返回: image.Image 图像
-func (i *Image) ToGoImage() image.Image {
-	if i == nil {
-		return nil
-	}
-	rect := image.Rect(0, 0, int(i.width), int(i.height))
-	img := image.NewGray(rect)
-	w, h := int(i.width), int(i.height)
-	fullBytes := w >> 3
-	for y := 0; y < h; y++ {
-		src := i.data[int32(y)*i.stride:]
-		dst := img.Pix[y*img.Stride:]
-		byteIndex := 0
-		for ; byteIndex+4 <= fullBytes; byteIndex += 4 {
-			srcBlock := src[byteIndex : byteIndex+4]
-			dstBlock := dst[byteIndex<<3 : (byteIndex+4)<<3]
-			binary.BigEndian.PutUint64(dstBlock, expandGrayByte(srcBlock[0]))
-			binary.BigEndian.PutUint64(dstBlock[8:], expandGrayByte(srcBlock[1]))
-			binary.BigEndian.PutUint64(dstBlock[16:], expandGrayByte(srcBlock[2]))
-			binary.BigEndian.PutUint64(dstBlock[24:], expandGrayByte(srcBlock[3]))
-		}
-		for ; byteIndex < fullBytes; byteIndex++ {
-			x := byteIndex << 3
-			binary.BigEndian.PutUint64(dst[x:], expandGrayByte(src[byteIndex]))
-		}
-		for x := fullBytes << 3; x < w; x++ {
-			dst[x] = ((src[x>>3] >> uint(7-(x&7))) & 1) - 1
-		}
-	}
-	return img
-}
-
-// expandGrayByte 将一个打包字节展开为8个灰度像素
-// 入参: value 打包像素
-// 返回: uint64 灰度像素
-func expandGrayByte(value byte) uint64 {
-	return grayByteTable[value]
 }

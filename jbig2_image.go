@@ -20,6 +20,18 @@ import (
 	"image/color"
 )
 
+// grayByteTable 将每个打包字节展开为8个灰度像素的查找表
+var grayByteTable = func() (table [256]uint64) {
+	for value := range table {
+		pixels := uint64(value)
+		pixels = (pixels | pixels<<28) & 0x0000000F0000000F
+		pixels = (pixels | pixels<<14) & 0x0003000300030003
+		pixels = (pixels | pixels<<7) & 0x0101010101010101
+		table[value] = (pixels ^ 0x0101010101010101) * 0xFF
+	}
+	return
+}()
+
 // Image 每像素1位的黑白图像
 // 按行存储，每字节从高位到低位排列，0表示白色，1表示黑色，行尾按字节补齐
 type Image struct {
@@ -27,6 +39,42 @@ type Image struct {
 	height int32
 	stride int32
 	data   []byte
+}
+
+// PackedBitmap 只读1位打包黑白位图视图
+// 按行存储，每字节高位优先（MSB-first，最高位对应每组最左侧像素），每行占用Stride字节
+// 行尾超出Width的低位为填充位，有效像素仅位于[0, Width)范围内
+// Inverted为false时表示标准1位灰度极性（0为黑色、1为白色）
+// Inverted为true时表示JBIG2原生反相极性（0为白色、1为黑色）
+// Pix直接引用底层字节切片，调用方不得修改
+type PackedBitmap struct {
+	Width    int
+	Height   int
+	Stride   int
+	Pix      []byte
+	Inverted bool
+}
+
+// NewImage 创建新图像
+// 初始像素为白色，尺寸无效或超出支持范围时返回nil
+// 入参: width 宽度, height 高度
+// 返回: *Image 图像
+func NewImage(width, height int32) *Image {
+	if width <= 0 || height <= 0 {
+		return nil
+	}
+	stride := (width + 7) / 8
+	if stride <= 0 || height > 2147483647/stride {
+		return nil
+	}
+	size := stride * height
+	data := make([]byte, size)
+	return &Image{
+		width:  width,
+		height: height,
+		stride: stride,
+		data:   data,
+	}
 }
 
 // ColorModel 获取标准库颜色模型
@@ -84,49 +132,6 @@ func (i *Image) Opaque() bool {
 	return true
 }
 
-// NewImage 创建新图像
-// 初始像素为白色，尺寸无效或超出支持范围时返回nil
-// 入参: width 宽度, height 高度
-// 返回: *Image 图像
-func NewImage(width, height int32) *Image {
-	if width <= 0 || height <= 0 {
-		return nil
-	}
-	stride := (width + 7) / 8
-	if stride <= 0 || height > 2147483647/stride {
-		return nil
-	}
-	size := stride * height
-	data := make([]byte, size)
-	return &Image{
-		width:  width,
-		height: height,
-		stride: stride,
-		data:   data,
-	}
-}
-
-// reuseImage 复用图像缓冲
-// 入参: image 图像, width 宽度, height 高度
-// 返回: *Image 图像
-func reuseImage(image *Image, width, height int32) *Image {
-	if image == nil || width <= 0 || height <= 0 {
-		return NewImage(width, height)
-	}
-	stride := (width + 7) / 8
-	size := int(stride * height)
-	if size > cap(image.data) {
-		image.data = make([]byte, size)
-	} else {
-		image.data = image.data[:size]
-		clear(image.data)
-	}
-	image.width = width
-	image.height = height
-	image.stride = stride
-	return image
-}
-
 // Width 获取宽度
 // 返回: int32 宽度
 func (i *Image) Width() int32 {
@@ -168,38 +173,41 @@ func (i *Image) RowBytes(y int) []byte {
 	return i.data[start:end:end]
 }
 
-// row 获取图像行数据
-// 入参: y 纵坐标
-// 返回: []byte 行数据
-func (i *Image) row(y int32) []byte {
-	if uint32(y) >= uint32(i.height) {
+// PackedBitmap 返回当前图像的只读1位打包位图视图
+// 直接引用底层像素切片，不复制数据，采用JBIG2原生极性（Inverted为true，0为白色、1为黑色）
+// 接收者为nil或存储无效时返回零值
+// 返回: PackedBitmap 只读打包位图视图
+func (i *Image) PackedBitmap() PackedBitmap {
+	if i == nil || i.width < 0 || i.height < 0 || i.stride < 0 {
+		return PackedBitmap{}
+	}
+	size := int64(i.stride) * int64(i.height)
+	if size > int64(len(i.data)) {
+		return PackedBitmap{}
+	}
+	var pix []byte
+	if size > 0 {
+		pix = i.data[:size:size]
+	}
+	return PackedBitmap{
+		Width:    int(i.width),
+		Height:   int(i.height),
+		Stride:   int(i.stride),
+		Pix:      pix,
+		Inverted: true,
+	}
+}
+
+// ToGoImage 转换为Go标准库灰度图像
+// 返回独立的*image.Gray，位值0转换为白色，位值1转换为黑色，接收者为nil时返回nil
+// 返回: image.Image 图像
+func (i *Image) ToGoImage() image.Image {
+	if i == nil {
 		return nil
 	}
-	start := y * i.stride
-	return i.data[start : start+i.stride]
-}
-
-// getPixelFromRow 获取行内像素
-// 入参: row 行数据, x 横坐标, width 行宽度
-// 返回: uint32 像素值
-func getPixelFromRow(row []byte, x, width int32) uint32 {
-	if row == nil || uint32(x) >= uint32(width) {
-		return 0
-	}
-	return uint32((row[x>>3] >> uint(7-(x&7))) & 1)
-}
-
-// getPixelFromRowUnchecked 获取有效坐标的行内像素
-// 入参: row 行数据, x 横坐标
-// 返回: uint32 像素值
-func getPixelFromRowUnchecked(row []byte, x int32) uint32 {
-	return uint32((row[x>>3] >> uint(7-(x&7))) & 1)
-}
-
-// setPixelInRow 设置行内前景像素
-// 入参: row 行数据, x 横坐标
-func setPixelInRow(row []byte, x int32) {
-	row[x>>3] |= 1 << uint(7-(x&7))
+	img := image.NewGray(image.Rect(0, 0, int(i.width), int(i.height)))
+	expandPackedToGray(img, i.data, int(i.width), int(i.height), int(i.stride), true)
+	return img
 }
 
 // GetPixel 获取像素值
@@ -314,6 +322,271 @@ func (i *Image) ComposeTo(dst *Image, x, y int32, op ComposeOp) {
 			dstIndex := dstY*dst.stride + (dstX >> 3)
 			dst.data[dstIndex] = composeByte(dst.data[dstIndex], srcBits, mask, op)
 			srcX += count
+		}
+	}
+}
+
+// ComposeFrom 从源图像组合到当前图像
+// 入参: x 横坐标, y 纵坐标, src 源图像, op 组合操作
+func (i *Image) ComposeFrom(x, y int32, src *Image, op ComposeOp) {
+	if src != nil {
+		src.ComposeTo(i, x, y, op)
+	}
+}
+
+// SubImage 获取子图像
+// 返回独立副本，超出源图像的区域填充白色，尺寸无效时返回nil
+// 入参: x 横坐标, y 纵坐标, w 宽度, h 高度
+// 返回: *Image 子图像
+func (i *Image) SubImage(x, y, w, h int32) *Image {
+	if w <= 0 || h <= 0 {
+		return nil
+	}
+	sub := NewImage(w, h)
+	if sub == nil {
+		return nil
+	}
+	i.ComposeTo(sub, -x, -y, ComposeReplace)
+	return sub
+}
+
+// Expand 扩展图像高度
+// 入参: height 新高度, defaultPixel 默认填充值
+func (i *Image) Expand(height int32, defaultPixel bool) {
+	if height <= i.height || height > 2147483647/i.stride {
+		return
+	}
+	oldSize := len(i.data)
+	newSize := int(i.stride * height)
+	if newSize > cap(i.data) {
+		capacity := cap(i.data) * 2
+		if capacity < newSize {
+			capacity = newSize
+		}
+		newData := make([]byte, newSize, capacity)
+		copy(newData, i.data)
+		i.data = newData
+	} else {
+		i.data = i.data[:newSize]
+	}
+	if defaultPixel {
+		for idx := oldSize; idx < newSize; idx++ {
+			i.data[idx] = 0xFF
+		}
+	} else {
+		clear(i.data[oldSize:newSize])
+	}
+	i.height = height
+}
+
+// Duplicate 复制图像
+// 返回包含独立像素数据的副本，接收者为nil时返回nil
+// 返回: *Image 新图像
+func (i *Image) Duplicate() *Image {
+	if i == nil {
+		return nil
+	}
+	newImg := NewImage(i.width, i.height)
+	if newImg != nil {
+		copy(newImg.data, i.data)
+	}
+	return newImg
+}
+
+// CopyLine 将指定源行复制到目标行
+// 入参: h 目标行号, srcH 源行号
+func (i *Image) CopyLine(h, srcH int32) {
+	if h < 0 || h >= i.height || srcH < 0 || srcH >= i.height {
+		return
+	}
+	start := h * i.stride
+	end := start + i.stride
+	srcStart := srcH * i.stride
+	srcEnd := srcStart + i.stride
+	copy(i.data[start:end], i.data[srcStart:srcEnd])
+}
+
+// ColorModel 获取标准库颜色模型
+// 返回: color.Model 灰度颜色模型
+func (b PackedBitmap) ColorModel() color.Model {
+	return color.GrayModel
+}
+
+// Bounds 获取标准库图像边界
+// 图像原点为0，尺寸非正时返回空边界
+// 返回: image.Rectangle 图像边界
+func (b PackedBitmap) Bounds() image.Rectangle {
+	if b.Width <= 0 || b.Height <= 0 {
+		return image.Rectangle{}
+	}
+	return image.Rect(0, 0, b.Width, b.Height)
+}
+
+// At 获取标准库像素颜色
+// 依据Inverted解释位值黑白极性，坐标越界或数据不足时返回零值灰度颜色
+// 入参: x 横坐标, y 纵坐标
+// 返回: color.Color 像素颜色
+func (b PackedBitmap) At(x, y int) color.Color {
+	return b.GrayAt(x, y)
+}
+
+// GrayAt 获取标准库灰度像素颜色
+// Inverted为false时位值0为黑色、1为白色，Inverted为true时位值0为白色、1为黑色
+// 坐标越界或数据不足时返回零值灰度颜色
+// 入参: x 横坐标, y 纵坐标
+// 返回: color.Gray 灰度像素颜色
+func (b PackedBitmap) GrayAt(x, y int) color.Gray {
+	if x < 0 || y < 0 || x >= b.Width || y >= b.Height || b.Stride <= 0 {
+		return color.Gray{}
+	}
+	idx := y*b.Stride + (x >> 3)
+	if idx >= len(b.Pix) {
+		return color.Gray{}
+	}
+	bit := (b.Pix[idx] >> uint(7-(x&7))) & 1
+	if b.Inverted {
+		return color.Gray{Y: bit - 1}
+	}
+	return color.Gray{Y: -bit}
+}
+
+// RGBA64At 获取标准库16位RGBA像素颜色
+// Inverted为false时位值0为黑色、1为白色，Inverted为true时位值0为白色、1为黑色
+// 坐标越界或数据不足时返回零值颜色
+// 入参: x 横坐标, y 纵坐标
+// 返回: color.RGBA64 像素颜色
+func (b PackedBitmap) RGBA64At(x, y int) color.RGBA64 {
+	if x < 0 || y < 0 || x >= b.Width || y >= b.Height || b.Stride <= 0 {
+		return color.RGBA64{}
+	}
+	idx := y*b.Stride + (x >> 3)
+	if idx >= len(b.Pix) {
+		return color.RGBA64{}
+	}
+	bit := uint16((b.Pix[idx] >> uint(7-(x&7))) & 1)
+	var v uint16
+	if b.Inverted {
+		v = bit - 1
+	} else {
+		v = -bit
+	}
+	return color.RGBA64{R: v, G: v, B: v, A: 0xffff}
+}
+
+// Opaque 返回图像是否完全不透明
+// 返回: bool 恒返回true
+func (b PackedBitmap) Opaque() bool {
+	return true
+}
+
+// Row 获取指定行的1位打包只读切片
+// 返回长度和容量均为Stride的内部切片，不复制数据，行号越界或存储无效时返回nil
+// 入参: y 纵坐标
+// 返回: []byte 行数据切片
+func (b PackedBitmap) Row(y int) []byte {
+	if y < 0 || y >= b.Height || b.Stride <= 0 {
+		return nil
+	}
+	start := y * b.Stride
+	end := start + b.Stride
+	if end > len(b.Pix) {
+		return nil
+	}
+	return b.Pix[start:end:end]
+}
+
+// ToGoImage 展开为独立的Go标准库8位灰度图像
+// 依据Inverted解释位值黑白极性，尺寸或存储无效时返回nil
+// 返回: *image.Gray 灰度图像
+func (b PackedBitmap) ToGoImage() *image.Gray {
+	if b.Width <= 0 || b.Height <= 0 || b.Stride < (b.Width+7)/8 || int64(b.Stride)*int64(b.Height) > int64(len(b.Pix)) {
+		return nil
+	}
+	img := image.NewGray(image.Rect(0, 0, b.Width, b.Height))
+	expandPackedToGray(img, b.Pix, b.Width, b.Height, b.Stride, b.Inverted)
+	return img
+}
+
+// reuseImage 复用图像缓冲
+// 入参: image 图像, width 宽度, height 高度
+// 返回: *Image 图像
+func reuseImage(image *Image, width, height int32) *Image {
+	if image == nil || width <= 0 || height <= 0 {
+		return NewImage(width, height)
+	}
+	stride := (width + 7) / 8
+	size := int(stride * height)
+	if size > cap(image.data) {
+		image.data = make([]byte, size)
+	} else {
+		image.data = image.data[:size]
+		clear(image.data)
+	}
+	image.width = width
+	image.height = height
+	image.stride = stride
+	return image
+}
+
+// row 获取图像行数据
+// 入参: y 纵坐标
+// 返回: []byte 行数据
+func (i *Image) row(y int32) []byte {
+	if uint32(y) >= uint32(i.height) {
+		return nil
+	}
+	start := y * i.stride
+	return i.data[start : start+i.stride]
+}
+
+// getPixelFromRow 获取行内像素
+// 入参: row 行数据, x 横坐标, width 行宽度
+// 返回: uint32 像素值
+func getPixelFromRow(row []byte, x, width int32) uint32 {
+	if row == nil || uint32(x) >= uint32(width) {
+		return 0
+	}
+	return uint32((row[x>>3] >> uint(7-(x&7))) & 1)
+}
+
+// getPixelFromRowUnchecked 获取有效坐标的行内像素
+// 入参: row 行数据, x 横坐标
+// 返回: uint32 像素值
+func getPixelFromRowUnchecked(row []byte, x int32) uint32 {
+	return uint32((row[x>>3] >> uint(7-(x&7))) & 1)
+}
+
+// setPixelInRow 设置行内前景像素
+// 入参: row 行数据, x 横坐标
+func setPixelInRow(row []byte, x int32) {
+	row[x>>3] |= 1 << uint(7-(x&7))
+}
+
+// expandPackedToGray 将1位打包位图按极性展开到目标8位灰度图像
+// 入参: dst 目标灰度图像, pix 打包像素切片, width 宽度, height 高度, stride 行字节数, inverted 是否为0白1黑反相极性
+func expandPackedToGray(dst *image.Gray, pix []byte, width, height, stride int, inverted bool) {
+	fullBytes := width >> 3
+	var xorMask byte
+	if !inverted {
+		xorMask = 0xFF
+	}
+	for y := 0; y < height; y++ {
+		src := pix[y*stride:]
+		out := dst.Pix[y*dst.Stride:]
+		byteIndex := 0
+		for ; byteIndex+4 <= fullBytes; byteIndex += 4 {
+			srcBlock := src[byteIndex : byteIndex+4]
+			dstBlock := out[byteIndex<<3 : (byteIndex+4)<<3]
+			binary.BigEndian.PutUint64(dstBlock, grayByteTable[srcBlock[0]^xorMask])
+			binary.BigEndian.PutUint64(dstBlock[8:], grayByteTable[srcBlock[1]^xorMask])
+			binary.BigEndian.PutUint64(dstBlock[16:], grayByteTable[srcBlock[2]^xorMask])
+			binary.BigEndian.PutUint64(dstBlock[24:], grayByteTable[srcBlock[3]^xorMask])
+		}
+		for ; byteIndex < fullBytes; byteIndex++ {
+			binary.BigEndian.PutUint64(out[byteIndex<<3:], grayByteTable[src[byteIndex]^xorMask])
+		}
+		for x := fullBytes << 3; x < width; x++ {
+			out[x] = (((src[x>>3] ^ xorMask) >> uint(7-(x&7))) & 1) - 1
 		}
 	}
 }
@@ -842,84 +1115,4 @@ func composeByte(dst, src, mask byte, op ComposeOp) byte {
 		result = src
 	}
 	return (dst &^ mask) | (result & mask)
-}
-
-// ComposeFrom 从源图像组合到当前图像
-// 入参: x 横坐标, y 纵坐标, src 源图像, op 组合操作
-func (i *Image) ComposeFrom(x, y int32, src *Image, op ComposeOp) {
-	if src != nil {
-		src.ComposeTo(i, x, y, op)
-	}
-}
-
-// SubImage 获取子图像
-// 返回独立副本，超出源图像的区域填充白色，尺寸无效时返回nil
-// 入参: x 横坐标, y 纵坐标, w 宽度, h 高度
-// 返回: *Image 子图像
-func (i *Image) SubImage(x, y, w, h int32) *Image {
-	if w <= 0 || h <= 0 {
-		return nil
-	}
-	sub := NewImage(w, h)
-	if sub == nil {
-		return nil
-	}
-	i.ComposeTo(sub, -x, -y, ComposeReplace)
-	return sub
-}
-
-// Expand 扩展图像高度
-// 入参: height 新高度, defaultPixel 默认填充值
-func (i *Image) Expand(height int32, defaultPixel bool) {
-	if height <= i.height || height > 2147483647/i.stride {
-		return
-	}
-	oldSize := len(i.data)
-	newSize := int(i.stride * height)
-	if newSize > cap(i.data) {
-		capacity := cap(i.data) * 2
-		if capacity < newSize {
-			capacity = newSize
-		}
-		newData := make([]byte, newSize, capacity)
-		copy(newData, i.data)
-		i.data = newData
-	} else {
-		i.data = i.data[:newSize]
-	}
-	if defaultPixel {
-		for idx := oldSize; idx < newSize; idx++ {
-			i.data[idx] = 0xFF
-		}
-	} else {
-		clear(i.data[oldSize:newSize])
-	}
-	i.height = height
-}
-
-// Duplicate 复制图像
-// 返回包含独立像素数据的副本，接收者为nil时返回nil
-// 返回: *Image 新图像
-func (i *Image) Duplicate() *Image {
-	if i == nil {
-		return nil
-	}
-	newImg := NewImage(i.width, i.height)
-	if newImg != nil {
-		copy(newImg.data, i.data)
-	}
-	return newImg
-}
-
-// CopyLine 将指定源行复制到目标行
-// 入参: h 目标行号, srcH 源行号
-func (i *Image) CopyLine(h, srcH int32) {
-	if h < 0 || h >= i.height || srcH < 0 || srcH >= i.height {
-		return
-	}
-	start := h * i.stride
-	end := start + i.stride
-	srcStart := srcH * i.stride
-	srcEnd := srcStart + i.stride
-	copy(i.data[start:end], i.data[srcStart:srcEnd])
 }

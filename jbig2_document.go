@@ -19,6 +19,7 @@ import (
 	"errors"
 	"image"
 	"image/color"
+	"io"
 )
 
 const (
@@ -64,6 +65,7 @@ type Document struct {
 	err              error
 	pageMemBytes     uint64
 	currentPageAssoc uint32
+	pageIndex        uint32
 }
 
 // PageInfo 页面信息段中的元数据
@@ -90,41 +92,6 @@ type Globals struct {
 	hasData      bool
 }
 
-// attachDocument 为页面文档构造共享只读全局段索引的轻量上下文外壳
-// 入参: ctx 上下文, budget 页面解码预算
-// 返回: *Document 轻量全局上下文
-func (g *Globals) attachDocument(ctx context.Context, budget *decodeBudget) *Document {
-	if g == nil || !g.hasData {
-		return nil
-	}
-	return &Document{
-		segmentList:  g.segmentList,
-		segmentIndex: g.segmentIndex,
-		ctx:          ctx,
-		budget:       budget,
-	}
-}
-
-// decodeGlobalSegments 顺序解析当前文档中的全部全局段
-// 返回: error 错误信息
-func (d *Document) decodeGlobalSegments() error {
-	for {
-		if err := checkContext(d.ctx); err != nil {
-			return err
-		}
-		res := d.DecodeSequential()
-		if res == ResultEndReached {
-			return nil
-		}
-		if res == ResultFailure {
-			if d.err != nil {
-				return d.err
-			}
-			return errors.New("failed to parse global segments")
-		}
-	}
-}
-
 // GetSegments 获取段列表
 // 返回当前保留段的内部切片而非副本，后续解码或释放页面段会改变列表及段数据
 // 返回: []*Segment 段列表
@@ -132,9 +99,9 @@ func (d *Document) GetSegments() []*Segment {
 	return d.segmentList
 }
 
-// GetGlobalContext 获取全局上下文
+// GetGlobalContext 获取全局段文档
 // 返回内部对象而非副本，不含全局段时返回nil
-// 返回: *Document 全局上下文
+// 返回: *Document 全局段文档
 func (d *Document) GetGlobalContext() *Document {
 	return d.globalContext
 }
@@ -173,6 +140,133 @@ func NewDocument(data []byte, globalData []byte, randomAccess bool, littleEndian
 		}
 	}
 	return doc
+}
+
+// DecodePacked 解码下一页并直接返回只读1位打包黑白位图视图
+// 黑白页面零拷贝返回1位打包视图（Inverted为true，0为白色、1为黑色）
+// 彩色页面返回ErrColorPage，页面耗尽时返回io.EOF，后续解码不会修改已返回的位图
+// 返回: PackedBitmap 只读打包位图视图, error 错误信息
+func (d *Document) DecodePacked() (PackedBitmap, error) {
+	return d.DecodePackedContext(nil)
+}
+
+// DecodePackedContext 在Context约束内解码下一页并直接返回只读1位打包黑白位图视图
+// ctx为nil时沿用文档已有Context，彩色页面返回ErrColorPage，页面耗尽时返回io.EOF
+// 入参: ctx Context
+// 返回: PackedBitmap 只读打包位图视图, error 错误信息
+func (d *Document) DecodePackedContext(ctx context.Context) (PackedBitmap, error) {
+	if d == nil {
+		return PackedBitmap{}, errors.New("document not initialized")
+	}
+	if ctx != nil {
+		prevCtx := d.ctx
+		d.ctx = ctx
+		var prevGlobalCtx context.Context
+		if d.globalContext != nil {
+			prevGlobalCtx = d.globalContext.ctx
+			d.globalContext.ctx = ctx
+		}
+		defer func() {
+			d.ctx = prevCtx
+			if d.globalContext != nil {
+				d.globalContext.ctx = prevGlobalCtx
+			}
+		}()
+	}
+	if err := d.stepToNextPage(); err != nil {
+		return PackedBitmap{}, err
+	}
+	d.pageIndex++
+	if d.colorPage != nil {
+		d.releaseCurrentPage()
+		return PackedBitmap{}, ErrColorPage
+	}
+	bm := d.page.PackedBitmap()
+	d.releaseCurrentPage()
+	return bm, nil
+}
+
+// attachDocument 为页面文档构造共享只读全局段索引的轻量外壳
+// 入参: ctx Context, budget 页面解码预算
+// 返回: *Document 轻量全局段文档
+func (g *Globals) attachDocument(ctx context.Context, budget *decodeBudget) *Document {
+	if g == nil || !g.hasData {
+		return nil
+	}
+	return &Document{
+		segmentList:  g.segmentList,
+		segmentIndex: g.segmentIndex,
+		ctx:          ctx,
+		budget:       budget,
+	}
+}
+
+// decodeGlobalSegments 顺序解析当前文档中的全部全局段
+// 返回: error 错误信息
+func (d *Document) decodeGlobalSegments() error {
+	for {
+		if err := checkContext(d.ctx); err != nil {
+			return err
+		}
+		res := d.DecodeSequential()
+		if res == ResultEndReached {
+			return nil
+		}
+		if res == ResultFailure {
+			if d.err != nil {
+				return d.err
+			}
+			return errors.New("failed to parse global segments")
+		}
+	}
+}
+
+// stepToNextPage 顺序推进文档解码直到当前页完成或流结束
+// 返回: error 错误信息，无更多页面时返回io.EOF
+func (d *Document) stepToNextPage() error {
+	if d.globalContext != nil && d.globalContext.stream != nil &&
+		d.globalContext.stream.GetOffset() == 0 && d.globalContext.stream.GetByteLeft() > 0 &&
+		len(d.globalContext.segmentList) == 0 {
+		if err := d.parseGlobalSegments(); err != nil {
+			return err
+		}
+	}
+	for {
+		if err := checkContext(d.ctx); err != nil {
+			return err
+		}
+		res := d.DecodeSequential()
+		switch res {
+		case ResultEndReached:
+			if !d.inPage || d.page == nil {
+				return io.EOF
+			}
+			d.inPage = false
+			return nil
+		case ResultPageCompleted:
+			if d.page == nil {
+				return errors.New("page completed but no image found")
+			}
+			return nil
+		case ResultFailure:
+			if d.err != nil {
+				return d.err
+			}
+			return errors.New("decoding failed")
+		}
+	}
+}
+
+// releaseCurrentPage 释放当前页面关联段并重置页面缓存与内存配额
+func (d *Document) releaseCurrentPage() {
+	pageAssoc := d.currentPageAssoc
+	if pageAssoc == 0 {
+		pageAssoc = d.pageIndex
+	}
+	d.ReleasePageSegments(pageAssoc)
+	d.page = nil
+	d.colorPage = nil
+	_ = d.setPageMemory(0)
 }
 
 // fail 记录结构化错误并返回失败状态
