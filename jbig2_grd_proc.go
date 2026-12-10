@@ -107,7 +107,7 @@ func (g *GRDProc) StartDecodeMMR(image **Image, stream *BitStream) JBig2SegmentS
 	if *image == nil {
 		return JBig2SegmentError
 	}
-	if err := decodeG4Context(g.ctx, stream, *image); err != nil {
+	if err := decodeG4Context(g.ctx, stream, *image, false); err != nil {
 		g.err = err
 		return JBig2SegmentError
 	}

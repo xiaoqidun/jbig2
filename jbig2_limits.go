@@ -37,18 +37,6 @@ type LimitError struct {
 	Required uint64
 }
 
-// Error 返回错误描述
-// 返回: string 错误描述
-func (e *LimitError) Error() string {
-	return fmt.Sprintf("%s limit exceeded: need %d, limit %d", e.Resource, e.Required, e.Limit)
-}
-
-// Unwrap 返回底层超限错误以便errors.Is判断
-// 返回: error 底层错误
-func (e *LimitError) Unwrap() error {
-	return ErrLimitExceeded
-}
-
 // Limits 限制解码时的资源用量，零值使用默认限制
 // 默认输入上限为1GiB、解压上限为256MiB、单段上限为256MiB、像素上限为2^30、内存上限为512MiB
 type Limits struct {
@@ -59,31 +47,16 @@ type Limits struct {
 	MaxMemoryBytes       uint64
 }
 
-// normalized 补充未设置的资源限制
-// 返回: Limits 资源限制
-func (l Limits) normalized() Limits {
-	if l.MaxInputBytes == 0 {
-		l.MaxInputBytes = defaultMaxInputBytes
-	}
-	if l.MaxDecompressedBytes == 0 {
-		l.MaxDecompressedBytes = defaultMaxDecompressedBytes
-	}
-	if l.MaxSegmentBytes == 0 {
-		l.MaxSegmentBytes = defaultMaxSegmentBytes
-	}
-	if l.MaxPixels == 0 {
-		l.MaxPixels = defaultMaxPixels
-	}
-	if l.MaxMemoryBytes == 0 {
-		l.MaxMemoryBytes = defaultMaxMemoryBytes
-	}
-	return l
-}
-
 // DecodeOptions 解码选项，零值使用默认资源限制与背景上下文
 type DecodeOptions struct {
 	Context context.Context
 	Limits  Limits
+}
+
+// decodeBudget 追踪解码过程中的内存与像素预算
+type decodeBudget struct {
+	limits     Limits
+	usedMemory uint64
 }
 
 // normalizeDecodeOptions 归一化解码选项
@@ -98,12 +71,6 @@ func normalizeDecodeOptions(opts *DecodeOptions) (context.Context, Limits) {
 		ctx = context.Background()
 	}
 	return ctx, opts.Limits.normalized()
-}
-
-// decodeBudget 追踪解码过程中的内存与像素预算
-type decodeBudget struct {
-	limits     Limits
-	usedMemory uint64
 }
 
 // newDecodeBudget 创建资源预算控制器
@@ -125,6 +92,78 @@ func checkProduct(resource string, a, b, limit uint64) (uint64, error) {
 		return 0, &LimitError{Resource: resource, Limit: limit, Required: n}
 	}
 	return n, nil
+}
+
+// checkContext 检查上下文是否已取消
+// 入参: ctx 上下文
+// 返回: error 错误信息
+func checkContext(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Err()
+}
+
+// readAllLimited 在字节上限和上下文约束内读取全部数据
+// 入参: ctx 上下文, r 读取器, limit 最大字节数, resource 资源名称
+// 返回: []byte 数据, error 错误信息
+func readAllLimited(ctx context.Context, r io.Reader, limit uint64, resource string) ([]byte, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	var out []byte
+	var buf [32768]byte
+	for {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		n, err := r.Read(buf[:])
+		if n > 0 {
+			if uint64(len(out))+uint64(n) > limit {
+				return nil, &LimitError{Resource: resource, Limit: limit, Required: uint64(len(out)) + uint64(n)}
+			}
+			out = append(out, buf[:n]...)
+		}
+		if err == io.EOF {
+			return out, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+// Error 返回错误描述
+// 返回: string 错误描述
+func (e *LimitError) Error() string {
+	return fmt.Sprintf("%s limit exceeded: need %d, limit %d", e.Resource, e.Required, e.Limit)
+}
+
+// Unwrap 返回底层超限错误以便errors.Is判断
+// 返回: error 底层错误
+func (e *LimitError) Unwrap() error {
+	return ErrLimitExceeded
+}
+
+// normalized 补充未设置的资源限制
+// 返回: Limits 资源限制
+func (l Limits) normalized() Limits {
+	if l.MaxInputBytes == 0 {
+		l.MaxInputBytes = defaultMaxInputBytes
+	}
+	if l.MaxDecompressedBytes == 0 {
+		l.MaxDecompressedBytes = defaultMaxDecompressedBytes
+	}
+	if l.MaxSegmentBytes == 0 {
+		l.MaxSegmentBytes = defaultMaxSegmentBytes
+	}
+	if l.MaxPixels == 0 {
+		l.MaxPixels = defaultMaxPixels
+	}
+	if l.MaxMemoryBytes == 0 {
+		l.MaxMemoryBytes = defaultMaxMemoryBytes
+	}
+	return l
 }
 
 // imageBytes 检查二值或彩色图像的像素与单图内存上限并返回所需字节数
@@ -239,63 +278,4 @@ func (b *decodeBudget) checkSegmentLength(length uint32) error {
 		return &LimitError{Resource: "segment bytes", Limit: b.limits.MaxSegmentBytes, Required: uint64(length)}
 	}
 	return nil
-}
-
-// checkContext 检查上下文是否已取消
-// 入参: ctx 上下文
-// 返回: error 错误信息
-func checkContext(ctx context.Context) error {
-	if ctx == nil {
-		return nil
-	}
-	return ctx.Err()
-}
-
-// readAllLimited 在字节上限和上下文约束内读取全部数据
-// 入参: ctx 上下文, r 读取器, limit 最大字节数, resource 资源名称
-// 返回: []byte 数据, error 错误信息
-func readAllLimited(ctx context.Context, r io.Reader, limit uint64, resource string) ([]byte, error) {
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	var out []byte
-	var buf [32768]byte
-	for {
-		if err := checkContext(ctx); err != nil {
-			return nil, err
-		}
-		n, err := r.Read(buf[:])
-		if n > 0 {
-			if uint64(len(out))+uint64(n) > limit {
-				return nil, &LimitError{Resource: resource, Limit: limit, Required: uint64(len(out)) + uint64(n)}
-			}
-			out = append(out, buf[:n]...)
-		}
-		if err == io.EOF {
-			return out, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
-}
-
-// contextReader 在读取过程中周期性响应Context取消
-type contextReader struct {
-	ctx   context.Context
-	r     io.Reader
-	calls uint32
-}
-
-// Read 读取数据并检查上下文取消
-// 入参: p 目标缓冲
-// 返回: int 读取字节数, error 错误信息
-func (cr *contextReader) Read(p []byte) (int, error) {
-	cr.calls++
-	if cr.calls&15 == 1 {
-		if err := checkContext(cr.ctx); err != nil {
-			return 0, err
-		}
-	}
-	return cr.r.Read(p)
 }

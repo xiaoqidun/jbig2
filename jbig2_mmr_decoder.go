@@ -265,22 +265,56 @@ func (m *MMRDecompressor) Uncompress() (*Image, error) {
 	if img == nil {
 		return nil, errors.New("failed to create image")
 	}
+	if err := m.uncompressInto(img, false); err != nil {
+		return nil, err
+	}
+	return img, nil
+}
+
+// UncompressInto 按MMR游程原地解码二值图像到目标位图
+// 入参: img 目标图像
+// 返回: error 错误信息
+func (m *MMRDecompressor) UncompressInto(img *Image) error {
+	if err := checkContext(m.ctx); err != nil {
+		return err
+	}
+	if img == nil || m.width <= 0 || m.height <= 0 || int(img.Width()) != m.width || int(img.Height()) != m.height {
+		return errors.New("invalid mmr target image")
+	}
+	return m.uncompressInto(img, true)
+}
+
+// uncompressInto 执行MMR逐行解码并写入目标位图
+// 入参: img 目标图像, needClear 是否先清空目标位图
+// 返回: error 错误信息
+func (m *MMRDecompressor) uncompressInto(img *Image, needClear bool) error {
+	if needClear {
+		clear(img.Data())
+	}
 	m.initBitCache()
-	currOffsets := make([]int, m.width+5)
-	refOffsets := make([]int, m.width+5)
+	stride := m.width + 5
+	var stackBuf [512]int
+	var offsets []int
+	if stride*2 <= len(stackBuf) {
+		offsets = stackBuf[:stride*2]
+	} else {
+		offsets = make([]int, stride*2)
+	}
+	currOffsets := offsets[:stride]
+	refOffsets := offsets[stride:]
 	refOffsets[0] = m.width
 	refRunLength := 1
 	for y := 0; y < m.height; y++ {
 		if y&63 == 0 {
 			if err := checkContext(m.ctx); err != nil {
 				m.syncBitStream()
-				return nil, err
+				return err
 			}
 		}
 		count, err := m.uncompress2D(refOffsets, refRunLength, currOffsets)
 		if err != nil {
 			m.syncBitStream()
-			return nil, err
+			return err
 		}
 		if count > 0 {
 			m.fillBitmap(img, y, currOffsets, count)
@@ -293,7 +327,7 @@ func (m *MMRDecompressor) Uncompress() (*Image, error) {
 	if m.stream != nil {
 		m.stream.AlignByte()
 	}
-	return img, nil
+	return nil
 }
 
 // uncompress2D 根据参考行解码当前行的像素转换位置
@@ -446,18 +480,14 @@ func (m *MMRDecompressor) fillBitmap(img *Image, y int, offsets []int, count int
 	}
 }
 
-// detectAndSkipEOL 跳过连续的行结束标记
+// detectAndSkipEOL 跳过末尾最多两个行结束标记（EOFB）
 func (m *MMRDecompressor) detectAndSkipEOL() {
-	for {
+	for i := 0; i < 2; i++ {
 		code, err := m.getNextCode(modeTable)
-		if err != nil {
+		if err != nil || code == nil || code.runLength != mmrEOL {
 			break
 		}
-		if code != nil && code.runLength == mmrEOL {
-			m.bitBuf <<= uint(code.bitLength)
-			m.bitCnt -= uint8(code.bitLength)
-		} else {
-			break
-		}
+		m.bitBuf <<= uint(code.bitLength)
+		m.bitCnt -= uint8(code.bitLength)
 	}
 }

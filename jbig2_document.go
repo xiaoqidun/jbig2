@@ -1937,30 +1937,12 @@ func (d *Document) parseGenericRegion(segment *Segment) Result {
 	segment.ResultType = JBig2ImagePointer
 	direct := d.canDecodeGenericRegionIntoPage(segment, &ri)
 	if pGRD.MMR {
-		if segment.DataLength == 0xFFFFFFFF {
-			if pGRD.GBW > JBig2MaxImageSize || pGRD.GBH > JBig2MaxImageSize {
-				return ResultFailure
-			}
-			mmrDec := NewMMRDecompressor(int(pGRD.GBW), int(pGRD.GBH), d.stream)
-			mmrDec.ctx = d.ctx
-			mmrDec.budget = d.budget
-			img, err := mmrDec.Uncompress()
-			if err != nil {
-				return d.fail(err)
-			}
-			if direct {
-				copy(d.page.Data(), img.Data())
-				segment.Image = d.page
-			} else {
-				segment.Image = img
-				pGRD.replaceRect = Rect{0, 0, img.Width(), img.Height()}
-			}
-		} else if direct {
+		if direct {
 			if pGRD.GBW > JBig2MaxImageSize || pGRD.GBH > JBig2MaxImageSize {
 				return ResultFailure
 			}
 			segment.Image = d.page
-			if err := decodeG4Context(d.ctx, d.stream, segment.Image); err != nil {
+			if err := decodeG4Context(d.ctx, d.stream, segment.Image, false); err != nil {
 				return d.fail(err)
 			}
 		} else {
@@ -1969,7 +1951,6 @@ func (d *Document) parseGenericRegion(segment *Segment) Result {
 				return d.fail(pGRD.err)
 			}
 		}
-		d.stream.AlignByte()
 	} else {
 		size := GetHuffContextSize(pGRD.GBTEMPLATE)
 		gbContexts, gbPooled := acquireArithCtx(size)
