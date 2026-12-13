@@ -507,6 +507,17 @@ func (b PackedBitmap) ToGoImage() *image.Gray {
 	return img
 }
 
+// Packed1Bit 返回1位打包位图的只读底层像素切片、行步长与反相极性标志
+// 尺寸或存储无效时返回nil、0和false；调用方不得修改返回切片
+// 返回: []byte 像素字节切片, int 行字节步长, bool 是否为JBIG2反相极性
+func (b PackedBitmap) Packed1Bit() ([]byte, int, bool) {
+	if b.Width <= 0 || b.Height <= 0 || b.Stride < (b.Width-1)/8+1 || b.Height > len(b.Pix)/b.Stride {
+		return nil, 0, false
+	}
+	size := b.Stride * b.Height
+	return b.Pix[:size:size], b.Stride, b.Inverted
+}
+
 // reuseImage 复用图像缓冲
 // 入参: image 图像, width 宽度, height 高度
 // 返回: *Image 图像
