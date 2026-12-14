@@ -47,7 +47,7 @@ func (e *arithEncoder) encode(cx *ArithCtx, bit uint8) {
 // 入参: cx 上下文, bit 像素位
 // 返回: bool 是否完成编码
 func (e *arithEncoder) encodeFast(cx *ArithCtx, bit uint8) bool {
-	qe := arithDecodeStates[cx.state].qe
+	qe := uint32(arithDecodeStates[cx.state] >> 48)
 	e.a -= qe
 	if bit == cx.state&1 && e.a >= defaultAValue {
 		e.c += qe
@@ -60,21 +60,21 @@ func (e *arithEncoder) encodeFast(cx *ArithCtx, bit uint8) bool {
 // 入参: cx 上下文, bit 像素位
 func (e *arithEncoder) encodeSlow(cx *ArithCtx, bit uint8) {
 	state := arithDecodeStates[cx.state]
-	qe := state.qe
+	qe := uint32(state >> 48)
 	if bit == cx.state&1 {
 		if e.a < qe {
 			e.a = qe
 		} else {
 			e.c += qe
 		}
-		cx.state = state.nmps
+		cx.state = uint8(state)
 	} else {
 		if e.a < qe {
 			e.c += qe
 		} else {
 			e.a = qe
 		}
-		cx.state = state.nlps
+		cx.state = uint8(state >> 8)
 	}
 	shift := uint(16 - bits.Len32(e.a))
 	e.a <<= shift

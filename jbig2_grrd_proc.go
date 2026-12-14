@@ -16,6 +16,7 @@ package jbig2
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 )
 
@@ -63,37 +64,65 @@ func (g *GRRDProc) decodeInto(arithDecoder *ArithDecoder, grContexts []ArithCtx,
 	if _, err := g.budget.checkImage(int32(g.GRW), int32(g.GRH), false); err != nil {
 		return nil, err
 	}
-	if !g.GRTEMPLATE {
-		if g.GRAT[0] == -1 && g.GRAT[1] == -1 && g.GRAT[2] == -1 && g.GRAT[3] == -1 {
-			return g.decodeTemplate0Opt(arithDecoder, grContexts, reuse)
-		}
-		return g.decodeTemplate0Custom(arithDecoder, grContexts, reuse)
+	grReg := reuseImage(reuse, int32(g.GRW), int32(g.GRH))
+	if grReg == nil {
+		return nil, errors.New("failed to create image")
 	}
-	return g.decodeTemplate1Opt(arithDecoder, grContexts, reuse)
+	return g.decodeWithTarget(arithDecoder, grContexts, grReg)
 }
 
-// decodeReferenceTemplate0 解码参考软件使用的重复上行细化模板
-// 入参: decoder 算术解码器, contexts 上下文
+// decodeIntoClean 将通用细化区域解码到已清零且尺寸匹配的目标图像
+// 入参: arithDecoder 算术解码器, grContexts 上下文, dst 已清零目标图像
 // 返回: *Image 图像, error 错误信息
-func (g *GRRDProc) decodeReferenceTemplate0(decoder *ArithDecoder, contexts []ArithCtx) (*Image, error) {
+func (g *GRRDProc) decodeIntoClean(arithDecoder *ArithDecoder, grContexts []ArithCtx, dst *Image) (*Image, error) {
 	if err := checkContext(g.ctx); err != nil {
 		return nil, err
 	}
-	if _, err := g.budget.checkImage(int32(g.GRW), int32(g.GRH), false); err != nil {
+	if g.GRW > JBig2MaxImageSize || g.GRH > JBig2MaxImageSize {
+		return nil, errors.New("image size too large")
+	}
+	if g.GRREFERENCE == nil || dst == nil {
+		return nil, errors.New("reference image is nil")
+	}
+	return g.decodeWithTarget(arithDecoder, grContexts, dst)
+}
+
+// decodeWithTarget 按模板分派到对应的细化解码路径
+// 入参: arithDecoder 算术解码器, grContexts 上下文, grReg 目标图像
+// 返回: *Image 图像, error 错误信息
+func (g *GRRDProc) decodeWithTarget(arithDecoder *ArithDecoder, grContexts []ArithCtx, grReg *Image) (*Image, error) {
+	if !g.GRTEMPLATE {
+		if g.GRAT[0] == -1 && g.GRAT[1] == -1 && g.GRAT[2] == -1 && g.GRAT[3] == -1 {
+			return g.decodeTemplate0OptTarget(arithDecoder, grContexts, grReg)
+		}
+		return g.decodeTemplate0CustomTarget(arithDecoder, grContexts, grReg)
+	}
+	return g.decodeTemplate1OptTarget(arithDecoder, grContexts, grReg)
+}
+
+// decodeReferenceTemplate0Into 将参考软件重复上行细化模板解码到指定图像
+// 入参: decoder 算术解码器, contexts 上下文, img 已清零目标图像
+// 返回: *Image 图像, error 错误信息
+func (g *GRRDProc) decodeReferenceTemplate0Into(decoder *ArithDecoder, contexts []ArithCtx, img *Image) (*Image, error) {
+	if err := checkContext(g.ctx); err != nil {
 		return nil, err
 	}
-	img := NewImage(int32(g.GRW), int32(g.GRH))
 	if img == nil {
 		return nil, errors.New("failed to create image")
+	}
+	if len(contexts) < 8192 {
+		return nil, errors.New("insufficient refinement contexts")
 	}
 	if g.GRH > 0 && g.GRW > 0 && decoder.IsComplete() {
 		return nil, errors.New("decoder complete prematurely")
 	}
+	ctxArr := (*[8192]ArithCtx)(contexts)
 	a, cLimit := decoder.a, decoder.cLimit
 	for y := int32(0); y < int32(g.GRH); y++ {
 		if y&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
 				decoder.a = a
+				decoder.syncStream()
 				return nil, err
 			}
 		}
@@ -111,7 +140,7 @@ func (g *GRRDProc) decodeReferenceTemplate0(decoder *ArithDecoder, contexts []Ar
 			context |= uint32(img.GetPixel(x+1, y-1)) << 10
 			context |= uint32(img.GetPixel(x, y-1)) << 11
 			context |= uint32(img.GetPixel(x+int32(g.GRAT[0]), y+int32(g.GRAT[1]))) << 12
-			cx := &contexts[context]
+			cx := &ctxArr[context&0x1fff]
 			a -= arithQeShifted[cx.state]
 			var bVal int
 			if a <= cLimit {
@@ -123,16 +152,16 @@ func (g *GRRDProc) decodeReferenceTemplate0(decoder *ArithDecoder, contexts []Ar
 		}
 	}
 	decoder.a = a
+	decoder.syncStream()
 	return img, nil
 }
 
-// decodeTemplate0Opt 使用固定自适应像素位置解码细化模板0
-// 入参: decoder 算术解码器, contexts 上下文, reuse 复用图像
+// decodeTemplate0OptTarget 使用固定自适应像素位置向目标图像解码细化模板0
+// 入参: decoder 算术解码器, contexts 上下文, grReg 目标图像
 // 返回: *Image 图像, error 错误信息
-func (g *GRRDProc) decodeTemplate0Opt(decoder *ArithDecoder, contexts []ArithCtx, reuse *Image) (*Image, error) {
-	grReg := reuseImage(reuse, int32(g.GRW), int32(g.GRH))
-	if grReg == nil {
-		return nil, errors.New("failed to create image")
+func (g *GRRDProc) decodeTemplate0OptTarget(decoder *ArithDecoder, contexts []ArithCtx, grReg *Image) (*Image, error) {
+	if len(contexts) < 8192 {
+		return nil, errors.New("insufficient refinement contexts")
 	}
 	if g.GRH > 0 && (g.TPGRON || g.GRW > 0) && decoder.IsComplete() {
 		return nil, errors.New("decoder complete prematurely")
@@ -140,20 +169,27 @@ func (g *GRRDProc) decodeTemplate0Opt(decoder *ArithDecoder, contexts []ArithCtx
 	width := int32(g.GRW)
 	referenceWidth := g.GRREFERENCE.width
 	referenceX := -g.GRREFERENCEDX
-	if width > 0 && width <= 56 && referenceWidth > 0 && referenceWidth <= 56 && referenceX >= -2 && referenceX <= 2 {
+	if width > 0 && width <= 56 && referenceWidth > 0 && referenceWidth <= 56 && referenceX >= -2 && referenceX <= 2 &&
+		cap(g.GRREFERENCE.data) >= len(g.GRREFERENCE.data)+imageTailPadding &&
+		cap(grReg.data) >= len(grReg.data)+imageTailPadding {
+		if g.TPGRON {
+			return g.decodeTemplate0NarrowTPGR(decoder, contexts, grReg)
+		}
 		return g.decodeTemplate0Narrow(decoder, contexts, grReg)
 	}
+	ctxArr := (*[8192]ArithCtx)(contexts)
 	a, cLimit := decoder.a, decoder.cLimit
 	ltp := 0
 	for h := int32(0); h < int32(g.GRH); h++ {
 		if h&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
 				decoder.a = a
+				decoder.syncStream()
 				return nil, err
 			}
 		}
 		if g.TPGRON {
-			cx := &contexts[0x0010]
+			cx := &ctxArr[0x0010]
 			a -= arithQeShifted[cx.state]
 			var bit int
 			if a <= cLimit {
@@ -207,7 +243,7 @@ func (g *GRRDProc) decodeTemplate0Opt(decoder *ArithDecoder, contexts []ArithCtx
 				var outByte byte
 				if ltp == 0 {
 					for range 8 {
-						cx := &contexts[context]
+						cx := &ctxArr[context&0x1fff]
 						a -= arithQeShifted[cx.state]
 						var bVal int
 						if a <= cLimit {
@@ -226,7 +262,7 @@ func (g *GRRDProc) decodeTemplate0Opt(decoder *ArithDecoder, contexts []ArithCtx
 						pixels := context & 0x01ff
 						bVal := int((context >> 4) & 1)
 						if pixels != 0 && pixels != 0x01ff {
-							cx := &contexts[context]
+							cx := &ctxArr[context&0x1fff]
 							a -= arithQeShifted[cx.state]
 							if a <= cLimit {
 								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
@@ -253,7 +289,7 @@ func (g *GRRDProc) decodeTemplate0Opt(decoder *ArithDecoder, contexts []ArithCtx
 				needDecode = pixels != 0 && pixels != 0x01ff
 			}
 			if needDecode {
-				cx := &contexts[context]
+				cx := &ctxArr[context&0x1fff]
 				a -= arithQeShifted[cx.state]
 				if a <= cLimit {
 					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
@@ -283,61 +319,69 @@ func (g *GRRDProc) decodeTemplate0Opt(decoder *ArithDecoder, contexts []ArithCtx
 		}
 	}
 	decoder.a = a
+	decoder.syncStream()
 	return grReg, nil
 }
 
-// decodeTemplate0Narrow 使用单行uint64寄存器快路解码宽度不超过56像素的细化模板0
+// loadNarrowRefRow 将带尾部安全填充的窄参考图像指定行按横向偏移加载到uint64高位寄存器
+// 入参: refBuf 含尾部填充的参考像素切片, height 参考高度, stride 参考行步长, y 行号, widthMask 有效像素位掩码, refShift 横向位移量
+// 返回: uint64 对齐后的参考行位模式
+func loadNarrowRefRow(refBuf []byte, height, stride, y int32, widthMask uint64, refShift int32) uint64 {
+	if uint32(y) >= uint32(height) {
+		return 0
+	}
+	v := binary.BigEndian.Uint64(refBuf[y*stride:]) & widthMask
+	if refShift >= 0 {
+		return v << uint(refShift)
+	}
+	return v >> uint(-refShift)
+}
+
+// decodeTemplate0Narrow 使用单行uint64寄存器快路解码无典型预测且宽度不超过56像素的细化模板0
 // 入参: decoder 算术解码器, contexts 上下文, grReg 目标图像
 // 返回: *Image 图像, error 错误信息
 func (g *GRRDProc) decodeTemplate0Narrow(decoder *ArithDecoder, contexts []ArithCtx, grReg *Image) (*Image, error) {
+	ctxArr := (*[8192]ArithCtx)(contexts)
 	a, cLimit := decoder.a, decoder.cLimit
-	ltp := 0
 	width := int32(g.GRW)
 	height := int32(g.GRH)
+	stride := int(grReg.stride)
+	dstBuf := grReg.data[:len(grReg.data)+imageTailPadding]
 	ref := g.GRREFERENCE
+	refBuf := ref.data[:len(ref.data)+imageTailPadding]
+	refHeight := ref.height
 	refStride := ref.stride
 	refWidthMask := ^uint64(0) << uint(64-ref.width)
 	refShift := -g.GRREFERENCEDX - 1
-	loadRefRow := func(y int32) uint64 {
-		r := ref.row(y)
-		if r == nil {
-			return 0
-		}
-		v := loadBigEndianBytes(r, refStride) & refWidthMask
-		if refShift >= 0 {
-			return v << uint(refShift)
-		}
-		return v >> uint(-refShift)
-	}
 	refY0 := -g.GRREFERENCEDY
-	refPrevBits := loadRefRow(refY0 - 1)
-	refCurBits := loadRefRow(refY0)
-	refNextBits := loadRefRow(refY0 + 1)
+	refPrevBits := loadNarrowRefRow(refBuf, refHeight, refStride, refY0-1, refWidthMask, refShift)
+	refCurBits := loadNarrowRefRow(refBuf, refHeight, refStride, refY0, refWidthMask, refShift)
+	refNextBits := loadNarrowRefRow(refBuf, refHeight, refStride, refY0+1, refWidthMask, refShift)
 	var prevRowBits uint64
 	outShift := uint(64 - width)
-	for h := int32(0); h < height; h++ {
+	ctx := g.ctx
+	rowOff := 0
+	for h := int32(0); h < height; h, rowOff = h+1, rowOff+stride {
 		if h&63 == 0 {
-			if err := checkContext(g.ctx); err != nil {
+			if err := checkContext(ctx); err != nil {
 				decoder.a = a
+				decoder.syncStream()
 				return nil, err
 			}
 		}
 		if h > 0 {
 			refPrevBits = refCurBits
 			refCurBits = refNextBits
-			refNextBits = loadRefRow(h - g.GRREFERENCEDY + 1)
+			refNextBits = loadNarrowRefRow(refBuf, refHeight, refStride, h+refY0+1, refWidthMask, refShift)
 		}
-		if g.TPGRON {
-			cx := &contexts[0x0010]
-			a -= arithQeShifted[cx.state]
-			var bit int
-			if a <= cLimit {
-				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
-			} else {
-				bit = int(cx.state & 1)
-			}
-			if bit != 0 {
-				ltp ^= 1
+		if (prevRowBits | refPrevBits | refCurBits | refNextBits) == 0 {
+			if st0 := ctxArr[0].state; st0&1 == 0 && a > cLimit {
+				if qe := arithQeShifted[st0]; uint64(width)*uint64(qe) <= uint64(a-cLimit-1) {
+					a -= uint32(width) * qe
+					binary.BigEndian.PutUint64(dstBuf[rowOff:], 0)
+					prevRowBits = 0
+					continue
+				}
 			}
 		}
 		prevShift := prevRowBits
@@ -346,80 +390,192 @@ func (g *GRRDProc) decodeTemplate0Narrow(decoder *ArithDecoder, contexts []Arith
 		rp := refPrevBits << 3
 		rc := refCurBits << 3
 		rn := refNextBits << 3
-		var outBits uint64
+		outBits := uint64(1) << uint(63-width)
+		for int64(outBits) >= 0 {
+			idx := context & 0x1fff
+			cx := &ctxArr[idx]
+			st := cx.state
+			nextBase := ((idx << 1) & 0x19b6) | (uint32(prevShift>>63) << 10) |
+				(uint32(rp>>63)<<6 | uint32(rc>>63)<<3 | uint32(rn>>63))
+			prevShift <<= 1
+			rp <<= 1
+			rc <<= 1
+			rn <<= 1
+			a -= arithQeShifted[st]
+			var bVal int
+			if a <= cLimit {
+				bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+			} else {
+				bVal = int(st & 1)
+			}
+			outBits = (outBits << 1) | uint64(bVal)
+			context = nextBase | uint32(bVal)<<9
+		}
+		outAligned := outBits << outShift
+		binary.BigEndian.PutUint64(dstBuf[rowOff:], outAligned)
+		prevRowBits = outAligned
+	}
+	decoder.a = a
+	decoder.syncStream()
+	return grReg, nil
+}
+
+// decodeTemplate0NarrowTPGR 使用单行uint64寄存器快路解码启用典型预测且宽度不超过56像素的细化模板0
+// 入参: decoder 算术解码器, contexts 上下文, grReg 目标图像
+// 返回: *Image 图像, error 错误信息
+func (g *GRRDProc) decodeTemplate0NarrowTPGR(decoder *ArithDecoder, contexts []ArithCtx, grReg *Image) (*Image, error) {
+	ctxArr := (*[8192]ArithCtx)(contexts)
+	a, cLimit := decoder.a, decoder.cLimit
+	ltp := 0
+	width := int32(g.GRW)
+	height := int32(g.GRH)
+	stride := int(grReg.stride)
+	dstBuf := grReg.data[:len(grReg.data)+imageTailPadding]
+	ref := g.GRREFERENCE
+	refBuf := ref.data[:len(ref.data)+imageTailPadding]
+	refHeight := ref.height
+	refStride := ref.stride
+	refWidthMask := ^uint64(0) << uint(64-ref.width)
+	refShift := -g.GRREFERENCEDX - 1
+	refY0 := -g.GRREFERENCEDY
+	refPrevBits := loadNarrowRefRow(refBuf, refHeight, refStride, refY0-1, refWidthMask, refShift)
+	refCurBits := loadNarrowRefRow(refBuf, refHeight, refStride, refY0, refWidthMask, refShift)
+	refNextBits := loadNarrowRefRow(refBuf, refHeight, refStride, refY0+1, refWidthMask, refShift)
+	var prevRowBits uint64
+	outShift := uint(64 - width)
+	ctx := g.ctx
+	rowOff := 0
+	for h := int32(0); h < height; h, rowOff = h+1, rowOff+stride {
+		if h&63 == 0 {
+			if err := checkContext(ctx); err != nil {
+				decoder.a = a
+				decoder.syncStream()
+				return nil, err
+			}
+		}
+		if h > 0 {
+			refPrevBits = refCurBits
+			refCurBits = refNextBits
+			refNextBits = loadNarrowRefRow(refBuf, refHeight, refStride, h+refY0+1, refWidthMask, refShift)
+		}
+		cx := &ctxArr[0x0010]
+		st := cx.state
+		a -= arithQeShifted[st]
+		var bit int
+		if a <= cLimit {
+			bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+		} else {
+			bit = int(st & 1)
+		}
+		if bit != 0 {
+			ltp ^= 1
+		}
+		if ltp == 0 && (prevRowBits|refPrevBits|refCurBits|refNextBits) == 0 {
+			if st0 := ctxArr[0].state; st0&1 == 0 && a > cLimit {
+				if qe := arithQeShifted[st0]; uint64(width)*uint64(qe) <= uint64(a-cLimit-1) {
+					a -= uint32(width) * qe
+					binary.BigEndian.PutUint64(dstBuf[rowOff:], 0)
+					prevRowBits = 0
+					continue
+				}
+			}
+		}
+		prevShift := prevRowBits
+		context := uint32(prevShift>>62)<<10 | uint32(refPrevBits>>61)<<6 | uint32(refCurBits>>61)<<3 | uint32(refNextBits>>61)
+		prevShift <<= 2
+		rp := refPrevBits << 3
+		rc := refCurBits << 3
+		rn := refNextBits << 3
+		outBits := uint64(1) << uint(63-width)
 		if ltp == 0 {
-			for range width {
-				cx := &contexts[context]
-				a -= arithQeShifted[cx.state]
+			for int64(outBits) >= 0 {
+				idx := context & 0x1fff
+				cx := &ctxArr[idx]
+				st := cx.state
+				nextBase := ((idx << 1) & 0x19b6) | (uint32(prevShift>>63) << 10) |
+					(uint32(rp>>63)<<6 | uint32(rc>>63)<<3 | uint32(rn>>63))
+				prevShift <<= 1
+				rp <<= 1
+				rc <<= 1
+				rn <<= 1
+				a -= arithQeShifted[st]
 				var bVal int
 				if a <= cLimit {
 					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
 				} else {
-					bVal = int(cx.state & 1)
+					bVal = int(st & 1)
 				}
 				outBits = (outBits << 1) | uint64(bVal)
-				context = (context<<1)&0x19b6 | uint32(prevShift>>63)<<10 | uint32(bVal)<<9 |
-					uint32(rp>>63)<<6 | uint32(rc>>63)<<3 | uint32(rn>>63)
+				context = nextBase | uint32(bVal)<<9
+			}
+		} else {
+			for int64(outBits) >= 0 {
+				pixels := context & 0x01ff
+				bVal := int((context >> 4) & 1)
+				idx := context & 0x1fff
+				nextBase := ((idx << 1) & 0x19b6) | (uint32(prevShift>>63) << 10) |
+					(uint32(rp>>63)<<6 | uint32(rc>>63)<<3 | uint32(rn>>63))
 				prevShift <<= 1
 				rp <<= 1
 				rc <<= 1
 				rn <<= 1
-			}
-		} else {
-			for range width {
-				pixels := context & 0x01ff
-				bVal := int((context >> 4) & 1)
 				if pixels != 0 && pixels != 0x01ff {
-					cx := &contexts[context]
-					a -= arithQeShifted[cx.state]
+					cx := &ctxArr[idx]
+					st := cx.state
+					a -= arithQeShifted[st]
 					if a <= cLimit {
 						bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
 					} else {
-						bVal = int(cx.state & 1)
+						bVal = int(st & 1)
 					}
 				}
 				outBits = (outBits << 1) | uint64(bVal)
-				context = (context<<1)&0x19b6 | uint32(prevShift>>63)<<10 | uint32(bVal)<<9 |
-					uint32(rp>>63)<<6 | uint32(rc>>63)<<3 | uint32(rn>>63)
-				prevShift <<= 1
-				rp <<= 1
-				rc <<= 1
-				rn <<= 1
+				context = nextBase | uint32(bVal)<<9
 			}
 		}
 		outAligned := outBits << outShift
-		storeBigEndianBytes(grReg.row(h), grReg.stride, outAligned)
+		binary.BigEndian.PutUint64(dstBuf[rowOff:], outAligned)
 		prevRowBits = outAligned
 	}
 	decoder.a = a
+	decoder.syncStream()
 	return grReg, nil
 }
 
-// decodeTemplate1Opt 使用字节窗口和滚动上下文解码细化模板1
-// 入参: decoder 算术解码器, contexts 上下文, reuse 复用图像
+// decodeTemplate1OptTarget 使用字节窗口和滚动上下文向目标图像解码细化模板1
+// 入参: decoder 算术解码器, contexts 上下文, grReg 目标图像
 // 返回: *Image 图像, error 错误信息
-func (g *GRRDProc) decodeTemplate1Opt(decoder *ArithDecoder, contexts []ArithCtx, reuse *Image) (*Image, error) {
-	grReg := reuseImage(reuse, int32(g.GRW), int32(g.GRH))
-	if grReg == nil {
-		return nil, errors.New("failed to create image")
+func (g *GRRDProc) decodeTemplate1OptTarget(decoder *ArithDecoder, contexts []ArithCtx, grReg *Image) (*Image, error) {
+	if len(contexts) < 1024 {
+		return nil, errors.New("insufficient refinement contexts")
 	}
 	if g.GRH > 0 && (g.TPGRON || g.GRW > 0) && decoder.IsComplete() {
 		return nil, errors.New("decoder complete prematurely")
 	}
-	a, cLimit := decoder.a, decoder.cLimit
-	ltp := 0
 	width := int32(g.GRW)
 	referenceWidth := g.GRREFERENCE.width
 	referenceX := -g.GRREFERENCEDX
+	if width > 0 && width <= 56 && referenceWidth > 0 && referenceWidth <= 56 && referenceX >= -2 && referenceX <= 2 &&
+		cap(g.GRREFERENCE.data) >= len(g.GRREFERENCE.data)+imageTailPadding &&
+		cap(grReg.data) >= len(grReg.data)+imageTailPadding {
+		if g.TPGRON {
+			return g.decodeTemplate1NarrowTPGR(decoder, contexts, grReg)
+		}
+		return g.decodeTemplate1Narrow(decoder, contexts, grReg)
+	}
+	ctxArr := (*[1024]ArithCtx)(contexts)
+	a, cLimit := decoder.a, decoder.cLimit
+	ltp := 0
 	for h := int32(0); h < int32(g.GRH); h++ {
 		if h&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
 				decoder.a = a
+				decoder.syncStream()
 				return nil, err
 			}
 		}
 		if g.TPGRON {
-			cx := &contexts[0x0008]
+			cx := &ctxArr[0x0008]
 			a -= arithQeShifted[cx.state]
 			var bit int
 			if a <= cLimit {
@@ -478,7 +634,7 @@ func (g *GRRDProc) decodeTemplate1Opt(decoder *ArithDecoder, contexts []ArithCtx
 				var outByte byte
 				if ltp == 0 {
 					for range 8 {
-						cx := &contexts[context]
+						cx := &ctxArr[context&0x03ff]
 						a -= arithQeShifted[cx.state]
 						var bVal int
 						if a <= cLimit {
@@ -497,7 +653,7 @@ func (g *GRRDProc) decodeTemplate1Opt(decoder *ArithDecoder, contexts []ArithCtx
 					for range 8 {
 						bVal := int((refMask >> 4) & 1)
 						if refMask != 0 && refMask != 0x01ff {
-							cx := &contexts[context]
+							cx := &ctxArr[context&0x03ff]
 							a -= arithQeShifted[cx.state]
 							if a <= cLimit {
 								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
@@ -528,7 +684,7 @@ func (g *GRRDProc) decodeTemplate1Opt(decoder *ArithDecoder, contexts []ArithCtx
 				needDecode = refMask != 0 && refMask != 0x01ff
 			}
 			if needDecode {
-				cx := &contexts[context]
+				cx := &ctxArr[context&0x03ff]
 				a -= arithQeShifted[cx.state]
 				if a <= cLimit {
 					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
@@ -554,20 +710,234 @@ func (g *GRRDProc) decodeTemplate1Opt(decoder *ArithDecoder, contexts []ArithCtx
 		}
 	}
 	decoder.a = a
+	decoder.syncStream()
 	return grReg, nil
 }
 
-// decodeTemplate0Custom 按指定的自适应像素位置解码细化模板0
-// 入参: decoder 算术解码器, contexts 上下文, reuse 复用图像
+// decodeTemplate1Narrow 使用单行uint64寄存器快路解码无典型预测且宽度不超过56像素的细化模板1
+// 入参: decoder 算术解码器, contexts 上下文, grReg 目标图像
 // 返回: *Image 图像, error 错误信息
-func (g *GRRDProc) decodeTemplate0Custom(decoder *ArithDecoder, contexts []ArithCtx, reuse *Image) (*Image, error) {
-	grReg := reuseImage(reuse, int32(g.GRW), int32(g.GRH))
-	if grReg == nil {
-		return nil, errors.New("failed to create image")
+func (g *GRRDProc) decodeTemplate1Narrow(decoder *ArithDecoder, contexts []ArithCtx, grReg *Image) (*Image, error) {
+	ctxArr := (*[1024]ArithCtx)(contexts)
+	a, cLimit := decoder.a, decoder.cLimit
+	width := int32(g.GRW)
+	height := int32(g.GRH)
+	stride := int(grReg.stride)
+	dstBuf := grReg.data[:len(grReg.data)+imageTailPadding]
+	ref := g.GRREFERENCE
+	refBuf := ref.data[:len(ref.data)+imageTailPadding]
+	refHeight := ref.height
+	refStride := ref.stride
+	refWidthMask := ^uint64(0) << uint(64-ref.width)
+	refShift := -g.GRREFERENCEDX - 1
+	refY0 := -g.GRREFERENCEDY
+	refPrevBits := loadNarrowRefRow(refBuf, refHeight, refStride, refY0-1, refWidthMask, refShift)
+	refCurBits := loadNarrowRefRow(refBuf, refHeight, refStride, refY0, refWidthMask, refShift)
+	refNextBits := loadNarrowRefRow(refBuf, refHeight, refStride, refY0+1, refWidthMask, refShift)
+	var prevRowBits uint64
+	outShift := uint(64 - width)
+	ctx := g.ctx
+	rowOff := 0
+	for h := int32(0); h < height; h, rowOff = h+1, rowOff+stride {
+		if h&63 == 0 {
+			if err := checkContext(ctx); err != nil {
+				decoder.a = a
+				decoder.syncStream()
+				return nil, err
+			}
+		}
+		if h > 0 {
+			refPrevBits = refCurBits
+			refCurBits = refNextBits
+			refNextBits = loadNarrowRefRow(refBuf, refHeight, refStride, h+refY0+1, refWidthMask, refShift)
+		}
+		if (prevRowBits | refPrevBits | refCurBits | refNextBits) == 0 {
+			if st0 := ctxArr[0].state; st0&1 == 0 && a > cLimit {
+				if qe := arithQeShifted[st0]; uint64(width)*uint64(qe) <= uint64(a-cLimit-1) {
+					a -= uint32(width) * qe
+					binary.BigEndian.PutUint64(dstBuf[rowOff:], 0)
+					prevRowBits = 0
+					continue
+				}
+			}
+		}
+		context := uint32(prevRowBits>>62)<<7 |
+			uint32((refPrevBits>>62)&1)<<5 |
+			uint32(refCurBits>>61)<<2 |
+			uint32((refNextBits>>61)&3)
+		prevShift := prevRowBits << 2
+		rp1 := refPrevBits << 2
+		rc := refCurBits << 3
+		rn := refNextBits << 3
+		outBits := uint64(1) << uint(63-width)
+		for int64(outBits) >= 0 {
+			idx := context & 0x03ff
+			cx := &ctxArr[idx]
+			st := cx.state
+			nextBase := ((idx << 1) & 0x031a) | (uint32(prevShift>>63) << 7) |
+				(uint32(rp1>>63)<<5 | uint32(rc>>63)<<2 | uint32(rn>>63))
+			prevShift <<= 1
+			rp1 <<= 1
+			rc <<= 1
+			rn <<= 1
+			a -= arithQeShifted[st]
+			var bVal int
+			if a <= cLimit {
+				bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+			} else {
+				bVal = int(st & 1)
+			}
+			outBits = (outBits << 1) | uint64(bVal)
+			context = nextBase | uint32(bVal)<<6
+		}
+		outAligned := outBits << outShift
+		binary.BigEndian.PutUint64(dstBuf[rowOff:], outAligned)
+		prevRowBits = outAligned
+	}
+	decoder.a = a
+	decoder.syncStream()
+	return grReg, nil
+}
+
+// decodeTemplate1NarrowTPGR 使用单行uint64寄存器快路解码启用典型预测且宽度不超过56像素的细化模板1
+// 入参: decoder 算术解码器, contexts 上下文, grReg 目标图像
+// 返回: *Image 图像, error 错误信息
+func (g *GRRDProc) decodeTemplate1NarrowTPGR(decoder *ArithDecoder, contexts []ArithCtx, grReg *Image) (*Image, error) {
+	ctxArr := (*[1024]ArithCtx)(contexts)
+	a, cLimit := decoder.a, decoder.cLimit
+	ltp := 0
+	width := int32(g.GRW)
+	height := int32(g.GRH)
+	stride := int(grReg.stride)
+	dstBuf := grReg.data[:len(grReg.data)+imageTailPadding]
+	ref := g.GRREFERENCE
+	refBuf := ref.data[:len(ref.data)+imageTailPadding]
+	refHeight := ref.height
+	refStride := ref.stride
+	refWidthMask := ^uint64(0) << uint(64-ref.width)
+	refShift := -g.GRREFERENCEDX - 1
+	refY0 := -g.GRREFERENCEDY
+	refPrevBits := loadNarrowRefRow(refBuf, refHeight, refStride, refY0-1, refWidthMask, refShift)
+	refCurBits := loadNarrowRefRow(refBuf, refHeight, refStride, refY0, refWidthMask, refShift)
+	refNextBits := loadNarrowRefRow(refBuf, refHeight, refStride, refY0+1, refWidthMask, refShift)
+	var prevRowBits uint64
+	outShift := uint(64 - width)
+	ctx := g.ctx
+	rowOff := 0
+	for h := int32(0); h < height; h, rowOff = h+1, rowOff+stride {
+		if h&63 == 0 {
+			if err := checkContext(ctx); err != nil {
+				decoder.a = a
+				decoder.syncStream()
+				return nil, err
+			}
+		}
+		if h > 0 {
+			refPrevBits = refCurBits
+			refCurBits = refNextBits
+			refNextBits = loadNarrowRefRow(refBuf, refHeight, refStride, h+refY0+1, refWidthMask, refShift)
+		}
+		cx := &ctxArr[0x0008]
+		st := cx.state
+		a -= arithQeShifted[st]
+		var bit int
+		if a <= cLimit {
+			bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+		} else {
+			bit = int(st & 1)
+		}
+		if bit != 0 {
+			ltp ^= 1
+		}
+		if ltp == 0 && (prevRowBits|refPrevBits|refCurBits|refNextBits) == 0 {
+			if st0 := ctxArr[0].state; st0&1 == 0 && a > cLimit {
+				if qe := arithQeShifted[st0]; uint64(width)*uint64(qe) <= uint64(a-cLimit-1) {
+					a -= uint32(width) * qe
+					binary.BigEndian.PutUint64(dstBuf[rowOff:], 0)
+					prevRowBits = 0
+					continue
+				}
+			}
+		}
+		context := uint32(prevRowBits>>62)<<7 |
+			uint32((refPrevBits>>62)&1)<<5 |
+			uint32(refCurBits>>61)<<2 |
+			uint32((refNextBits>>61)&3)
+		prevShift := prevRowBits << 2
+		rp1 := refPrevBits << 2
+		rc := refCurBits << 3
+		rn := refNextBits << 3
+		outBits := uint64(1) << uint(63-width)
+		if ltp == 0 {
+			for int64(outBits) >= 0 {
+				idx := context & 0x03ff
+				cx := &ctxArr[idx]
+				st := cx.state
+				nextBase := ((idx << 1) & 0x031a) | (uint32(prevShift>>63) << 7) |
+					(uint32(rp1>>63)<<5 | uint32(rc>>63)<<2 | uint32(rn>>63))
+				prevShift <<= 1
+				rp1 <<= 1
+				rc <<= 1
+				rn <<= 1
+				a -= arithQeShifted[st]
+				var bVal int
+				if a <= cLimit {
+					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+				} else {
+					bVal = int(st & 1)
+				}
+				outBits = (outBits << 1) | uint64(bVal)
+				context = nextBase | uint32(bVal)<<6
+			}
+		} else {
+			refMask := uint32(refPrevBits>>61)<<6 | uint32(refCurBits>>61)<<3 | uint32(refNextBits>>61)
+			for int64(outBits) >= 0 {
+				bVal := int((refMask >> 4) & 1)
+				idx := context & 0x03ff
+				rcBit := uint32(rc >> 63)
+				rnBit := uint32(rn >> 63)
+				nextBase := ((idx << 1) & 0x031a) | (uint32(prevShift>>63) << 7) |
+					(uint32(rp1>>63)<<5 | rcBit<<2 | rnBit)
+				nextMask := (refMask<<1)&0x01b6 | uint32((rp1>>62)&1)<<6 | rcBit<<3 | rnBit
+				prevShift <<= 1
+				rp1 <<= 1
+				rc <<= 1
+				rn <<= 1
+				if refMask != 0 && refMask != 0x01ff {
+					cx := &ctxArr[idx]
+					st := cx.state
+					a -= arithQeShifted[st]
+					if a <= cLimit {
+						bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+					} else {
+						bVal = int(st & 1)
+					}
+				}
+				outBits = (outBits << 1) | uint64(bVal)
+				context = nextBase | uint32(bVal)<<6
+				refMask = nextMask
+			}
+		}
+		outAligned := outBits << outShift
+		binary.BigEndian.PutUint64(dstBuf[rowOff:], outAligned)
+		prevRowBits = outAligned
+	}
+	decoder.a = a
+	decoder.syncStream()
+	return grReg, nil
+}
+
+// decodeTemplate0CustomTarget 按指定的自适应像素位置向目标图像解码细化模板0
+// 入参: decoder 算术解码器, contexts 上下文, grReg 目标图像
+// 返回: *Image 图像, error 错误信息
+func (g *GRRDProc) decodeTemplate0CustomTarget(decoder *ArithDecoder, contexts []ArithCtx, grReg *Image) (*Image, error) {
+	if len(contexts) < 8192 {
+		return nil, errors.New("insufficient refinement contexts")
 	}
 	if g.GRH > 0 && (g.TPGRON || g.GRW > 0) && decoder.IsComplete() {
 		return nil, errors.New("decoder complete prematurely")
 	}
+	ctxArr := (*[8192]ArithCtx)(contexts)
 	a, cLimit := decoder.a, decoder.cLimit
 	ltp := 0
 	width := int32(g.GRW)
@@ -577,11 +947,12 @@ func (g *GRRDProc) decodeTemplate0Custom(decoder *ArithDecoder, contexts []Arith
 		if h&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
 				decoder.a = a
+				decoder.syncStream()
 				return nil, err
 			}
 		}
 		if g.TPGRON {
-			cx := &contexts[0x0010]
+			cx := &ctxArr[0x0010]
 			a -= arithQeShifted[cx.state]
 			var bit int
 			if a <= cLimit {
@@ -624,7 +995,7 @@ func (g *GRRDProc) decodeTemplate0Custom(decoder *ArithDecoder, contexts []Arith
 				context := line5 | line4<<3 | (line3&0x03)<<6 | line2<<9 | line1<<10
 				context |= getPixelFromRow(refAdaptiveRow, referenceX+w+int32(g.GRAT[2]), referenceWidth) << 8
 				context |= getPixelFromRow(adaptiveRow, w+int32(g.GRAT[0]), width) << 12
-				cx := &contexts[context]
+				cx := &ctxArr[context&0x1fff]
 				a -= arithQeShifted[cx.state]
 				if a <= cLimit {
 					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
@@ -643,5 +1014,6 @@ func (g *GRRDProc) decodeTemplate0Custom(decoder *ArithDecoder, contexts []Arith
 		}
 	}
 	decoder.a = a
+	decoder.syncStream()
 	return grReg, nil
 }

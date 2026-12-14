@@ -137,12 +137,12 @@ func (g *GRDProc) DecodeArith(decoder *ArithDecoder, contexts []ArithCtx) (*Imag
 // 入参: decoder 算术解码器, contexts 上下文, img 可复用的目标位图
 // 返回: *Image 图像, error 错误信息
 func (g *GRDProc) decodeArithInto(decoder *ArithDecoder, contexts []ArithCtx, img *Image) (*Image, error) {
-	state := &ProgressiveArithDecodeState{
+	state := ProgressiveArithDecodeState{
 		Image:        &img,
 		ArithDecoder: decoder,
 		GbContexts:   contexts,
 	}
-	res := g.StartDecodeArith(state)
+	res := g.StartDecodeArith(&state)
 	if res == JBig2SegmentError {
 		if g.err != nil {
 			return nil, g.err
@@ -150,6 +150,36 @@ func (g *GRDProc) decodeArithInto(decoder *ArithDecoder, contexts []ArithCtx, im
 		return nil, errors.New("decoding error")
 	}
 	return *state.Image, nil
+}
+
+// decodeArithClean 将通用区域直接解码到已清零且尺寸匹配的目标位图
+// 入参: decoder 算术解码器, contexts 上下文, img 已清零的目标位图
+// 返回: *Image 图像, error 错误信息
+func (g *GRDProc) decodeArithClean(decoder *ArithDecoder, contexts []ArithCtx, img *Image) (*Image, error) {
+	g.err = nil
+	if err := checkContext(g.ctx); err != nil {
+		g.err = err
+		return nil, err
+	}
+	if img == nil || g.GBW > JBig2MaxImageSize || g.GBH > JBig2MaxImageSize {
+		return nil, errors.New("decoding error")
+	}
+	g.decodeType = 1
+	g.ltp = 0
+	g.loopIndex = 0
+	state := ProgressiveArithDecodeState{
+		Image:        &img,
+		ArithDecoder: decoder,
+		GbContexts:   contexts,
+	}
+	res := g.ProgressiveDecodeArith(&state)
+	if res == JBig2SegmentError {
+		if g.err != nil {
+			return nil, g.err
+		}
+		return nil, errors.New("decoding error")
+	}
+	return img, nil
 }
 
 // GetReplaceRect 获取替换区域
@@ -198,6 +228,7 @@ func (g *GRDProc) ProgressiveDecodeArith(state *ProgressiveArithDecodeState) JBi
 	if res == JBig2SegmentParseComplete {
 		g.loopIndex = 0
 	}
+	state.ArithDecoder.syncStream()
 	return res
 }
 

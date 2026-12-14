@@ -20,6 +20,7 @@ import (
 	"image"
 )
 
+// 文本符号定位参考角常量
 const (
 	// JBig2CornerBottomLeft 左下角
 	JBig2CornerBottomLeft JBig2Corner = 0
@@ -375,6 +376,10 @@ func (t *TRDProc) decodeArithInto(arithDecoder *ArithDecoder, grContexts []Arith
 	if err := checkContext(t.ctx); err != nil {
 		return nil, err
 	}
+	if arithDecoder == nil || arithDecoder.IsComplete() {
+		return nil, errors.New("arith decoder is complete")
+	}
+	defer arithDecoder.syncStream()
 	var pIADT, pIAFS, pIADS, pIAIT, pIARI, pIARDW, pIARDH, pIARDX, pIARDY *ArithIntDecoder
 	var pIAID *ArithIaidDecoder
 	if ids != nil {
@@ -389,38 +394,42 @@ func (t *TRDProc) decodeArithInto(arithDecoder *ArithDecoder, grContexts []Arith
 		pIARDY = ids.IARDY
 		pIAID = ids.IAID
 	}
-	if pIADT == nil {
-		pIADT = NewArithIntDecoder()
-	}
-	if pIAFS == nil {
-		pIAFS = NewArithIntDecoder()
-	}
-	if pIADS == nil {
-		pIADS = NewArithIntDecoder()
-	}
-	if pIAIT == nil {
-		pIAIT = NewArithIntDecoder()
-	}
-	if pIARI == nil {
-		pIARI = NewArithIntDecoder()
-	}
-	if pIARDW == nil {
-		pIARDW = NewArithIntDecoder()
-	}
-	if pIARDH == nil {
-		pIARDH = NewArithIntDecoder()
-	}
-	if pIARDX == nil {
-		pIARDX = NewArithIntDecoder()
-	}
-	if pIARDY == nil {
-		pIARDY = NewArithIntDecoder()
-	}
-	if pIAID == nil {
-		var err error
-		pIAID, err = NewArithIaidDecoder(t.SBSYMCODELEN)
-		if err != nil {
-			return nil, err
+	if pIADT == nil || pIAFS == nil || pIADS == nil || pIAIT == nil || pIARI == nil ||
+		pIARDW == nil || pIARDH == nil || pIARDX == nil || pIARDY == nil || pIAID == nil {
+		pooled := acquireTRDArithIntDecoders()
+		defer releaseTRDArithIntDecoders(pooled)
+		if pIADT == nil {
+			pIADT = &pooled.iadt
+		}
+		if pIAFS == nil {
+			pIAFS = &pooled.iafs
+		}
+		if pIADS == nil {
+			pIADS = &pooled.iads
+		}
+		if pIAIT == nil {
+			pIAIT = &pooled.iait
+		}
+		if pIARI == nil {
+			pIARI = &pooled.iari
+		}
+		if pIARDW == nil {
+			pIARDW = &pooled.iardw
+		}
+		if pIARDH == nil {
+			pIARDH = &pooled.iardh
+		}
+		if pIARDX == nil {
+			pIARDX = &pooled.iardx
+		}
+		if pIARDY == nil {
+			pIARDY = &pooled.iardy
+		}
+		if pIAID == nil {
+			if err := pooled.iaid.prepare(t.SBSYMCODELEN); err != nil {
+				return nil, err
+			}
+			pIAID = &pooled.iaid
 		}
 	}
 	if sbReg == nil {
@@ -434,9 +443,6 @@ func (t *TRDProc) decodeArithInto(arithDecoder *ArithDecoder, grContexts []Arith
 		if t.SBDEFPIXEL {
 			sbReg.Fill(true)
 		}
-	}
-	if arithDecoder == nil || arithDecoder.IsComplete() {
-		return nil, errors.New("arith decoder is complete")
 	}
 	var initialStript int32
 	if res, ok := pIADT.Decode(arithDecoder); !ok {

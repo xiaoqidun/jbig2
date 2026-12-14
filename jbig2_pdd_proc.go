@@ -59,6 +59,10 @@ func (p *PDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts []ArithCtx)
 	if err := checkContext(p.ctx); err != nil {
 		return nil, err
 	}
+	if arithDecoder == nil {
+		return nil, errors.New("arith decoder is nil")
+	}
+	defer arithDecoder.syncStream()
 	grd := p.createGRDProc()
 	if grd == nil {
 		return nil, errors.New("failed to create grdproc")

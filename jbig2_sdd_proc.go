@@ -54,26 +54,33 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 	if err := checkContext(s.ctx); err != nil {
 		return nil, err
 	}
-	IADH := NewArithIntDecoder()
-	IADW := NewArithIntDecoder()
-	IAAI := NewArithIntDecoder()
-	IARDX := NewArithIntDecoder()
-	IARDY := NewArithIntDecoder()
-	IAEX := NewArithIntDecoder()
-	IADT := NewArithIntDecoder()
-	IAFS := NewArithIntDecoder()
-	IADS := NewArithIntDecoder()
-	IAIT := NewArithIntDecoder()
-	IARI := NewArithIntDecoder()
-	IARDW := NewArithIntDecoder()
-	IARDH := NewArithIntDecoder()
+	if arithDecoder == nil || arithDecoder.IsComplete() {
+		return nil, errors.New("arith decoder is complete")
+	}
+	defer arithDecoder.syncStream()
+	intDec := acquireSDDArithIntDecoders()
+	defer releaseSDDArithIntDecoders(intDec)
 	SBSYMCODELENA := ceilLog2(s.SDNUMINSYMS + s.SDNUMNEWSYMS)
-	IAID, err := NewArithIaidDecoder(SBSYMCODELENA)
-	if err != nil {
+	if err := intDec.iaid.prepare(SBSYMCODELENA); err != nil {
 		return nil, err
 	}
-	allSyms := make([]*Image, s.SDNUMINSYMS, s.SDNUMINSYMS+s.SDNUMNEWSYMS)
+	IADH := &intDec.iadh
+	IADW := &intDec.iadw
+	IAAI := &intDec.iaai
+	IARDX := &intDec.iardx
+	IARDY := &intDec.iardy
+	IAEX := &intDec.iaex
+	IAID := &intDec.iaid
+	totalSyms := s.SDNUMINSYMS + s.SDNUMNEWSYMS
+	var allSymsBuf [64]*Image
+	var allSyms []*Image
+	if totalSyms <= uint32(len(allSymsBuf)) {
+		allSyms = allSymsBuf[:s.SDNUMINSYMS]
+	} else {
+		allSyms = make([]*Image, s.SDNUMINSYMS, totalSyms)
+	}
 	copy(allSyms, s.SDINSYMS)
+	var arena imageArena
 	grd := GRDProc{
 		GBTEMPLATE: s.SDTEMPLATE,
 		ctx:        s.ctx,
@@ -98,12 +105,9 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 		budget:      s.budget,
 	}
 	ids := IntDecoderState{
-		IADT: IADT, IAFS: IAFS, IADS: IADS, IAIT: IAIT,
-		IARI: IARI, IARDW: IARDW, IARDH: IARDH, IARDX: IARDX, IARDY: IARDY,
+		IADT: &intDec.iadt, IAFS: &intDec.iafs, IADS: &intDec.iads, IAIT: &intDec.iait,
+		IARI: &intDec.iari, IARDW: &intDec.iardw, IARDH: &intDec.iardh, IARDX: IARDX, IARDY: IARDY,
 		IAID: IAID,
-	}
-	if arithDecoder == nil || arithDecoder.IsComplete() {
-		return nil, errors.New("arith decoder is complete")
 	}
 	HCHEIGHT := uint32(0)
 	NSYMSDECODED := uint32(0)
@@ -113,6 +117,7 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 			return nil, err
 		}
 		var BS *Image
+		var err error
 		HCDH, ok := IADH.Decode(arithDecoder)
 		if !ok {
 			return nil, errors.New("failed to decode hcdh")
@@ -144,10 +149,18 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 				NSYMSDECODED++
 				continue
 			}
+			BS = nil
 			if !s.SDREFAGG {
+				if _, err := s.budget.checkImage(int32(SYMWIDTH), int32(HCHEIGHT), false); err != nil {
+					return nil, err
+				}
+				dst := arena.alloc(int32(SYMWIDTH), int32(HCHEIGHT))
+				if dst == nil {
+					return nil, errors.New("decoding error")
+				}
 				grd.GBW = SYMWIDTH
 				grd.GBH = HCHEIGHT
-				BS, err = grd.DecodeArith(arithDecoder, gbContexts)
+				BS, err = grd.decodeArithClean(arithDecoder, gbContexts, dst)
 				if err != nil {
 					return nil, err
 				}
@@ -157,6 +170,13 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 					return nil, errors.New("failed to decode refaggninst")
 				}
 				if REFAGGNINST > 1 {
+					if _, err := s.budget.checkImage(int32(SYMWIDTH), int32(HCHEIGHT), false); err != nil {
+						return nil, err
+					}
+					dst := arena.alloc(int32(SYMWIDTH), int32(HCHEIGHT))
+					if dst == nil {
+						return nil, errors.New("failed to create text region image")
+					}
 					count := s.SDNUMINSYMS + NSYMSDECODED
 					trd.SBW = SYMWIDTH
 					trd.SBH = HCHEIGHT
@@ -164,7 +184,7 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 					trd.SBNUMSYMS = count
 					trd.SBSYMCODELEN = ceilLog2(count)
 					trd.SBSYMS = allSyms[:count:count]
-					BS, err = trd.DecodeArith(arithDecoder, grContexts, &ids)
+					BS, err = trd.decodeArithInto(arithDecoder, grContexts, &ids, dst)
 					if err != nil {
 						return nil, err
 					}
@@ -189,15 +209,22 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 					if !ok {
 						return nil, errors.New("failed to decode refinement y")
 					}
+					if _, err := s.budget.checkImage(int32(SYMWIDTH), int32(HCHEIGHT), false); err != nil {
+						return nil, err
+					}
+					dst := arena.alloc(int32(SYMWIDTH), int32(HCHEIGHT))
+					if dst == nil {
+						return nil, errors.New("failed to create image")
+					}
 					grrd.GRW = SYMWIDTH
 					grrd.GRH = HCHEIGHT
 					grrd.GRREFERENCE = sbsyms_idi
 					grrd.GRREFERENCEDX = RDXI
 					grrd.GRREFERENCEDY = RDYI
 					if s.implicitRefinement && !s.SDRTEMPLATE {
-						BS, err = grrd.decodeReferenceTemplate0(arithDecoder, grContexts)
+						BS, err = grrd.decodeReferenceTemplate0Into(arithDecoder, grContexts, dst)
 					} else {
-						BS, err = grrd.Decode(arithDecoder, grContexts)
+						BS, err = grrd.decodeIntoClean(arithDecoder, grContexts, dst)
 					}
 					if err != nil {
 						return nil, err
@@ -218,27 +245,35 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 		}
 	}
 	SDNEWSYMS := allSyms[s.SDNUMINSYMS:]
-	EXFLAGS := make([]bool, s.SDNUMINSYMS+s.SDNUMNEWSYMS)
+	var exFlagsBuf [256]bool
+	var EXFLAGS []bool
+	if totalSyms <= uint32(len(exFlagsBuf)) {
+		EXFLAGS = exFlagsBuf[:totalSyms]
+	} else {
+		EXFLAGS = make([]bool, totalSyms)
+	}
 	CUREXFLAG := false
 	EXINDEX := uint32(0)
 	num_ex_syms := uint32(0)
 	implicit := false
-	for EXINDEX < s.SDNUMINSYMS+s.SDNUMNEWSYMS {
+	for EXINDEX < totalSyms {
 		EXRUNLENGTH, ok := IAEX.Decode(arithDecoder)
 		if !ok {
 			return nil, errors.New("failed to decode exrunlength")
 		}
-		stream := arithDecoder.stream
-		if EXINDEX == 0 && CUREXFLAG && EXRUNLENGTH == 0 && s.SDNUMEXSYMS == uint32(len(EXFLAGS)) &&
-			stream.GetByteLeft() == 1 && stream.GetCurByte() == 0xff {
-			for i := range EXFLAGS {
-				EXFLAGS[i] = true
+		if EXINDEX == 0 && CUREXFLAG && EXRUNLENGTH == 0 && s.SDNUMEXSYMS == uint32(len(EXFLAGS)) {
+			arithDecoder.syncStream()
+			stream := arithDecoder.stream
+			if stream.GetByteLeft() == 1 && stream.GetCurByte() == 0xff {
+				for i := range EXFLAGS {
+					EXFLAGS[i] = true
+				}
+				num_ex_syms = uint32(len(EXFLAGS))
+				implicit = true
+				break
 			}
-			num_ex_syms = uint32(len(EXFLAGS))
-			implicit = true
-			break
 		}
-		if EXRUNLENGTH < 0 || uint32(EXRUNLENGTH) > s.SDNUMINSYMS+s.SDNUMNEWSYMS-EXINDEX {
+		if EXRUNLENGTH < 0 || uint32(EXRUNLENGTH) > totalSyms-EXINDEX {
 			return nil, errors.New("exrunlength out of bounds")
 		}
 		if CUREXFLAG {
@@ -289,6 +324,7 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 	huffmanDecoder := HuffmanDecoder{stream: stream}
 	var subStream BitStream
 	var arithDecoder ArithDecoder
+	var arena imageArena
 	SBSYMCODELEN := max(uint32(ceilLog2(s.SDNUMINSYMS+s.SDNUMNEWSYMS)), 1)
 	individualMMR := false
 	var SDNEWSYMS []*Image
@@ -399,6 +435,13 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 					return nil, errors.New("failed to decode refaggninst")
 				}
 				if REFAGGNINST > 1 {
+					if _, err := s.budget.checkImage(int32(SYMWIDTH), int32(HCHEIGHT), false); err != nil {
+						return nil, err
+					}
+					dst := arena.alloc(int32(SYMWIDTH), int32(HCHEIGHT))
+					if dst == nil {
+						return nil, errors.New("failed to create text region image")
+					}
 					count := s.SDNUMINSYMS + NSYMSDECODED
 					trd.SBW = SYMWIDTH
 					trd.SBH = HCHEIGHT
@@ -406,7 +449,7 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 					trd.SBNUMSYMS = count
 					trd.SBSYMS = allSyms[:count:count]
 					var err error
-					BS, err = trd.DecodeHuffman(stream, grContexts)
+					BS, err = trd.decodeHuffmanInto(stream, grContexts, dst)
 					if err != nil {
 						return nil, err
 					}
@@ -433,6 +476,13 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 					if nVal < 0 || uint64(nVal) > uint64(stream.GetByteLeft()) {
 						return nil, errors.New("invalid refinement size")
 					}
+					if _, err := s.budget.checkImage(int32(SYMWIDTH), int32(HCHEIGHT), false); err != nil {
+						return nil, err
+					}
+					dst := arena.alloc(int32(SYMWIDTH), int32(HCHEIGHT))
+					if dst == nil {
+						return nil, errors.New("failed to create image")
+					}
 					grrd.GRW = SYMWIDTH
 					grrd.GRH = HCHEIGHT
 					grrd.GRREFERENCE = sbsyms_idi
@@ -440,7 +490,7 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 					grrd.GRREFERENCEDY = RDYI
 					subStream.reset(stream.GetPointer()[:nVal], stream.GetKey(), stream.littleEndian)
 					arithDecoder.reset(&subStream)
-					BS, err = grrd.Decode(&arithDecoder, grContexts)
+					BS, err = grrd.decodeIntoClean(&arithDecoder, grContexts, dst)
 					if err != nil {
 						return nil, err
 					}
@@ -512,19 +562,25 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 					}
 					stream.SetOffset(mmrStart)
 					for i := HCFIRSTSYM; i < NSYMSDECODED; i++ {
+						w := int32(SDNEWSYMWIDTHS[i])
+						h := int32(HCHEIGHT)
+						if _, err := s.budget.checkImage(w, h, false); err != nil {
+							return nil, err
+						}
+						sub := arena.alloc(w, h)
+						if sub == nil {
+							return nil, errors.New("failed to create image")
+						}
 						mmrDec := NewMMRDecompressor(int(SDNEWSYMWIDTHS[i]), int(HCHEIGHT), stream)
 						mmrDec.ctx = s.ctx
 						mmrDec.budget = s.budget
-						var err error
-						SDNEWSYMS[i], err = mmrDec.Uncompress()
-						if err != nil {
+						if err := mmrDec.uncompressInto(sub, false); err != nil {
 							return nil, err
 						}
-						if SDNEWSYMS[i] != nil {
-							symMem += uint64(len(SDNEWSYMS[i].data))
-							if err := s.budget.checkAddMemory(symMem); err != nil {
-								return nil, err
-							}
+						SDNEWSYMS[i] = sub
+						symMem += uint64(len(sub.data))
+						if err := s.budget.checkAddMemory(symMem); err != nil {
+							return nil, err
 						}
 					}
 					individualMMR = true
@@ -536,9 +592,18 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 				currentSym := HCFIRSTSYM
 				for i := uint32(0); i < NSYMSDECODED-HCFIRSTSYM; i++ {
 					idx := currentSym + i
-					SDNEWSYMS[idx] = BHC.SubImage(int32(nTmp), 0, int32(SDNEWSYMWIDTHS[idx]), int32(HCHEIGHT))
-					if SDNEWSYMS[idx] != nil {
-						symMem += uint64(len(SDNEWSYMS[idx].data))
+					w := int32(SDNEWSYMWIDTHS[idx])
+					h := int32(HCHEIGHT)
+					var sub *Image
+					if w > 0 && h > 0 {
+						sub = arena.alloc(w, h)
+						if sub != nil {
+							BHC.ComposeTo(sub, -int32(nTmp), 0, ComposeReplace)
+						}
+					}
+					SDNEWSYMS[idx] = sub
+					if sub != nil {
+						symMem += uint64(len(sub.data))
 						if err := s.budget.checkAddMemory(symMem); err != nil {
 							return nil, err
 						}
@@ -551,7 +616,14 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 	if s.SDREFAGG {
 		SDNEWSYMS = allSyms[s.SDNUMINSYMS:]
 	}
-	EXFLAGS := make([]bool, s.SDNUMINSYMS+s.SDNUMNEWSYMS)
+	totalSyms := s.SDNUMINSYMS + s.SDNUMNEWSYMS
+	var exFlagsBuf [256]bool
+	var EXFLAGS []bool
+	if totalSyms <= uint32(len(exFlagsBuf)) {
+		EXFLAGS = exFlagsBuf[:totalSyms]
+	} else {
+		EXFLAGS = make([]bool, totalSyms)
+	}
 	CUREXFLAG := false
 	EXINDEX := uint32(0)
 	num_ex_syms := uint32(0)

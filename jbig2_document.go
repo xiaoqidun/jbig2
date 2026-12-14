@@ -22,6 +22,7 @@ import (
 	"io"
 )
 
+// Result段解析与页面解码状态常量
 const (
 	// ResultSuccess 成功
 	ResultSuccess Result = 0
@@ -1141,8 +1142,10 @@ func (d *Document) parseSymbolDict(segment *Segment) Result {
 		segment.SymbolDict, err = sdd.DecodeHuffman(d.stream, gbContexts, grContexts)
 		d.stream.AlignByte()
 	} else {
-		arithDecoder := NewArithDecoder(d.stream)
-		segment.SymbolDict, err = sdd.DecodeArith(arithDecoder, gbContexts, grContexts)
+		var arithDecoder ArithDecoder
+		arithDecoder.reset(d.stream)
+		segment.SymbolDict, err = sdd.DecodeArith(&arithDecoder, gbContexts, grContexts)
+		arithDecoder.syncStream()
 		d.stream.AlignByte()
 		d.stream.AddOffset(2)
 	}
@@ -1648,9 +1651,11 @@ func (d *Document) parseTextRegionData(segment *Segment, includeRunCode bool) Re
 			d.stream.AlignByte()
 		}
 	} else {
-		arithDecoder := NewArithDecoder(d.stream)
+		var arithDecoder ArithDecoder
+		arithDecoder.reset(d.stream)
 		var img *Image
-		img, err = pTRD.decodeArithInto(arithDecoder, grContexts, nil, target)
+		img, err = pTRD.decodeArithInto(&arithDecoder, grContexts, nil, target)
+		arithDecoder.syncStream()
 		if err == nil {
 			segment.Image = img
 			d.stream.AlignByte()
@@ -1730,8 +1735,10 @@ func (d *Document) parsePatternDict(segment *Segment) Result {
 		}
 		gbContexts, gbPooled := acquireArithCtx(size)
 		defer releaseArithCtx(gbPooled)
-		arithDecoder := NewArithDecoder(d.stream)
-		segment.PatternDict, err = pPDD.DecodeArith(arithDecoder, gbContexts)
+		var arithDecoder ArithDecoder
+		arithDecoder.reset(d.stream)
+		segment.PatternDict, err = pPDD.DecodeArith(&arithDecoder, gbContexts)
+		arithDecoder.syncStream()
 		if err != nil {
 			return d.fail(err)
 		}
@@ -1826,8 +1833,10 @@ func (d *Document) parseHalftoneRegion(segment *Segment) Result {
 		size := GetHuffContextSize(pHRD.HTEMPLATE)
 		gbContexts, gbPooled := acquireArithCtx(size)
 		defer releaseArithCtx(gbPooled)
-		arithDecoder := NewArithDecoder(d.stream)
-		segment.Image, err = pHRD.DecodeArith(arithDecoder, gbContexts)
+		var arithDecoder ArithDecoder
+		arithDecoder.reset(d.stream)
+		segment.Image, err = pHRD.DecodeArith(&arithDecoder, gbContexts)
+		arithDecoder.syncStream()
 		if err != nil {
 			return d.fail(err)
 		}
@@ -1955,12 +1964,14 @@ func (d *Document) parseGenericRegion(segment *Segment) Result {
 		size := GetHuffContextSize(pGRD.GBTEMPLATE)
 		gbContexts, gbPooled := acquireArithCtx(size)
 		defer releaseArithCtx(gbPooled)
-		arithDecoder := NewArithDecoder(d.stream)
+		var arithDecoder ArithDecoder
+		arithDecoder.reset(d.stream)
 		var err error
 		if direct {
 			segment.Image = d.page
 		}
-		segment.Image, err = pGRD.decodeArithInto(arithDecoder, gbContexts, segment.Image)
+		segment.Image, err = pGRD.decodeArithInto(&arithDecoder, gbContexts, segment.Image)
+		arithDecoder.syncStream()
 		if err != nil {
 			return d.fail(err)
 		}
@@ -2073,10 +2084,12 @@ func (d *Document) parseGenericRefinementRegion(segment *Segment) Result {
 	}
 	grContexts, grPooled := acquireArithCtx(size)
 	defer releaseArithCtx(grPooled)
-	arithDecoder := NewArithDecoder(d.stream)
+	var arithDecoder ArithDecoder
+	arithDecoder.reset(d.stream)
 	segment.ResultType = JBig2ImagePointer
 	var err error
-	segment.Image, err = pGRRD.Decode(arithDecoder, grContexts)
+	segment.Image, err = pGRRD.Decode(&arithDecoder, grContexts)
+	arithDecoder.syncStream()
 	if err != nil {
 		return d.fail(err)
 	}

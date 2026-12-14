@@ -14,6 +14,212 @@
 
 package jbig2
 
+import "encoding/binary"
+
+// skipWhiteRunShift3 批量跳过偏移3模板的连续纯白字节，支持64/32/8像素级跳步
+// 入参: r0 当前行, r1 上一行, r2 上两行, idx 起始字节索引, end 结束字节索引, a 区间寄存器, cLimit 快速阈值, qe 当前状态概率估计
+// 返回: int 推进后的字节索引, uint32 更新后的区间寄存器
+func skipWhiteRunShift3(r0, r1, r2 []byte, idx, end int, a, cLimit, qe uint32) (int, uint32) {
+	slack := a - cLimit - 1
+	for idx+8 <= end && qe <= slack>>6 &&
+		((binary.BigEndian.Uint64(r1[idx:])|binary.BigEndian.Uint64(r2[idx:]))&0x1fffffffffffffff) == 0 &&
+		(r1[idx+8]|r2[idx+8])&0xe0 == 0 {
+		binary.LittleEndian.PutUint64(r0[idx:], 0)
+		d := qe << 6
+		a -= d
+		slack -= d
+		idx += 8
+	}
+	if idx+4 <= end && qe <= slack>>5 &&
+		((binary.BigEndian.Uint32(r1[idx:])|binary.BigEndian.Uint32(r2[idx:]))&0x1fffffff) == 0 &&
+		(r1[idx+4]|r2[idx+4])&0xe0 == 0 {
+		binary.LittleEndian.PutUint32(r0[idx:], 0)
+		d := qe << 5
+		a -= d
+		slack -= d
+		idx += 4
+	}
+	for idx < end && qe <= slack>>3 &&
+		(r1[idx]|r2[idx])&0x1f == 0 && (r1[idx+1]|r2[idx+1])&0xe0 == 0 {
+		r0[idx] = 0
+		d := qe << 3
+		a -= d
+		slack -= d
+		idx++
+	}
+	return idx, a
+}
+
+// skipBlackRunShift3 批量跳过偏移3模板的连续纯黑字节，支持64/32/8像素级跳步
+// 入参: r0 当前行, r1 上一行, r2 上两行, idx 起始字节索引, end 结束字节索引, a 区间寄存器, cLimit 快速阈值, qe 当前状态概率估计
+// 返回: int 推进后的字节索引, uint32 更新后的区间寄存器
+func skipBlackRunShift3(r0, r1, r2 []byte, idx, end int, a, cLimit, qe uint32) (int, uint32) {
+	slack := a - cLimit - 1
+	for idx+8 <= end && qe <= slack>>6 &&
+		(^(binary.BigEndian.Uint64(r1[idx:])&binary.BigEndian.Uint64(r2[idx:]))&0x1fffffffffffffff) == 0 &&
+		(r1[idx+8]&r2[idx+8]&0xe0) == 0xe0 {
+		binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
+		d := qe << 6
+		a -= d
+		slack -= d
+		idx += 8
+	}
+	if idx+4 <= end && qe <= slack>>5 &&
+		(^(binary.BigEndian.Uint32(r1[idx:])&binary.BigEndian.Uint32(r2[idx:]))&0x1fffffff) == 0 &&
+		(r1[idx+4]&r2[idx+4]&0xe0) == 0xe0 {
+		binary.LittleEndian.PutUint32(r0[idx:], ^uint32(0))
+		d := qe << 5
+		a -= d
+		slack -= d
+		idx += 4
+	}
+	for idx < end && qe <= slack>>3 &&
+		(r1[idx]&r2[idx]&0x1f) == 0x1f && (r1[idx+1]&r2[idx+1]&0xe0) == 0xe0 {
+		r0[idx] = 0xff
+		d := qe << 3
+		a -= d
+		slack -= d
+		idx++
+	}
+	return idx, a
+}
+
+// skipWhiteRunShift2 批量跳过偏移2双参考行模板的连续纯白字节，支持64/32/8像素级跳步
+// 入参: r0 当前行, r1 上一行, r2 上两行, idx 起始字节索引, end 结束字节索引, a 区间寄存器, cLimit 快速阈值, qe 当前状态概率估计
+// 返回: int 推进后的字节索引, uint32 更新后的区间寄存器
+func skipWhiteRunShift2(r0, r1, r2 []byte, idx, end int, a, cLimit, qe uint32) (int, uint32) {
+	slack := a - cLimit - 1
+	for idx+8 <= end && qe <= slack>>6 &&
+		((binary.BigEndian.Uint64(r1[idx:])|binary.BigEndian.Uint64(r2[idx:]))&0x3fffffffffffffff) == 0 &&
+		(r1[idx+8]|r2[idx+8])&0xc0 == 0 {
+		binary.LittleEndian.PutUint64(r0[idx:], 0)
+		d := qe << 6
+		a -= d
+		slack -= d
+		idx += 8
+	}
+	if idx+4 <= end && qe <= slack>>5 &&
+		((binary.BigEndian.Uint32(r1[idx:])|binary.BigEndian.Uint32(r2[idx:]))&0x3fffffff) == 0 &&
+		(r1[idx+4]|r2[idx+4])&0xc0 == 0 {
+		binary.LittleEndian.PutUint32(r0[idx:], 0)
+		d := qe << 5
+		a -= d
+		slack -= d
+		idx += 4
+	}
+	for idx < end && qe <= slack>>3 &&
+		(r1[idx]|r2[idx])&0x3f == 0 && (r1[idx+1]|r2[idx+1])&0xc0 == 0 {
+		r0[idx] = 0
+		d := qe << 3
+		a -= d
+		slack -= d
+		idx++
+	}
+	return idx, a
+}
+
+// skipBlackRunShift2 批量跳过偏移2双参考行模板的连续纯黑字节，支持64/32/8像素级跳步
+// 入参: r0 当前行, r1 上一行, r2 上两行, idx 起始字节索引, end 结束字节索引, a 区间寄存器, cLimit 快速阈值, qe 当前状态概率估计
+// 返回: int 推进后的字节索引, uint32 更新后的区间寄存器
+func skipBlackRunShift2(r0, r1, r2 []byte, idx, end int, a, cLimit, qe uint32) (int, uint32) {
+	slack := a - cLimit - 1
+	for idx+8 <= end && qe <= slack>>6 &&
+		(^(binary.BigEndian.Uint64(r1[idx:])&binary.BigEndian.Uint64(r2[idx:]))&0x3fffffffffffffff) == 0 &&
+		(r1[idx+8]&r2[idx+8]&0xc0) == 0xc0 {
+		binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
+		d := qe << 6
+		a -= d
+		slack -= d
+		idx += 8
+	}
+	if idx+4 <= end && qe <= slack>>5 &&
+		(^(binary.BigEndian.Uint32(r1[idx:])&binary.BigEndian.Uint32(r2[idx:]))&0x3fffffff) == 0 &&
+		(r1[idx+4]&r2[idx+4]&0xc0) == 0xc0 {
+		binary.LittleEndian.PutUint32(r0[idx:], ^uint32(0))
+		d := qe << 5
+		a -= d
+		slack -= d
+		idx += 4
+	}
+	for idx < end && qe <= slack>>3 &&
+		(r1[idx]&r2[idx]&0x3f) == 0x3f && (r1[idx+1]&r2[idx+1]&0xc0) == 0xc0 {
+		r0[idx] = 0xff
+		d := qe << 3
+		a -= d
+		slack -= d
+		idx++
+	}
+	return idx, a
+}
+
+// skipWhiteRunT3 批量跳过模板3单参考行的连续纯白字节，支持64/32/8像素级跳步
+// 入参: r0 当前行, r1 上一行, idx 起始字节索引, end 结束字节索引, a 区间寄存器, cLimit 快速阈值, qe 当前状态概率估计
+// 返回: int 推进后的字节索引, uint32 更新后的区间寄存器
+func skipWhiteRunT3(r0, r1 []byte, idx, end int, a, cLimit, qe uint32) (int, uint32) {
+	slack := a - cLimit - 1
+	for idx+8 <= end && qe <= slack>>6 &&
+		binary.BigEndian.Uint64(r1[idx:])&0x3fffffffffffffff == 0 &&
+		r1[idx+8]&0xc0 == 0 {
+		binary.LittleEndian.PutUint64(r0[idx:], 0)
+		d := qe << 6
+		a -= d
+		slack -= d
+		idx += 8
+	}
+	if idx+4 <= end && qe <= slack>>5 &&
+		binary.BigEndian.Uint32(r1[idx:])&0x3fffffff == 0 &&
+		r1[idx+4]&0xc0 == 0 {
+		binary.LittleEndian.PutUint32(r0[idx:], 0)
+		d := qe << 5
+		a -= d
+		slack -= d
+		idx += 4
+	}
+	for idx < end && qe <= slack>>3 &&
+		r1[idx]&0x3f == 0 && r1[idx+1]&0xc0 == 0 {
+		r0[idx] = 0
+		d := qe << 3
+		a -= d
+		slack -= d
+		idx++
+	}
+	return idx, a
+}
+
+// skipBlackRunT3 批量跳过模板3单参考行的连续纯黑字节，支持64/32/8像素级跳步
+// 入参: r0 当前行, r1 上一行, idx 起始字节索引, end 结束字节索引, a 区间寄存器, cLimit 快速阈值, qe 当前状态概率估计
+// 返回: int 推进后的字节索引, uint32 更新后的区间寄存器
+func skipBlackRunT3(r0, r1 []byte, idx, end int, a, cLimit, qe uint32) (int, uint32) {
+	slack := a - cLimit - 1
+	for idx+8 <= end && qe <= slack>>6 &&
+		(^binary.BigEndian.Uint64(r1[idx:])&0x3fffffffffffffff) == 0 &&
+		r1[idx+8]&0xc0 == 0xc0 {
+		binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
+		d := qe << 6
+		a -= d
+		slack -= d
+		idx += 8
+	}
+	if idx+4 <= end && qe <= slack>>5 &&
+		(^binary.BigEndian.Uint32(r1[idx:])&0x3fffffff) == 0 &&
+		r1[idx+4]&0xc0 == 0xc0 {
+		binary.LittleEndian.PutUint32(r0[idx:], ^uint32(0))
+		d := qe << 5
+		a -= d
+		slack -= d
+		idx += 4
+	}
+	for idx < end && qe <= slack>>3 &&
+		r1[idx]&0x3f == 0x3f && r1[idx+1]&0xc0 == 0xc0 {
+		r0[idx] = 0xff
+		d := qe << 3
+		a -= d
+		slack -= d
+		idx++
+	}
+	return idx, a
+}
+
 // clampWindowRange 根据行偏移约束8像素对齐滑窗的安全水平区间
 // 入参: start 起始列, end 结束列, dx 横向偏移, width 图像宽度, stride 行字节步长
 // 返回: int32 约束后起始列, int32 约束后结束列
@@ -42,6 +248,9 @@ func loadRowWindow(row []byte, x int32) uint16 {
 func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2SegmentState {
 	img := *state.Image
 	gbContexts := state.GbContexts
+	if len(gbContexts) < 65536 {
+		return JBig2SegmentError
+	}
 	decoder := state.ArithDecoder
 	hasSkip := g.USESKIP && g.SKIP != nil
 	complete := decoder.IsComplete()
@@ -49,9 +258,11 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 		return JBig2SegmentError
 	}
 	gbw := int32(g.GBW)
-	if !hasSkip && gbw > 0 && gbw <= 56 && gbw == img.width {
+	if !hasSkip && gbw > 0 && gbw <= 56 && gbw == img.width && g.GBH <= uint32(img.height) &&
+		cap(img.data) >= len(img.data)+imageTailPadding {
 		return g.decodeTemplate0Opt3Narrow(state)
 	}
+	ctxArr := (*[65536]ArithCtx)(gbContexts)
 	a, cLimit := decoder.a, decoder.cLimit
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
@@ -63,7 +274,7 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 		}
 		h := int32(g.loopIndex)
 		if g.TPGDON {
-			cx := &gbContexts[0x9b25]
+			cx := &ctxArr[0x9b25]
 			a -= arithQeShifted[cx.state]
 			var bit int
 			if a <= cLimit {
@@ -101,63 +312,115 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 		} else if skipRow != nil {
 			interiorEnd = min(interiorEnd, skipWidth&^7)
 		}
+		interiorBytes := interiorEnd >> 3
 		w := int32(0)
 		if skipRow == nil {
-			if complete && interiorEnd > 0 {
+			if complete && interiorBytes > 0 {
 				decoder.a = a
 				return JBig2SegmentError
 			}
-			for w < interiorEnd {
-				index := w >> 3
-				window1 := (uint16(row1[index])<<8 | uint16(row1[index+1])) << 3
-				window2 := (uint16(row2[index])<<8 | uint16(row2[index+1])) << 3
-				var outByte byte
-				for range 8 {
-					context |= uint32(window1>>15) << 4
-					cx := &gbContexts[context]
-					a -= arithQeShifted[cx.state]
-					var bVal int
-					if a <= cLimit {
-						bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
-					} else {
-						bVal = int(cx.state & 1)
+			if interiorBytes > 0 {
+				end := int(interiorBytes)
+				r0 := row[:end]
+				r1 := row1[:end+1]
+				r2 := row2[:end+1]
+				_ = r0[end-1]
+				_ = r1[end]
+				_ = r2[end]
+				for idx := 0; idx < end; {
+					window1 := (uint16(r1[idx])<<8 | uint16(r1[idx+1])) << 3
+					window2 := (uint16(r2[idx])<<8 | uint16(r2[idx+1])) << 3
+					if (context | uint32((window1|window2)&0xff00)) == 0 {
+						if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+							if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+								idx, a = skipWhiteRunShift3(r0, r1, r2, idx, end, a, cLimit, qe)
+								continue
+							}
+						}
+					} else if context == 0xffef && (window1&window2&0xff00) == 0xff00 {
+						if state1 := ctxArr[0xffff].state; state1&1 != 0 && a > cLimit {
+							if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+								idx, a = skipBlackRunShift3(r0, r1, r2, idx, end, a, cLimit, qe)
+								continue
+							}
+						}
 					}
-					outByte = (outByte << 1) | byte(bVal)
-					context = (context<<1)&0xf7ee | uint32(window2>>15)<<11 | uint32(bVal)
-					window1 <<= 1
-					window2 <<= 1
+					var outByte byte
+					for range 8 {
+						context |= uint32(window1>>15) << 4
+						cx := &ctxArr[context&0xffff]
+						st := cx.state
+						nextBase := (context<<1)&0xf7ee | uint32(window2>>15)<<11
+						window1 <<= 1
+						window2 <<= 1
+						a -= arithQeShifted[st]
+						var bVal int
+						if a <= cLimit {
+							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+						} else {
+							bVal = int(st & 1)
+						}
+						outByte = (outByte << 1) | byte(bVal)
+						context = nextBase | uint32(bVal)
+					}
+					r0[idx] = outByte
+					idx++
 				}
-				row[index] = outByte
-				w += 8
+				w = interiorBytes << 3
 			}
-		} else {
-			for w < interiorEnd {
-				index := w >> 3
-				skipByte := skipRow[index]
+		} else if interiorBytes > 0 {
+			end := int(interiorBytes)
+			r0 := row[:end]
+			r1 := row1[:end+1]
+			r2 := row2[:end+1]
+			sk := skipRow[:end]
+			_ = r0[end-1]
+			_ = r1[end]
+			_ = r2[end]
+			_ = sk[end-1]
+			for idx := 0; idx < end; idx++ {
+				skipByte := sk[idx]
 				if skipByte == 0xff {
-					pair1 := uint32(row1[index])<<8 | uint32(row1[index+1])
-					pair2 := uint32(row2[index])<<8 | uint32(row2[index+1])
+					pair1 := uint32(r1[idx])<<8 | uint32(r1[idx+1])
+					pair2 := uint32(r2[idx])<<8 | uint32(r2[idx+1])
 					context = (pair1 & 0x07e0) | ((pair2 << 6) & 0xf800)
-					w += 8
 					continue
 				}
 				if complete {
 					decoder.a = a
 					return JBig2SegmentError
 				}
-				window1 := (uint16(row1[index])<<8 | uint16(row1[index+1])) << 3
-				window2 := (uint16(row2[index])<<8 | uint16(row2[index+1])) << 3
+				window1 := (uint16(r1[idx])<<8 | uint16(r1[idx+1])) << 3
+				window2 := (uint16(r2[idx])<<8 | uint16(r2[idx+1])) << 3
 				var outByte byte
 				if skipByte == 0 {
+					if (context | uint32((window1|window2)&0xff00)) == 0 {
+						if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+							if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+								a -= qe << 3
+								r0[idx] = 0
+								continue
+							}
+						}
+					} else if context == 0xffef && (window1&window2&0xff00) == 0xff00 {
+						if state1 := ctxArr[0xffff].state; state1&1 != 0 && a > cLimit {
+							if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+								a -= qe << 3
+								r0[idx] = 0xff
+								continue
+							}
+						}
+					}
 					for range 8 {
 						context |= uint32(window1>>15) << 4
-						cx := &gbContexts[context]
-						a -= arithQeShifted[cx.state]
+						cx := &ctxArr[context&0xffff]
+						st := cx.state
+						a -= arithQeShifted[st]
 						var bVal int
 						if a <= cLimit {
 							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
 						} else {
-							bVal = int(cx.state & 1)
+							bVal = int(st & 1)
 						}
 						outByte = (outByte << 1) | byte(bVal)
 						context = (context<<1)&0xf7ee | uint32(window2>>15)<<11 | uint32(bVal)
@@ -169,12 +432,13 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 						context |= uint32(window1>>15) << 4
 						bVal := 0
 						if skipByte&0x80 == 0 {
-							cx := &gbContexts[context]
-							a -= arithQeShifted[cx.state]
+							cx := &ctxArr[context&0xffff]
+							st := cx.state
+							a -= arithQeShifted[st]
 							if a <= cLimit {
 								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
 							} else {
-								bVal = int(cx.state & 1)
+								bVal = int(st & 1)
 							}
 						}
 						outByte = (outByte << 1) | byte(bVal)
@@ -184,9 +448,9 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 						skipByte <<= 1
 					}
 				}
-				row[index] = outByte
-				w += 8
+				r0[idx] = outByte
 			}
+			w = interiorBytes << 3
 		}
 		for ; w < gbw; w++ {
 			bVal := 0
@@ -198,7 +462,7 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 					decoder.a = a
 					return JBig2SegmentError
 				}
-				cx := &gbContexts[context]
+				cx := &ctxArr[context&0xffff]
 				a -= arithQeShifted[cx.state]
 				if a <= cLimit {
 					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
@@ -221,73 +485,96 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 // 返回: JBig2SegmentState 状态
 func (g *GRDProc) decodeTemplate0Opt3Narrow(state *ProgressiveArithDecodeState) JBig2SegmentState {
 	img := *state.Image
-	gbContexts := state.GbContexts
+	ctxArr := (*[65536]ArithCtx)(state.GbContexts)
 	decoder := state.ArithDecoder
 	a, cLimit := decoder.a, decoder.cLimit
 	gbw := int32(g.GBW)
+	gbh := g.GBH
+	stride := int(img.stride)
+	dstBuf := img.data[:len(img.data)+imageTailPadding]
 	widthMask := ^uint64(0) << uint(64-gbw)
 	outShift := uint(64 - gbw)
+	loopIndex := g.loopIndex
+	ltp := g.ltp
+	tpgdon := g.TPGDON
+	ctx := g.ctx
 	var r1Bits, r2Bits uint64
-	if g.loopIndex > 0 {
-		h := int32(g.loopIndex)
-		if row1 := img.row(h - 1); row1 != nil {
-			r1Bits = loadBigEndianBytes(row1, img.stride) & widthMask
-		}
-		if row2 := img.row(h - 2); row2 != nil {
-			r2Bits = loadBigEndianBytes(row2, img.stride) & widthMask
+	if loopIndex > 0 {
+		h := int(loopIndex)
+		r1Bits = binary.BigEndian.Uint64(dstBuf[(h-1)*stride:]) & widthMask
+		if h >= 2 {
+			r2Bits = binary.BigEndian.Uint64(dstBuf[(h-2)*stride:]) & widthMask
 		}
 	}
-	for ; g.loopIndex < g.GBH; g.loopIndex++ {
-		if g.loopIndex&63 == 0 {
-			if err := checkContext(g.ctx); err != nil {
+	rowOff := int(loopIndex) * stride
+	for ; loopIndex < gbh; loopIndex, rowOff = loopIndex+1, rowOff+stride {
+		if loopIndex&63 == 0 {
+			if err := checkContext(ctx); err != nil {
 				decoder.a = a
+				g.loopIndex = loopIndex
+				g.ltp = ltp
 				g.err = err
 				return JBig2SegmentError
 			}
 		}
-		h := int32(g.loopIndex)
-		if g.TPGDON {
-			cx := &gbContexts[0x9b25]
-			a -= arithQeShifted[cx.state]
+		if tpgdon {
+			cx := &ctxArr[0x9b25]
+			st := cx.state
+			a -= arithQeShifted[st]
 			var bit int
 			if a <= cLimit {
 				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
 			} else {
-				bit = int(cx.state & 1)
+				bit = int(st & 1)
 			}
 			if bit != 0 {
-				g.ltp ^= 1
+				ltp ^= 1
 			}
 		}
-		if g.ltp == 1 {
-			img.CopyLine(h, h-1)
+		if ltp == 1 {
+			binary.BigEndian.PutUint64(dstBuf[rowOff:], r1Bits)
 			r2Bits = r1Bits
 			continue
 		}
-		context := uint32(r1Bits>>61)<<5 | uint32(r2Bits>>61)<<11
-		w1 := r1Bits << 3
+		if r1Bits == 0 && r2Bits == 0 {
+			if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+				if qe := arithQeShifted[state0]; uint64(gbw)*uint64(qe) <= uint64(a-cLimit-1) {
+					a -= uint32(gbw) * qe
+					binary.BigEndian.PutUint64(dstBuf[rowOff:], 0)
+					r2Bits = 0
+					r1Bits = 0
+					continue
+				}
+			}
+		}
+		context := uint32(r1Bits>>60)<<4 | uint32(r2Bits>>61)<<11
+		w1 := r1Bits << 4
 		w2 := r2Bits << 3
-		var outBits uint64
-		for range gbw {
-			context |= uint32(w1>>63) << 4
-			cx := &gbContexts[context]
-			a -= arithQeShifted[cx.state]
+		outBits := uint64(1) << uint(63-gbw)
+		for int64(outBits) >= 0 {
+			idx := context & 0xffff
+			cx := &ctxArr[idx]
+			st := cx.state
+			nextBase := (idx<<1)&0xf7ee | uint32(w1>>63)<<4 | uint32(w2>>63)<<11
+			w1 <<= 1
+			w2 <<= 1
+			a -= arithQeShifted[st]
 			var bVal int
 			if a <= cLimit {
 				bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
 			} else {
-				bVal = int(cx.state & 1)
+				bVal = int(st & 1)
 			}
 			outBits = (outBits << 1) | uint64(bVal)
-			context = (context<<1)&0xf7ee | uint32(w2>>63)<<11 | uint32(bVal)
-			w1 <<= 1
-			w2 <<= 1
+			context = nextBase | uint32(bVal)
 		}
 		outAligned := outBits << outShift
-		storeBigEndianBytes(img.row(h), img.stride, outAligned)
+		binary.BigEndian.PutUint64(dstBuf[rowOff:], outAligned)
 		r2Bits = r1Bits
 		r1Bits = outAligned
 	}
+	g.loopIndex = loopIndex
+	g.ltp = ltp
 	decoder.a = a
 	return JBig2SegmentParseComplete
 }
@@ -851,14 +1138,22 @@ func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2
 func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2SegmentState {
 	img := *state.Image
 	gbContexts := state.GbContexts
+	if len(gbContexts) < 8192 {
+		return JBig2SegmentError
+	}
 	decoder := state.ArithDecoder
 	hasSkip := g.USESKIP && g.SKIP != nil
 	complete := decoder.IsComplete()
 	if g.loopIndex < g.GBH && complete && (g.TPGDON || (g.GBW > 0 && !hasSkip)) {
 		return JBig2SegmentError
 	}
-	a, cLimit := decoder.a, decoder.cLimit
 	gbw := int32(g.GBW)
+	if !hasSkip && gbw > 0 && gbw <= 56 && gbw == img.width && g.GBH <= uint32(img.height) &&
+		cap(img.data) >= len(img.data)+imageTailPadding {
+		return g.decodeTemplate1Opt3Narrow(state)
+	}
+	ctxArr := (*[8192]ArithCtx)(gbContexts)
+	a, cLimit := decoder.a, decoder.cLimit
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
@@ -869,7 +1164,7 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 		}
 		h := int32(g.loopIndex)
 		if g.TPGDON {
-			cx := &gbContexts[0x0795]
+			cx := &ctxArr[0x0795]
 			a -= arithQeShifted[cx.state]
 			var bit int
 			if a <= cLimit {
@@ -907,63 +1202,115 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 		} else if skipRow != nil {
 			interiorEnd = min(interiorEnd, skipWidth&^7)
 		}
+		interiorBytes := interiorEnd >> 3
 		w := int32(0)
 		if skipRow == nil {
-			if complete && interiorEnd > 0 {
+			if complete && interiorBytes > 0 {
 				decoder.a = a
 				return JBig2SegmentError
 			}
-			for w < interiorEnd {
-				index := w >> 3
-				window1 := (uint16(row1[index])<<8 | uint16(row1[index+1])) << 3
-				window2 := (uint16(row2[index])<<8 | uint16(row2[index+1])) << 3
-				var outByte byte
-				for range 8 {
-					context |= uint32(window1>>15) << 3
-					cx := &gbContexts[context]
-					a -= arithQeShifted[cx.state]
-					var bVal int
-					if a <= cLimit {
-						bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
-					} else {
-						bVal = int(cx.state & 1)
+			if interiorBytes > 0 {
+				end := int(interiorBytes)
+				r0 := row[:end]
+				r1 := row1[:end+1]
+				r2 := row2[:end+1]
+				_ = r0[end-1]
+				_ = r1[end]
+				_ = r2[end]
+				for idx := 0; idx < end; {
+					window1 := (uint16(r1[idx])<<8 | uint16(r1[idx+1])) << 3
+					window2 := (uint16(r2[idx])<<8 | uint16(r2[idx+1])) << 3
+					if (context | uint32((window1|window2)&0xff00)) == 0 {
+						if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+							if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+								idx, a = skipWhiteRunShift3(r0, r1, r2, idx, end, a, cLimit, qe)
+								continue
+							}
+						}
+					} else if context == 0x1ff7 && (window1&window2&0xff00) == 0xff00 {
+						if state1 := ctxArr[0x1fff].state; state1&1 != 0 && a > cLimit {
+							if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+								idx, a = skipBlackRunShift3(r0, r1, r2, idx, end, a, cLimit, qe)
+								continue
+							}
+						}
 					}
-					outByte = (outByte << 1) | byte(bVal)
-					context = (context<<1)&0x1df6 | uint32(window2>>15)<<9 | uint32(bVal)
-					window1 <<= 1
-					window2 <<= 1
+					var outByte byte
+					for range 8 {
+						context |= uint32(window1>>15) << 3
+						cx := &ctxArr[context&0x1fff]
+						st := cx.state
+						nextBase := (context<<1)&0x1df6 | uint32(window2>>15)<<9
+						window1 <<= 1
+						window2 <<= 1
+						a -= arithQeShifted[st]
+						var bVal int
+						if a <= cLimit {
+							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+						} else {
+							bVal = int(st & 1)
+						}
+						outByte = (outByte << 1) | byte(bVal)
+						context = nextBase | uint32(bVal)
+					}
+					r0[idx] = outByte
+					idx++
 				}
-				row[index] = outByte
-				w += 8
+				w = interiorBytes << 3
 			}
-		} else {
-			for w < interiorEnd {
-				index := w >> 3
-				skipByte := skipRow[index]
+		} else if interiorBytes > 0 {
+			end := int(interiorBytes)
+			r0 := row[:end]
+			r1 := row1[:end+1]
+			r2 := row2[:end+1]
+			sk := skipRow[:end]
+			_ = r0[end-1]
+			_ = r1[end]
+			_ = r2[end]
+			_ = sk[end-1]
+			for idx := 0; idx < end; idx++ {
+				skipByte := sk[idx]
 				if skipByte == 0xff {
-					pair1 := uint32(row1[index])<<8 | uint32(row1[index+1])
-					pair2 := uint32(row2[index])<<8 | uint32(row2[index+1])
+					pair1 := uint32(r1[idx])<<8 | uint32(r1[idx+1])
+					pair2 := uint32(r2[idx])<<8 | uint32(r2[idx+1])
 					context = ((pair1 >> 1) & 0x01f0) | ((pair2 << 4) & 0x1e00)
-					w += 8
 					continue
 				}
 				if complete {
 					decoder.a = a
 					return JBig2SegmentError
 				}
-				window1 := (uint16(row1[index])<<8 | uint16(row1[index+1])) << 3
-				window2 := (uint16(row2[index])<<8 | uint16(row2[index+1])) << 3
+				window1 := (uint16(r1[idx])<<8 | uint16(r1[idx+1])) << 3
+				window2 := (uint16(r2[idx])<<8 | uint16(r2[idx+1])) << 3
 				var outByte byte
 				if skipByte == 0 {
+					if (context | uint32((window1|window2)&0xff00)) == 0 {
+						if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+							if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+								a -= qe << 3
+								r0[idx] = 0
+								continue
+							}
+						}
+					} else if context == 0x1ff7 && (window1&window2&0xff00) == 0xff00 {
+						if state1 := ctxArr[0x1fff].state; state1&1 != 0 && a > cLimit {
+							if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+								a -= qe << 3
+								r0[idx] = 0xff
+								continue
+							}
+						}
+					}
 					for range 8 {
 						context |= uint32(window1>>15) << 3
-						cx := &gbContexts[context]
-						a -= arithQeShifted[cx.state]
+						cx := &ctxArr[context&0x1fff]
+						st := cx.state
+						a -= arithQeShifted[st]
 						var bVal int
 						if a <= cLimit {
 							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
 						} else {
-							bVal = int(cx.state & 1)
+							bVal = int(st & 1)
 						}
 						outByte = (outByte << 1) | byte(bVal)
 						context = (context<<1)&0x1df6 | uint32(window2>>15)<<9 | uint32(bVal)
@@ -975,12 +1322,13 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 						context |= uint32(window1>>15) << 3
 						bVal := 0
 						if skipByte&0x80 == 0 {
-							cx := &gbContexts[context]
-							a -= arithQeShifted[cx.state]
+							cx := &ctxArr[context&0x1fff]
+							st := cx.state
+							a -= arithQeShifted[st]
 							if a <= cLimit {
 								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
 							} else {
-								bVal = int(cx.state & 1)
+								bVal = int(st & 1)
 							}
 						}
 						outByte = (outByte << 1) | byte(bVal)
@@ -990,9 +1338,9 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 						skipByte <<= 1
 					}
 				}
-				row[index] = outByte
-				w += 8
+				r0[idx] = outByte
 			}
+			w = interiorBytes << 3
 		}
 		for ; w < gbw; w++ {
 			bVal := 0
@@ -1002,7 +1350,7 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 					decoder.a = a
 					return JBig2SegmentError
 				}
-				cx := &gbContexts[context]
+				cx := &ctxArr[context&0x1fff]
 				a -= arithQeShifted[cx.state]
 				if a <= cLimit {
 					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
@@ -1020,6 +1368,105 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 	return JBig2SegmentParseComplete
 }
 
+// decodeTemplate1Opt3Narrow 使用单行uint64寄存器快路解码宽度不超过56像素的模板1
+// 入参: state 解码状态
+// 返回: JBig2SegmentState 状态
+func (g *GRDProc) decodeTemplate1Opt3Narrow(state *ProgressiveArithDecodeState) JBig2SegmentState {
+	img := *state.Image
+	ctxArr := (*[8192]ArithCtx)(state.GbContexts)
+	decoder := state.ArithDecoder
+	a, cLimit := decoder.a, decoder.cLimit
+	gbw := int32(g.GBW)
+	gbh := g.GBH
+	stride := int(img.stride)
+	dstBuf := img.data[:len(img.data)+imageTailPadding]
+	widthMask := ^uint64(0) << uint(64-gbw)
+	outShift := uint(64 - gbw)
+	loopIndex := g.loopIndex
+	ltp := g.ltp
+	tpgdon := g.TPGDON
+	ctx := g.ctx
+	var r1Bits, r2Bits uint64
+	if loopIndex > 0 {
+		h := int(loopIndex)
+		r1Bits = binary.BigEndian.Uint64(dstBuf[(h-1)*stride:]) & widthMask
+		if h >= 2 {
+			r2Bits = binary.BigEndian.Uint64(dstBuf[(h-2)*stride:]) & widthMask
+		}
+	}
+	rowOff := int(loopIndex) * stride
+	for ; loopIndex < gbh; loopIndex, rowOff = loopIndex+1, rowOff+stride {
+		if loopIndex&63 == 0 {
+			if err := checkContext(ctx); err != nil {
+				decoder.a = a
+				g.loopIndex = loopIndex
+				g.ltp = ltp
+				g.err = err
+				return JBig2SegmentError
+			}
+		}
+		if tpgdon {
+			cx := &ctxArr[0x0795]
+			st := cx.state
+			a -= arithQeShifted[st]
+			var bit int
+			if a <= cLimit {
+				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+			} else {
+				bit = int(st & 1)
+			}
+			if bit != 0 {
+				ltp ^= 1
+			}
+		}
+		if ltp == 1 {
+			binary.BigEndian.PutUint64(dstBuf[rowOff:], r1Bits)
+			r2Bits = r1Bits
+			continue
+		}
+		if r1Bits == 0 && r2Bits == 0 {
+			if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+				if qe := arithQeShifted[state0]; uint64(gbw)*uint64(qe) <= uint64(a-cLimit-1) {
+					a -= uint32(gbw) * qe
+					binary.BigEndian.PutUint64(dstBuf[rowOff:], 0)
+					r2Bits = 0
+					r1Bits = 0
+					continue
+				}
+			}
+		}
+		context := uint32(r1Bits>>60)<<3 | uint32(r2Bits>>61)<<9
+		w1 := r1Bits << 4
+		w2 := r2Bits << 3
+		outBits := uint64(1) << uint(63-gbw)
+		for int64(outBits) >= 0 {
+			idx := context & 0x1fff
+			cx := &ctxArr[idx]
+			st := cx.state
+			nextBase := (idx<<1)&0x1df6 | uint32(w1>>63)<<3 | uint32(w2>>63)<<9
+			w1 <<= 1
+			w2 <<= 1
+			a -= arithQeShifted[st]
+			var bVal int
+			if a <= cLimit {
+				bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+			} else {
+				bVal = int(st & 1)
+			}
+			outBits = (outBits << 1) | uint64(bVal)
+			context = nextBase | uint32(bVal)
+		}
+		outAligned := outBits << outShift
+		binary.BigEndian.PutUint64(dstBuf[rowOff:], outAligned)
+		r2Bits = r1Bits
+		r1Bits = outAligned
+	}
+	g.loopIndex = loopIndex
+	g.ltp = ltp
+	decoder.a = a
+	return JBig2SegmentParseComplete
+}
+
 // decodeTemplate1Unopt 按指定的自适应像素位置解码模板1
 // 入参: state 解码状态
 // 返回: JBig2SegmentState 状态
@@ -1033,14 +1480,22 @@ func (g *GRDProc) decodeTemplate1Unopt(state *ProgressiveArithDecodeState) JBig2
 func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2SegmentState {
 	img := *state.Image
 	gbContexts := state.GbContexts
+	if len(gbContexts) < 1024 {
+		return JBig2SegmentError
+	}
 	decoder := state.ArithDecoder
 	hasSkip := g.USESKIP && g.SKIP != nil
 	complete := decoder.IsComplete()
 	if g.loopIndex < g.GBH && complete && (g.TPGDON || (g.GBW > 0 && !hasSkip)) {
 		return JBig2SegmentError
 	}
-	a, cLimit := decoder.a, decoder.cLimit
 	gbw := int32(g.GBW)
+	if !hasSkip && gbw > 0 && gbw <= 56 && gbw == img.width && g.GBH <= uint32(img.height) &&
+		cap(img.data) >= len(img.data)+imageTailPadding {
+		return g.decodeTemplate2OptNarrow(state)
+	}
+	ctxArr := (*[1024]ArithCtx)(gbContexts)
+	a, cLimit := decoder.a, decoder.cLimit
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
@@ -1051,7 +1506,7 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 		}
 		h := int32(g.loopIndex)
 		if g.TPGDON {
-			cx := &gbContexts[0x00e5]
+			cx := &ctxArr[0x00e5]
 			a -= arithQeShifted[cx.state]
 			var bit int
 			if a <= cLimit {
@@ -1087,63 +1542,115 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 		} else if skipRow != nil {
 			interiorEnd = min(interiorEnd, skipWidth&^7)
 		}
+		interiorBytes := interiorEnd >> 3
 		w := int32(0)
 		if skipRow == nil {
-			if complete && interiorEnd > 0 {
+			if complete && interiorBytes > 0 {
 				decoder.a = a
 				return JBig2SegmentError
 			}
-			for w < interiorEnd {
-				index := w >> 3
-				window1 := (uint16(row1[index])<<8 | uint16(row1[index+1])) << 2
-				window2 := (uint16(row2[index])<<8 | uint16(row2[index+1])) << 2
-				var outByte byte
-				for range 8 {
-					context |= uint32(window1>>15) << 2
-					cx := &gbContexts[context]
-					a -= arithQeShifted[cx.state]
-					var bVal int
-					if a <= cLimit {
-						bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
-					} else {
-						bVal = int(cx.state & 1)
+			if interiorBytes > 0 {
+				end := int(interiorBytes)
+				r0 := row[:end]
+				r1 := row1[:end+1]
+				r2 := row2[:end+1]
+				_ = r0[end-1]
+				_ = r1[end]
+				_ = r2[end]
+				for idx := 0; idx < end; {
+					window1 := (uint16(r1[idx])<<8 | uint16(r1[idx+1])) << 2
+					window2 := (uint16(r2[idx])<<8 | uint16(r2[idx+1])) << 2
+					if (context | uint32((window1|window2)&0xff00)) == 0 {
+						if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+							if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+								idx, a = skipWhiteRunShift2(r0, r1, r2, idx, end, a, cLimit, qe)
+								continue
+							}
+						}
+					} else if context == 0x03fb && (window1&window2&0xff00) == 0xff00 {
+						if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
+							if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+								idx, a = skipBlackRunShift2(r0, r1, r2, idx, end, a, cLimit, qe)
+								continue
+							}
+						}
 					}
-					outByte = (outByte << 1) | byte(bVal)
-					context = (context<<1)&0x037a | uint32(window2>>15)<<7 | uint32(bVal)
-					window1 <<= 1
-					window2 <<= 1
+					var outByte byte
+					for range 8 {
+						context |= uint32(window1>>15) << 2
+						cx := &ctxArr[context&0x03ff]
+						st := cx.state
+						nextBase := (context<<1)&0x037a | uint32(window2>>15)<<7
+						window1 <<= 1
+						window2 <<= 1
+						a -= arithQeShifted[st]
+						var bVal int
+						if a <= cLimit {
+							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+						} else {
+							bVal = int(st & 1)
+						}
+						outByte = (outByte << 1) | byte(bVal)
+						context = nextBase | uint32(bVal)
+					}
+					r0[idx] = outByte
+					idx++
 				}
-				row[index] = outByte
-				w += 8
+				w = interiorBytes << 3
 			}
-		} else {
-			for w < interiorEnd {
-				index := w >> 3
-				skipByte := skipRow[index]
+		} else if interiorBytes > 0 {
+			end := int(interiorBytes)
+			r0 := row[:end]
+			r1 := row1[:end+1]
+			r2 := row2[:end+1]
+			sk := skipRow[:end]
+			_ = r0[end-1]
+			_ = r1[end]
+			_ = r2[end]
+			_ = sk[end-1]
+			for idx := 0; idx < end; idx++ {
+				skipByte := sk[idx]
 				if skipByte == 0xff {
-					pair1 := uint32(row1[index])<<8 | uint32(row1[index+1])
-					pair2 := uint32(row2[index])<<8 | uint32(row2[index+1])
+					pair1 := uint32(r1[idx])<<8 | uint32(r1[idx+1])
+					pair2 := uint32(r2[idx])<<8 | uint32(r2[idx+1])
 					context = ((pair1 >> 3) & 0x0078) | ((pair2 << 1) & 0x0380)
-					w += 8
 					continue
 				}
 				if complete {
 					decoder.a = a
 					return JBig2SegmentError
 				}
-				window1 := (uint16(row1[index])<<8 | uint16(row1[index+1])) << 2
-				window2 := (uint16(row2[index])<<8 | uint16(row2[index+1])) << 2
+				window1 := (uint16(r1[idx])<<8 | uint16(r1[idx+1])) << 2
+				window2 := (uint16(r2[idx])<<8 | uint16(r2[idx+1])) << 2
 				var outByte byte
 				if skipByte == 0 {
+					if (context | uint32((window1|window2)&0xff00)) == 0 {
+						if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+							if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+								a -= qe << 3
+								r0[idx] = 0
+								continue
+							}
+						}
+					} else if context == 0x03fb && (window1&window2&0xff00) == 0xff00 {
+						if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
+							if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+								a -= qe << 3
+								r0[idx] = 0xff
+								continue
+							}
+						}
+					}
 					for range 8 {
 						context |= uint32(window1>>15) << 2
-						cx := &gbContexts[context]
-						a -= arithQeShifted[cx.state]
+						cx := &ctxArr[context&0x03ff]
+						st := cx.state
+						a -= arithQeShifted[st]
 						var bVal int
 						if a <= cLimit {
 							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
 						} else {
-							bVal = int(cx.state & 1)
+							bVal = int(st & 1)
 						}
 						outByte = (outByte << 1) | byte(bVal)
 						context = (context<<1)&0x037a | uint32(window2>>15)<<7 | uint32(bVal)
@@ -1155,12 +1662,13 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 						context |= uint32(window1>>15) << 2
 						bVal := 0
 						if skipByte&0x80 == 0 {
-							cx := &gbContexts[context]
-							a -= arithQeShifted[cx.state]
+							cx := &ctxArr[context&0x03ff]
+							st := cx.state
+							a -= arithQeShifted[st]
 							if a <= cLimit {
 								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
 							} else {
-								bVal = int(cx.state & 1)
+								bVal = int(st & 1)
 							}
 						}
 						outByte = (outByte << 1) | byte(bVal)
@@ -1170,9 +1678,9 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 						skipByte <<= 1
 					}
 				}
-				row[index] = outByte
-				w += 8
+				r0[idx] = outByte
 			}
+			w = interiorBytes << 3
 		}
 		for ; w < gbw; w++ {
 			bVal := 0
@@ -1182,7 +1690,7 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 					decoder.a = a
 					return JBig2SegmentError
 				}
-				cx := &gbContexts[context]
+				cx := &ctxArr[context&0x03ff]
 				a -= arithQeShifted[cx.state]
 				if a <= cLimit {
 					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
@@ -1200,20 +1708,127 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 	return JBig2SegmentParseComplete
 }
 
+// decodeTemplate2OptNarrow 使用单行uint64寄存器快路解码宽度不超过56像素的模板2
+// 入参: state 解码状态
+// 返回: JBig2SegmentState 状态
+func (g *GRDProc) decodeTemplate2OptNarrow(state *ProgressiveArithDecodeState) JBig2SegmentState {
+	img := *state.Image
+	ctxArr := (*[1024]ArithCtx)(state.GbContexts)
+	decoder := state.ArithDecoder
+	a, cLimit := decoder.a, decoder.cLimit
+	gbw := int32(g.GBW)
+	gbh := g.GBH
+	stride := int(img.stride)
+	dstBuf := img.data[:len(img.data)+imageTailPadding]
+	widthMask := ^uint64(0) << uint(64-gbw)
+	outShift := uint(64 - gbw)
+	loopIndex := g.loopIndex
+	ltp := g.ltp
+	tpgdon := g.TPGDON
+	ctx := g.ctx
+	var r1Bits, r2Bits uint64
+	if loopIndex > 0 {
+		h := int(loopIndex)
+		r1Bits = binary.BigEndian.Uint64(dstBuf[(h-1)*stride:]) & widthMask
+		if h >= 2 {
+			r2Bits = binary.BigEndian.Uint64(dstBuf[(h-2)*stride:]) & widthMask
+		}
+	}
+	rowOff := int(loopIndex) * stride
+	for ; loopIndex < gbh; loopIndex, rowOff = loopIndex+1, rowOff+stride {
+		if loopIndex&63 == 0 {
+			if err := checkContext(ctx); err != nil {
+				decoder.a = a
+				g.loopIndex = loopIndex
+				g.ltp = ltp
+				g.err = err
+				return JBig2SegmentError
+			}
+		}
+		if tpgdon {
+			cx := &ctxArr[0x00e5]
+			st := cx.state
+			a -= arithQeShifted[st]
+			var bit int
+			if a <= cLimit {
+				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+			} else {
+				bit = int(st & 1)
+			}
+			if bit != 0 {
+				ltp ^= 1
+			}
+		}
+		if ltp == 1 {
+			binary.BigEndian.PutUint64(dstBuf[rowOff:], r1Bits)
+			r2Bits = r1Bits
+			continue
+		}
+		if r1Bits == 0 && r2Bits == 0 {
+			if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+				if qe := arithQeShifted[state0]; uint64(gbw)*uint64(qe) <= uint64(a-cLimit-1) {
+					a -= uint32(gbw) * qe
+					binary.BigEndian.PutUint64(dstBuf[rowOff:], 0)
+					r2Bits = 0
+					r1Bits = 0
+					continue
+				}
+			}
+		}
+		context := uint32(r1Bits>>61)<<2 | uint32(r2Bits>>62)<<7
+		w1 := r1Bits << 3
+		w2 := r2Bits << 2
+		outBits := uint64(1) << uint(63-gbw)
+		for int64(outBits) >= 0 {
+			idx := context & 0x03ff
+			cx := &ctxArr[idx]
+			st := cx.state
+			nextBase := (idx<<1)&0x037a | uint32(w1>>63)<<2 | uint32(w2>>63)<<7
+			w1 <<= 1
+			w2 <<= 1
+			a -= arithQeShifted[st]
+			var bVal int
+			if a <= cLimit {
+				bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+			} else {
+				bVal = int(st & 1)
+			}
+			outBits = (outBits << 1) | uint64(bVal)
+			context = nextBase | uint32(bVal)
+		}
+		outAligned := outBits << outShift
+		binary.BigEndian.PutUint64(dstBuf[rowOff:], outAligned)
+		r2Bits = r1Bits
+		r1Bits = outAligned
+	}
+	g.loopIndex = loopIndex
+	g.ltp = ltp
+	decoder.a = a
+	return JBig2SegmentParseComplete
+}
+
 // decodeTemplate3Opt 通过字节滑窗和滚动上下文解码固定位置的模板3
 // 入参: state 解码状态
 // 返回: JBig2SegmentState 状态
 func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2SegmentState {
 	img := *state.Image
 	gbContexts := state.GbContexts
+	if len(gbContexts) < 1024 {
+		return JBig2SegmentError
+	}
 	decoder := state.ArithDecoder
 	hasSkip := g.USESKIP && g.SKIP != nil
 	complete := decoder.IsComplete()
 	if g.loopIndex < g.GBH && complete && (g.TPGDON || (g.GBW > 0 && !hasSkip)) {
 		return JBig2SegmentError
 	}
-	a, cLimit := decoder.a, decoder.cLimit
 	gbw := int32(g.GBW)
+	if !hasSkip && gbw > 0 && gbw <= 56 && gbw == img.width && g.GBH <= uint32(img.height) &&
+		cap(img.data) >= len(img.data)+imageTailPadding {
+		return g.decodeTemplate3OptNarrow(state)
+	}
+	ctxArr := (*[1024]ArithCtx)(gbContexts)
+	a, cLimit := decoder.a, decoder.cLimit
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
@@ -1224,7 +1839,7 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 		}
 		h := int32(g.loopIndex)
 		if g.TPGDON {
-			cx := &gbContexts[0x0195]
+			cx := &ctxArr[0x0195]
 			a -= arithQeShifted[cx.state]
 			var bit int
 			if a <= cLimit {
@@ -1256,59 +1871,107 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 		} else if skipRow != nil {
 			interiorEnd = min(interiorEnd, skipWidth&^7)
 		}
+		interiorBytes := interiorEnd >> 3
 		w := int32(0)
 		if skipRow == nil {
-			if complete && interiorEnd > 0 {
+			if complete && interiorBytes > 0 {
 				decoder.a = a
 				return JBig2SegmentError
 			}
-			for w < interiorEnd {
-				index := w >> 3
-				window1 := (uint16(previousRow[index])<<8 | uint16(previousRow[index+1])) << 2
-				var outByte byte
-				for range 8 {
-					context |= uint32(window1>>15) << 4
-					cx := &gbContexts[context]
-					a -= arithQeShifted[cx.state]
-					var bVal int
-					if a <= cLimit {
-						bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
-					} else {
-						bVal = int(cx.state & 1)
+			if interiorBytes > 0 {
+				end := int(interiorBytes)
+				r0 := row[:end]
+				r1 := previousRow[:end+1]
+				_ = r0[end-1]
+				_ = r1[end]
+				for idx := 0; idx < end; {
+					window1 := (uint16(r1[idx])<<8 | uint16(r1[idx+1])) << 2
+					if (context | uint32(window1&0xff00)) == 0 {
+						if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+							if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+								idx, a = skipWhiteRunT3(r0, r1, idx, end, a, cLimit, qe)
+								continue
+							}
+						}
+					} else if context == 0x03ef && (window1&0xff00) == 0xff00 {
+						if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
+							if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+								idx, a = skipBlackRunT3(r0, r1, idx, end, a, cLimit, qe)
+								continue
+							}
+						}
 					}
-					outByte = (outByte << 1) | byte(bVal)
-					context = (context<<1)&0x03ee | uint32(bVal)
-					window1 <<= 1
+					var outByte byte
+					for range 8 {
+						context |= uint32(window1>>15) << 4
+						cx := &ctxArr[context&0x03ff]
+						st := cx.state
+						nextBase := (context << 1) & 0x03ee
+						window1 <<= 1
+						a -= arithQeShifted[st]
+						var bVal int
+						if a <= cLimit {
+							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+						} else {
+							bVal = int(st & 1)
+						}
+						outByte = (outByte << 1) | byte(bVal)
+						context = nextBase | uint32(bVal)
+					}
+					r0[idx] = outByte
+					idx++
 				}
-				row[index] = outByte
-				w += 8
+				w = interiorBytes << 3
 			}
-		} else {
-			for w < interiorEnd {
-				index := w >> 3
-				skipByte := skipRow[index]
+		} else if interiorBytes > 0 {
+			end := int(interiorBytes)
+			r0 := row[:end]
+			r1 := previousRow[:end+1]
+			sk := skipRow[:end]
+			_ = r0[end-1]
+			_ = r1[end]
+			_ = sk[end-1]
+			for idx := 0; idx < end; idx++ {
+				skipByte := sk[idx]
 				if skipByte == 0xff {
-					pair1 := uint32(previousRow[index])<<8 | uint32(previousRow[index+1])
+					pair1 := uint32(r1[idx])<<8 | uint32(r1[idx+1])
 					context = (pair1 >> 1) & 0x03e0
-					w += 8
 					continue
 				}
 				if complete {
 					decoder.a = a
 					return JBig2SegmentError
 				}
-				window1 := (uint16(previousRow[index])<<8 | uint16(previousRow[index+1])) << 2
+				window1 := (uint16(r1[idx])<<8 | uint16(r1[idx+1])) << 2
 				var outByte byte
 				if skipByte == 0 {
+					if (context | uint32(window1&0xff00)) == 0 {
+						if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+							if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+								a -= qe << 3
+								r0[idx] = 0
+								continue
+							}
+						}
+					} else if context == 0x03ef && (window1&0xff00) == 0xff00 {
+						if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
+							if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+								a -= qe << 3
+								r0[idx] = 0xff
+								continue
+							}
+						}
+					}
 					for range 8 {
 						context |= uint32(window1>>15) << 4
-						cx := &gbContexts[context]
-						a -= arithQeShifted[cx.state]
+						cx := &ctxArr[context&0x03ff]
+						st := cx.state
+						a -= arithQeShifted[st]
 						var bVal int
 						if a <= cLimit {
 							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
 						} else {
-							bVal = int(cx.state & 1)
+							bVal = int(st & 1)
 						}
 						outByte = (outByte << 1) | byte(bVal)
 						context = (context<<1)&0x03ee | uint32(bVal)
@@ -1319,12 +1982,13 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 						context |= uint32(window1>>15) << 4
 						bVal := 0
 						if skipByte&0x80 == 0 {
-							cx := &gbContexts[context]
-							a -= arithQeShifted[cx.state]
+							cx := &ctxArr[context&0x03ff]
+							st := cx.state
+							a -= arithQeShifted[st]
 							if a <= cLimit {
 								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
 							} else {
-								bVal = int(cx.state & 1)
+								bVal = int(st & 1)
 							}
 						}
 						outByte = (outByte << 1) | byte(bVal)
@@ -1333,9 +1997,9 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 						skipByte <<= 1
 					}
 				}
-				row[index] = outByte
-				w += 8
+				r0[idx] = outByte
 			}
+			w = interiorBytes << 3
 		}
 		for ; w < gbw; w++ {
 			bVal := 0
@@ -1345,7 +2009,7 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 					decoder.a = a
 					return JBig2SegmentError
 				}
-				cx := &gbContexts[context]
+				cx := &ctxArr[context&0x03ff]
 				a -= arithQeShifted[cx.state]
 				if a <= cLimit {
 					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
@@ -1359,6 +2023,97 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 			context = (context<<1)&0x03ee | uint32(bVal)
 		}
 	}
+	decoder.a = a
+	return JBig2SegmentParseComplete
+}
+
+// decodeTemplate3OptNarrow 使用单行uint64寄存器快路解码宽度不超过56像素的模板3
+// 入参: state 解码状态
+// 返回: JBig2SegmentState 状态
+func (g *GRDProc) decodeTemplate3OptNarrow(state *ProgressiveArithDecodeState) JBig2SegmentState {
+	img := *state.Image
+	ctxArr := (*[1024]ArithCtx)(state.GbContexts)
+	decoder := state.ArithDecoder
+	a, cLimit := decoder.a, decoder.cLimit
+	gbw := int32(g.GBW)
+	gbh := g.GBH
+	stride := int(img.stride)
+	dstBuf := img.data[:len(img.data)+imageTailPadding]
+	widthMask := ^uint64(0) << uint(64-gbw)
+	outShift := uint(64 - gbw)
+	loopIndex := g.loopIndex
+	ltp := g.ltp
+	tpgdon := g.TPGDON
+	ctx := g.ctx
+	var r1Bits uint64
+	if loopIndex > 0 {
+		h := int(loopIndex)
+		r1Bits = binary.BigEndian.Uint64(dstBuf[(h-1)*stride:]) & widthMask
+	}
+	rowOff := int(loopIndex) * stride
+	for ; loopIndex < gbh; loopIndex, rowOff = loopIndex+1, rowOff+stride {
+		if loopIndex&63 == 0 {
+			if err := checkContext(ctx); err != nil {
+				decoder.a = a
+				g.loopIndex = loopIndex
+				g.ltp = ltp
+				g.err = err
+				return JBig2SegmentError
+			}
+		}
+		if tpgdon {
+			cx := &ctxArr[0x0195]
+			st := cx.state
+			a -= arithQeShifted[st]
+			var bit int
+			if a <= cLimit {
+				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+			} else {
+				bit = int(st & 1)
+			}
+			if bit != 0 {
+				ltp ^= 1
+			}
+		}
+		if ltp == 1 {
+			binary.BigEndian.PutUint64(dstBuf[rowOff:], r1Bits)
+			continue
+		}
+		if r1Bits == 0 {
+			if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+				if qe := arithQeShifted[state0]; uint64(gbw)*uint64(qe) <= uint64(a-cLimit-1) {
+					a -= uint32(gbw) * qe
+					binary.BigEndian.PutUint64(dstBuf[rowOff:], 0)
+					r1Bits = 0
+					continue
+				}
+			}
+		}
+		context := uint32(r1Bits>>61) << 4
+		w1 := r1Bits << 3
+		outBits := uint64(1) << uint(63-gbw)
+		for int64(outBits) >= 0 {
+			idx := context & 0x03ff
+			cx := &ctxArr[idx]
+			st := cx.state
+			nextBase := (idx<<1)&0x03ee | uint32(w1>>63)<<4
+			w1 <<= 1
+			a -= arithQeShifted[st]
+			var bVal int
+			if a <= cLimit {
+				bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+			} else {
+				bVal = int(st & 1)
+			}
+			outBits = (outBits << 1) | uint64(bVal)
+			context = nextBase | uint32(bVal)
+		}
+		outAligned := outBits << outShift
+		binary.BigEndian.PutUint64(dstBuf[rowOff:], outAligned)
+		r1Bits = outAligned
+	}
+	g.loopIndex = loopIndex
+	g.ltp = ltp
 	decoder.a = a
 	return JBig2SegmentParseComplete
 }

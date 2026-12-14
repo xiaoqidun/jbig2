@@ -20,6 +20,13 @@ import (
 	"image/color"
 )
 
+// 图像尾部安全填充字节数与符号字典块分配尺寸
+const (
+	imageTailPadding     = 7
+	symbolDataSlabSize   = 65536
+	symbolHeaderSlabSize = 256
+)
+
 // grayByteTable 将每个打包字节展开为8个灰度像素的查找表
 var grayByteTable = func() (table [256]uint64) {
 	for value := range table {
@@ -55,6 +62,14 @@ type PackedBitmap struct {
 	Inverted bool
 }
 
+// imageArena 符号字典批量分配Image头与64KB连续像素块的内存池
+type imageArena struct {
+	headers    []Image
+	headerIdx  int
+	slab       []byte
+	slabOffset int
+}
+
 // NewImage 创建新图像
 // 初始像素为白色，尺寸无效或超出支持范围时返回nil
 // 入参: width 宽度, height 高度
@@ -64,11 +79,11 @@ func NewImage(width, height int32) *Image {
 		return nil
 	}
 	stride := (width + 7) / 8
-	if stride <= 0 || height > 2147483647/stride {
+	if stride <= 0 || height > (2147483647-imageTailPadding)/stride {
 		return nil
 	}
 	size := stride * height
-	data := make([]byte, size)
+	data := make([]byte, size, size+imageTailPadding)
 	return &Image{
 		width:  width,
 		height: height,
@@ -353,21 +368,23 @@ func (i *Image) SubImage(x, y, w, h int32) *Image {
 // Expand 扩展图像高度
 // 入参: height 新高度, defaultPixel 默认填充值
 func (i *Image) Expand(height int32, defaultPixel bool) {
-	if height <= i.height || height > 2147483647/i.stride {
+	if height <= i.height || i.stride <= 0 || height > (2147483647-imageTailPadding)/i.stride {
 		return
 	}
 	oldSize := len(i.data)
 	newSize := int(i.stride * height)
-	if newSize > cap(i.data) {
+	needCap := newSize + imageTailPadding
+	if needCap > cap(i.data) {
 		capacity := cap(i.data) * 2
-		if capacity < newSize {
-			capacity = newSize
+		if capacity < needCap {
+			capacity = needCap
 		}
 		newData := make([]byte, newSize, capacity)
 		copy(newData, i.data)
 		i.data = newData
 	} else {
 		i.data = i.data[:newSize]
+		clear(i.data[newSize:needCap])
 	}
 	if defaultPixel {
 		for idx := oldSize; idx < newSize; idx++ {
@@ -518,6 +535,44 @@ func (b PackedBitmap) Packed1Bit() ([]byte, int, bool) {
 	return b.Pix[:size:size], b.Stride, b.Inverted
 }
 
+// alloc 从连续块分配已清零且含尾部安全填充的图像
+// 入参: width 宽度, height 高度
+// 返回: *Image 图像
+func (a *imageArena) alloc(width, height int32) *Image {
+	if width <= 0 || height <= 0 {
+		return nil
+	}
+	stride := (width + 7) / 8
+	if stride <= 0 || height > (2147483647-imageTailPadding)/stride {
+		return nil
+	}
+	size := int(stride * height)
+	need := size + imageTailPadding
+	var data []byte
+	if need > symbolDataSlabSize {
+		data = make([]byte, size, need)
+	} else {
+		if len(a.slab)-a.slabOffset < need {
+			a.slab = make([]byte, symbolDataSlabSize)
+			a.slabOffset = 0
+		}
+		start := a.slabOffset
+		data = a.slab[start : start+size : start+need]
+		a.slabOffset = start + need
+	}
+	if a.headerIdx >= len(a.headers) {
+		a.headers = make([]Image, symbolHeaderSlabSize)
+		a.headerIdx = 0
+	}
+	img := &a.headers[a.headerIdx]
+	a.headerIdx++
+	img.width = width
+	img.height = height
+	img.stride = stride
+	img.data = data
+	return img
+}
+
 // reuseImage 复用图像缓冲
 // 入参: image 图像, width 宽度, height 高度
 // 返回: *Image 图像
@@ -526,12 +581,16 @@ func reuseImage(image *Image, width, height int32) *Image {
 		return NewImage(width, height)
 	}
 	stride := (width + 7) / 8
+	if stride <= 0 || height > (2147483647-imageTailPadding)/stride {
+		return nil
+	}
 	size := int(stride * height)
-	if size > cap(image.data) {
-		image.data = make([]byte, size)
+	needCap := size + imageTailPadding
+	if needCap > cap(image.data) {
+		image.data = make([]byte, size, needCap)
 	} else {
 		image.data = image.data[:size]
-		clear(image.data)
+		clear(image.data[:needCap])
 	}
 	image.width = width
 	image.height = height
@@ -607,12 +666,12 @@ func expandPackedToGray(dst *image.Gray, pix []byte, width, height, stride int, 
 func (i *Image) composeFastTo(dst *Image, x, y int32, op ComposeOp) {
 	shift := uint(x & 7)
 	xByte := x >> 3
-	if shift == 0 {
-		i.composeAlignedTo(dst, xByte, y, op)
-		return
-	}
 	if i.width <= 56 {
 		i.composeNarrowTo(dst, xByte, y, shift, op)
+		return
+	}
+	if shift == 0 {
+		i.composeAlignedTo(dst, xByte, y, op)
 		return
 	}
 	i.composeWideTo(dst, xByte, y, shift, op)
@@ -706,93 +765,64 @@ func (i *Image) composeAlignedTo(dst *Image, xByte, y int32, op ComposeOp) {
 // composeNarrowTo 使用单次uint64移位合成宽度不超过56像素的非对齐位图
 // 入参: dst 目标图像, xByte 目标字节横偏移, y 目标纵坐标, shift 位右移量, op 组合操作
 func (i *Image) composeNarrowTo(dst *Image, xByte, y int32, shift uint, op ComposeOp) {
-	srcBytes := (i.width + 7) >> 3
-	srcMask := ^uint64(0) << uint(64-i.width)
-	dstMask := srcMask >> shift
-	if xByte+8 <= dst.stride {
-		switch op {
-		case ComposeOr:
-			srcY := int32(0)
-			for ; srcY < i.height && int(srcY*i.stride)+8 <= len(i.data); srcY++ {
-				src := i.data[srcY*i.stride:]
-				dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
-				shifted := (binary.BigEndian.Uint64(src) & srcMask) >> shift
-				binary.BigEndian.PutUint64(dstRow, binary.BigEndian.Uint64(dstRow)|shifted)
-			}
-			for ; srcY < i.height; srcY++ {
-				src := i.data[srcY*i.stride:]
-				dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
-				shifted := (loadBigEndianBytes(src, srcBytes) & srcMask) >> shift
-				binary.BigEndian.PutUint64(dstRow, binary.BigEndian.Uint64(dstRow)|shifted)
-			}
-		case ComposeAnd:
-			invMask := ^dstMask
-			srcY := int32(0)
-			for ; srcY < i.height && int(srcY*i.stride)+8 <= len(i.data); srcY++ {
-				src := i.data[srcY*i.stride:]
-				dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
-				shifted := (binary.BigEndian.Uint64(src) & srcMask) >> shift
-				binary.BigEndian.PutUint64(dstRow, binary.BigEndian.Uint64(dstRow)&(shifted|invMask))
-			}
-			for ; srcY < i.height; srcY++ {
-				src := i.data[srcY*i.stride:]
-				dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
-				shifted := (loadBigEndianBytes(src, srcBytes) & srcMask) >> shift
-				binary.BigEndian.PutUint64(dstRow, binary.BigEndian.Uint64(dstRow)&(shifted|invMask))
-			}
-		case ComposeXor:
-			srcY := int32(0)
-			for ; srcY < i.height && int(srcY*i.stride)+8 <= len(i.data); srcY++ {
-				src := i.data[srcY*i.stride:]
-				dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
-				shifted := (binary.BigEndian.Uint64(src) & srcMask) >> shift
-				binary.BigEndian.PutUint64(dstRow, binary.BigEndian.Uint64(dstRow)^shifted)
-			}
-			for ; srcY < i.height; srcY++ {
-				src := i.data[srcY*i.stride:]
-				dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
-				shifted := (loadBigEndianBytes(src, srcBytes) & srcMask) >> shift
-				binary.BigEndian.PutUint64(dstRow, binary.BigEndian.Uint64(dstRow)^shifted)
-			}
-		case ComposeXnor:
-			srcY := int32(0)
-			for ; srcY < i.height && int(srcY*i.stride)+8 <= len(i.data); srcY++ {
-				src := i.data[srcY*i.stride:]
-				dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
-				shifted := (binary.BigEndian.Uint64(src) & srcMask) >> shift
-				binary.BigEndian.PutUint64(dstRow, binary.BigEndian.Uint64(dstRow)^(dstMask&^shifted))
-			}
-			for ; srcY < i.height; srcY++ {
-				src := i.data[srcY*i.stride:]
-				dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
-				shifted := (loadBigEndianBytes(src, srcBytes) & srcMask) >> shift
-				binary.BigEndian.PutUint64(dstRow, binary.BigEndian.Uint64(dstRow)^(dstMask&^shifted))
-			}
-		case ComposeReplace:
-			srcY := int32(0)
-			for ; srcY < i.height && int(srcY*i.stride)+8 <= len(i.data); srcY++ {
-				src := i.data[srcY*i.stride:]
-				dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
-				shifted := (binary.BigEndian.Uint64(src) & srcMask) >> shift
-				binary.BigEndian.PutUint64(dstRow, (binary.BigEndian.Uint64(dstRow)&^dstMask)|shifted)
-			}
-			for ; srcY < i.height; srcY++ {
-				src := i.data[srcY*i.stride:]
-				dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
-				shifted := (loadBigEndianBytes(src, srcBytes) & srcMask) >> shift
-				binary.BigEndian.PutUint64(dstRow, (binary.BigEndian.Uint64(dstRow)&^dstMask)|shifted)
-			}
-		}
+	if cap(i.data) < len(i.data)+imageTailPadding || cap(dst.data) < len(dst.data)+imageTailPadding {
+		i.composeUnalignedFallbackTo(dst, xByte, y, shift, op)
 		return
 	}
-	dstSpan := (int32(shift) + i.width + 7) >> 3
-	for srcY := int32(0); srcY < i.height; srcY++ {
-		src := i.data[srcY*i.stride:]
-		dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
-		shifted := (loadBigEndianBytes(src, srcBytes) & srcMask) >> shift
-		for k := int32(0); k < dstSpan; k++ {
-			bitShift := uint(56 - k*8)
-			dstRow[k] = composeByte(dstRow[k], byte(shifted>>bitShift), byte(dstMask>>bitShift), op)
+	srcMask := ^uint64(0) << uint(64-i.width)
+	dstMask := srcMask >> shift
+	srcStride := i.stride
+	dstStride := dst.stride
+	srcOff := int32(0)
+	dstOff := y*dstStride + xByte
+	srcEnd := (i.height-1)*srcStride + 8
+	dstEnd := (y+i.height-1)*dstStride + xByte + 8
+	srcBuf := i.data[:srcEnd]
+	dstBuf := dst.data[:dstEnd]
+	_ = srcBuf[srcEnd-1]
+	_ = dstBuf[dstEnd-1]
+	switch op {
+	case ComposeOr:
+		for range i.height {
+			shifted := (binary.BigEndian.Uint64(srcBuf[srcOff:]) & srcMask) >> shift
+			d := dstBuf[dstOff : dstOff+8]
+			binary.BigEndian.PutUint64(d, binary.BigEndian.Uint64(d)|shifted)
+			srcOff += srcStride
+			dstOff += dstStride
+		}
+	case ComposeAnd:
+		invMask := ^dstMask
+		for range i.height {
+			shifted := (binary.BigEndian.Uint64(srcBuf[srcOff:]) & srcMask) >> shift
+			d := dstBuf[dstOff : dstOff+8]
+			binary.BigEndian.PutUint64(d, binary.BigEndian.Uint64(d)&(shifted|invMask))
+			srcOff += srcStride
+			dstOff += dstStride
+		}
+	case ComposeXor:
+		for range i.height {
+			shifted := (binary.BigEndian.Uint64(srcBuf[srcOff:]) & srcMask) >> shift
+			d := dstBuf[dstOff : dstOff+8]
+			binary.BigEndian.PutUint64(d, binary.BigEndian.Uint64(d)^shifted)
+			srcOff += srcStride
+			dstOff += dstStride
+		}
+	case ComposeXnor:
+		for range i.height {
+			shifted := (binary.BigEndian.Uint64(srcBuf[srcOff:]) & srcMask) >> shift
+			d := dstBuf[dstOff : dstOff+8]
+			binary.BigEndian.PutUint64(d, binary.BigEndian.Uint64(d)^(dstMask&^shifted))
+			srcOff += srcStride
+			dstOff += dstStride
+		}
+	case ComposeReplace:
+		invMask := ^dstMask
+		for range i.height {
+			shifted := (binary.BigEndian.Uint64(srcBuf[srcOff:]) & srcMask) >> shift
+			d := dstBuf[dstOff : dstOff+8]
+			binary.BigEndian.PutUint64(d, (binary.BigEndian.Uint64(d)&invMask)|shifted)
+			srcOff += srcStride
+			dstOff += dstStride
 		}
 	}
 }
@@ -800,256 +830,236 @@ func (i *Image) composeNarrowTo(dst *Image, xByte, y int32, shift uint, op Compo
 // composeWideTo 使用64位滚动移位合成宽于56像素的非对齐位图
 // 入参: dst 目标图像, xByte 目标字节横偏移, y 目标纵坐标, shift 位右移量, op 组合操作
 func (i *Image) composeWideTo(dst *Image, xByte, y int32, shift uint, op ComposeOp) {
-	fullBytes := i.width >> 3
-	tailBits := i.width & 7
-	tailMask := byte(0xff << uint(8-tailBits))
+	if cap(i.data) < len(i.data)+imageTailPadding || cap(dst.data) < len(dst.data)+imageTailPadding {
+		i.composeUnalignedFallbackTo(dst, xByte, y, shift, op)
+		return
+	}
+	srcStride := i.stride
+	dstStride := dst.stride
+	loopBytes := (i.width >> 6) << 3
+	remBits := i.width & 63
 	invShift := 64 - shift
-	invByteShift := 8 - shift
 	firstMask := ^uint64(0) >> shift
-	lowMask := byte(0xff >> shift)
-	carryMask := byte(0xff << invByteShift)
+	var remMask, tailWordMask uint64
+	if remBits != 0 {
+		remMask = ^uint64(0) << uint(64-remBits)
+	}
+	ovBits := int32(shift) + remBits - 64
+	var ovMask byte
+	if ovBits > 0 {
+		ovMask = byte(0xff << uint(8-ovBits))
+	} else if remBits != 0 {
+		tailWordMask = ^uint64(0) << uint(64-int32(shift)-remBits)
+	}
+	carryMask := byte(0xff << uint(8-shift))
+	srcEnd := len(i.data) + imageTailPadding
+	dstEnd := len(dst.data) + imageTailPadding
+	srcBuf := i.data[:srcEnd]
+	dstBuf := dst.data[:dstEnd]
+	srcOff := int32(0)
+	dstOff := y*dstStride + xByte
 	switch op {
 	case ComposeOr:
-		for srcY := int32(0); srcY < i.height; srcY++ {
-			src := i.data[srcY*i.stride:]
-			dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
-			byteIndex := int32(0)
+		for range i.height {
+			src := srcBuf[srcOff:]
+			dstRow := dstBuf[dstOff:]
 			var carry uint64
-			for ; byteIndex+8 <= fullBytes; byteIndex += 8 {
+			for byteIndex := int32(0); byteIndex < loopBytes; byteIndex += 8 {
 				word := binary.BigEndian.Uint64(src[byteIndex:])
 				binary.BigEndian.PutUint64(dstRow[byteIndex:], binary.BigEndian.Uint64(dstRow[byteIndex:])|carry|(word>>shift))
 				carry = word << invShift
 			}
-			if byteIndex > 0 {
-				dstRow[byteIndex] |= byte(carry >> 56)
-			}
-			for ; byteIndex < fullBytes; byteIndex++ {
-				v := src[byteIndex]
-				dstRow[byteIndex] |= v >> shift
-				dstRow[byteIndex+1] |= v << invByteShift
-			}
-			if tailBits != 0 {
-				v := src[fullBytes] & tailMask
-				dstRow[fullBytes] |= v >> shift
-				if int32(shift)+tailBits > 8 {
-					dstRow[fullBytes+1] |= v << invByteShift
+			if remBits == 0 {
+				dstRow[loopBytes] |= byte(carry >> 56)
+			} else {
+				word := binary.BigEndian.Uint64(src[loopBytes:]) & remMask
+				binary.BigEndian.PutUint64(dstRow[loopBytes:], binary.BigEndian.Uint64(dstRow[loopBytes:])|carry|(word>>shift))
+				if ovBits > 0 {
+					dstRow[loopBytes+8] |= byte((word << invShift) >> 56)
 				}
 			}
+			srcOff += srcStride
+			dstOff += dstStride
 		}
 	case ComposeAnd:
 		invFirstMask := ^firstMask
-		invLowMask := ^lowMask
 		invCarryMask := ^carryMask
-		m0 := byte(0xff << uint(8-min(int32(shift)+tailBits, 8)))
-		invM0 := ^m0
-		rem := int32(shift) + tailBits - 8
-		var invM1 byte
-		if rem > 0 {
-			invM1 = ^byte(0xff << uint(8-rem))
-		}
-		for srcY := int32(0); srcY < i.height; srcY++ {
-			src := i.data[srcY*i.stride:]
-			dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
-			byteIndex := int32(0)
-			var carry uint64
-			if fullBytes >= 8 {
-				word := binary.BigEndian.Uint64(src)
-				binary.BigEndian.PutUint64(dstRow, binary.BigEndian.Uint64(dstRow)&((word>>shift)|invFirstMask))
-				carry = word << invShift
-				byteIndex = 8
-				for ; byteIndex+8 <= fullBytes; byteIndex += 8 {
-					word = binary.BigEndian.Uint64(src[byteIndex:])
-					binary.BigEndian.PutUint64(dstRow[byteIndex:], binary.BigEndian.Uint64(dstRow[byteIndex:])&(carry|(word>>shift)))
-					carry = word << invShift
-				}
-			}
-			prevCarry := byte(carry >> 56)
-			hasCarry := byteIndex > 0
-			for ; byteIndex < fullBytes; byteIndex++ {
-				v := src[byteIndex]
-				if hasCarry {
-					dstRow[byteIndex] &= prevCarry | (v >> shift)
+		invTailWordMask := ^tailWordMask
+		invOvMask := ^ovMask
+		if loopBytes == 0 {
+			for range i.height {
+				src := srcBuf[srcOff:]
+				dstRow := dstBuf[dstOff:]
+				word := binary.BigEndian.Uint64(src) & remMask
+				if ovBits > 0 {
+					binary.BigEndian.PutUint64(dstRow, binary.BigEndian.Uint64(dstRow)&((word>>shift)|invFirstMask))
+					dstRow[8] &= byte((word<<invShift)>>56) | invOvMask
 				} else {
-					dstRow[byteIndex] &= (v >> shift) | invLowMask
-					hasCarry = true
+					dstMask := remMask >> shift
+					binary.BigEndian.PutUint64(dstRow, binary.BigEndian.Uint64(dstRow)&((word>>shift)|^dstMask))
 				}
-				prevCarry = v << invByteShift
+				srcOff += srcStride
+				dstOff += dstStride
 			}
-			if tailBits == 0 {
-				dstRow[fullBytes] &= prevCarry | invCarryMask
-				continue
+			return
+		}
+		for range i.height {
+			src := srcBuf[srcOff:]
+			dstRow := dstBuf[dstOff:]
+			word := binary.BigEndian.Uint64(src)
+			binary.BigEndian.PutUint64(dstRow, binary.BigEndian.Uint64(dstRow)&((word>>shift)|invFirstMask))
+			carry := word << invShift
+			for byteIndex := int32(8); byteIndex < loopBytes; byteIndex += 8 {
+				word = binary.BigEndian.Uint64(src[byteIndex:])
+				binary.BigEndian.PutUint64(dstRow[byteIndex:], binary.BigEndian.Uint64(dstRow[byteIndex:])&(carry|(word>>shift)))
+				carry = word << invShift
 			}
-			tailVal := src[fullBytes] & tailMask
-			dstRow[fullBytes] &= prevCarry | (tailVal >> shift) | invM0
-			if rem > 0 {
-				dstRow[fullBytes+1] &= (tailVal << invByteShift) | invM1
+			if remBits == 0 {
+				dstRow[loopBytes] &= byte(carry>>56) | invCarryMask
+			} else {
+				word = binary.BigEndian.Uint64(src[loopBytes:]) & remMask
+				if ovBits > 0 {
+					binary.BigEndian.PutUint64(dstRow[loopBytes:], binary.BigEndian.Uint64(dstRow[loopBytes:])&(carry|(word>>shift)))
+					dstRow[loopBytes+8] &= byte((word<<invShift)>>56) | invOvMask
+				} else {
+					binary.BigEndian.PutUint64(dstRow[loopBytes:], binary.BigEndian.Uint64(dstRow[loopBytes:])&(carry|(word>>shift)|invTailWordMask))
+				}
 			}
+			srcOff += srcStride
+			dstOff += dstStride
 		}
 	case ComposeXor:
-		for srcY := int32(0); srcY < i.height; srcY++ {
-			src := i.data[srcY*i.stride:]
-			dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
-			byteIndex := int32(0)
+		for range i.height {
+			src := srcBuf[srcOff:]
+			dstRow := dstBuf[dstOff:]
 			var carry uint64
-			for ; byteIndex+8 <= fullBytes; byteIndex += 8 {
+			for byteIndex := int32(0); byteIndex < loopBytes; byteIndex += 8 {
 				word := binary.BigEndian.Uint64(src[byteIndex:])
 				binary.BigEndian.PutUint64(dstRow[byteIndex:], binary.BigEndian.Uint64(dstRow[byteIndex:])^carry^(word>>shift))
 				carry = word << invShift
 			}
-			if byteIndex > 0 {
-				dstRow[byteIndex] ^= byte(carry >> 56)
-			}
-			for ; byteIndex < fullBytes; byteIndex++ {
-				v := src[byteIndex]
-				dstRow[byteIndex] ^= v >> shift
-				dstRow[byteIndex+1] ^= v << invByteShift
-			}
-			if tailBits != 0 {
-				v := src[fullBytes] & tailMask
-				dstRow[fullBytes] ^= v >> shift
-				if int32(shift)+tailBits > 8 {
-					dstRow[fullBytes+1] ^= v << invByteShift
+			if remBits == 0 {
+				dstRow[loopBytes] ^= byte(carry >> 56)
+			} else {
+				word := binary.BigEndian.Uint64(src[loopBytes:]) & remMask
+				binary.BigEndian.PutUint64(dstRow[loopBytes:], binary.BigEndian.Uint64(dstRow[loopBytes:])^carry^(word>>shift))
+				if ovBits > 0 {
+					dstRow[loopBytes+8] ^= byte((word << invShift) >> 56)
 				}
 			}
+			srcOff += srcStride
+			dstOff += dstStride
 		}
 	case ComposeXnor:
-		m0 := byte(0xff << uint(8-min(int32(shift)+tailBits, 8)))
-		rem := int32(shift) + tailBits - 8
-		var m1 byte
-		if rem > 0 {
-			m1 = byte(0xff << uint(8-rem))
-		}
-		for srcY := int32(0); srcY < i.height; srcY++ {
-			src := i.data[srcY*i.stride:]
-			dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
-			byteIndex := int32(0)
-			var carry uint64
-			if fullBytes >= 8 {
-				word := binary.BigEndian.Uint64(src)
-				binary.BigEndian.PutUint64(dstRow, binary.BigEndian.Uint64(dstRow)^(firstMask&^(word>>shift)))
-				carry = word << invShift
-				byteIndex = 8
-				for ; byteIndex+8 <= fullBytes; byteIndex += 8 {
-					word = binary.BigEndian.Uint64(src[byteIndex:])
-					binary.BigEndian.PutUint64(dstRow[byteIndex:], ^(binary.BigEndian.Uint64(dstRow[byteIndex:]) ^ (carry | (word >> shift))))
-					carry = word << invShift
-				}
-			}
-			prevCarry := byte(carry >> 56)
-			hasCarry := byteIndex > 0
-			for ; byteIndex < fullBytes; byteIndex++ {
-				v := src[byteIndex]
-				if hasCarry {
-					dstRow[byteIndex] = ^(dstRow[byteIndex] ^ (prevCarry | (v >> shift)))
+		if loopBytes == 0 {
+			for range i.height {
+				src := srcBuf[srcOff:]
+				dstRow := dstBuf[dstOff:]
+				word := binary.BigEndian.Uint64(src) & remMask
+				if ovBits > 0 {
+					binary.BigEndian.PutUint64(dstRow, binary.BigEndian.Uint64(dstRow)^(firstMask&^(word>>shift)))
+					dstRow[8] ^= ovMask &^ byte((word<<invShift)>>56)
 				} else {
-					dstRow[byteIndex] ^= lowMask &^ (v >> shift)
-					hasCarry = true
+					dstMask := remMask >> shift
+					binary.BigEndian.PutUint64(dstRow, binary.BigEndian.Uint64(dstRow)^(dstMask&^(word>>shift)))
 				}
-				prevCarry = v << invByteShift
+				srcOff += srcStride
+				dstOff += dstStride
 			}
-			if tailBits == 0 {
-				dstRow[fullBytes] ^= carryMask &^ prevCarry
-				continue
+			return
+		}
+		for range i.height {
+			src := srcBuf[srcOff:]
+			dstRow := dstBuf[dstOff:]
+			word := binary.BigEndian.Uint64(src)
+			binary.BigEndian.PutUint64(dstRow, binary.BigEndian.Uint64(dstRow)^(firstMask&^(word>>shift)))
+			carry := word << invShift
+			for byteIndex := int32(8); byteIndex < loopBytes; byteIndex += 8 {
+				word = binary.BigEndian.Uint64(src[byteIndex:])
+				binary.BigEndian.PutUint64(dstRow[byteIndex:], ^(binary.BigEndian.Uint64(dstRow[byteIndex:]) ^ (carry | (word >> shift))))
+				carry = word << invShift
 			}
-			tailVal := src[fullBytes] & tailMask
-			dstRow[fullBytes] ^= m0 &^ (prevCarry | (tailVal >> shift))
-			if rem > 0 {
-				dstRow[fullBytes+1] ^= m1 &^ (tailVal << invByteShift)
+			if remBits == 0 {
+				dstRow[loopBytes] ^= carryMask &^ byte(carry>>56)
+			} else {
+				word = binary.BigEndian.Uint64(src[loopBytes:]) & remMask
+				if ovBits > 0 {
+					binary.BigEndian.PutUint64(dstRow[loopBytes:], ^(binary.BigEndian.Uint64(dstRow[loopBytes:]) ^ (carry | (word >> shift))))
+					dstRow[loopBytes+8] ^= ovMask &^ byte((word<<invShift)>>56)
+				} else {
+					binary.BigEndian.PutUint64(dstRow[loopBytes:], binary.BigEndian.Uint64(dstRow[loopBytes:])^(tailWordMask&^(carry|(word>>shift))))
+				}
 			}
+			srcOff += srcStride
+			dstOff += dstStride
 		}
 	case ComposeReplace:
-		m0 := byte(0xff << uint(8-min(int32(shift)+tailBits, 8)))
-		rem := int32(shift) + tailBits - 8
-		var m1 byte
-		if rem > 0 {
-			m1 = byte(0xff << uint(8-rem))
-		}
-		for srcY := int32(0); srcY < i.height; srcY++ {
-			src := i.data[srcY*i.stride:]
-			dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
-			byteIndex := int32(0)
-			var carry uint64
-			if fullBytes >= 8 {
-				word := binary.BigEndian.Uint64(src)
-				binary.BigEndian.PutUint64(dstRow, (binary.BigEndian.Uint64(dstRow)&^firstMask)|(word>>shift))
-				carry = word << invShift
-				byteIndex = 8
-				for ; byteIndex+8 <= fullBytes; byteIndex += 8 {
-					word = binary.BigEndian.Uint64(src[byteIndex:])
-					binary.BigEndian.PutUint64(dstRow[byteIndex:], carry|(word>>shift))
-					carry = word << invShift
-				}
-			}
-			prevCarry := byte(carry >> 56)
-			hasCarry := byteIndex > 0
-			for ; byteIndex < fullBytes; byteIndex++ {
-				v := src[byteIndex]
-				if hasCarry {
-					dstRow[byteIndex] = prevCarry | (v >> shift)
+		invFirstMask := ^firstMask
+		invTailWordMask := ^tailWordMask
+		if loopBytes == 0 {
+			for range i.height {
+				src := srcBuf[srcOff:]
+				dstRow := dstBuf[dstOff:]
+				word := binary.BigEndian.Uint64(src) & remMask
+				if ovBits > 0 {
+					binary.BigEndian.PutUint64(dstRow, (binary.BigEndian.Uint64(dstRow)&invFirstMask)|(word>>shift))
+					dstRow[8] = (dstRow[8] &^ ovMask) | byte((word<<invShift)>>56)
 				} else {
-					dstRow[byteIndex] = (dstRow[byteIndex] &^ lowMask) | (v >> shift)
-					hasCarry = true
+					dstMask := remMask >> shift
+					binary.BigEndian.PutUint64(dstRow, (binary.BigEndian.Uint64(dstRow)&^dstMask)|(word>>shift))
 				}
-				prevCarry = v << invByteShift
+				srcOff += srcStride
+				dstOff += dstStride
 			}
-			if tailBits == 0 {
-				dstRow[fullBytes] = (dstRow[fullBytes] &^ carryMask) | prevCarry
-				continue
+			return
+		}
+		for range i.height {
+			src := srcBuf[srcOff:]
+			dstRow := dstBuf[dstOff:]
+			word := binary.BigEndian.Uint64(src)
+			binary.BigEndian.PutUint64(dstRow, (binary.BigEndian.Uint64(dstRow)&invFirstMask)|(word>>shift))
+			carry := word << invShift
+			for byteIndex := int32(8); byteIndex < loopBytes; byteIndex += 8 {
+				word = binary.BigEndian.Uint64(src[byteIndex:])
+				binary.BigEndian.PutUint64(dstRow[byteIndex:], carry|(word>>shift))
+				carry = word << invShift
 			}
-			tailVal := src[fullBytes] & tailMask
-			dstRow[fullBytes] = (dstRow[fullBytes] &^ m0) | prevCarry | (tailVal >> shift)
-			if rem > 0 {
-				dstRow[fullBytes+1] = (dstRow[fullBytes+1] &^ m1) | (tailVal << invByteShift)
+			if remBits == 0 {
+				dstRow[loopBytes] = (dstRow[loopBytes] &^ carryMask) | byte(carry>>56)
+			} else {
+				word = binary.BigEndian.Uint64(src[loopBytes:]) & remMask
+				if ovBits > 0 {
+					binary.BigEndian.PutUint64(dstRow[loopBytes:], carry|(word>>shift))
+					dstRow[loopBytes+8] = (dstRow[loopBytes+8] &^ ovMask) | byte((word<<invShift)>>56)
+				} else {
+					binary.BigEndian.PutUint64(dstRow[loopBytes:], (binary.BigEndian.Uint64(dstRow[loopBytes:])&invTailWordMask)|carry|(word>>shift))
+				}
 			}
+			srcOff += srcStride
+			dstOff += dstStride
 		}
 	}
 }
 
-// loadBigEndianBytes 将1至7字节按大端序加载至uint64高位
-// 入参: src 源切片, n 字节数
-// 返回: uint64 高位对齐的字节值
-func loadBigEndianBytes(src []byte, n int32) uint64 {
-	switch n {
-	case 1:
-		return uint64(src[0]) << 56
-	case 2:
-		return uint64(binary.BigEndian.Uint16(src)) << 48
-	case 3:
-		return uint64(binary.BigEndian.Uint16(src))<<48 | uint64(src[2])<<40
-	case 4:
-		return uint64(binary.BigEndian.Uint32(src)) << 32
-	case 5:
-		return uint64(binary.BigEndian.Uint32(src))<<32 | uint64(src[4])<<24
-	case 6:
-		return uint64(binary.BigEndian.Uint32(src))<<32 | uint64(binary.BigEndian.Uint16(src[4:]))<<16
-	default:
-		return uint64(binary.BigEndian.Uint32(src))<<32 | uint64(binary.BigEndian.Uint16(src[4:]))<<16 | uint64(src[6])<<8
-	}
-}
-
-// storeBigEndianBytes 将uint64高位对齐的1至7字节按大端序写入目标切片
-// 入参: dst 目标切片, n 字节数, val 高位对齐的字节值
-func storeBigEndianBytes(dst []byte, n int32, val uint64) {
-	switch n {
-	case 1:
-		dst[0] = byte(val >> 56)
-	case 2:
-		binary.BigEndian.PutUint16(dst, uint16(val>>48))
-	case 3:
-		binary.BigEndian.PutUint16(dst, uint16(val>>48))
-		dst[2] = byte(val >> 40)
-	case 4:
-		binary.BigEndian.PutUint32(dst, uint32(val>>32))
-	case 5:
-		binary.BigEndian.PutUint32(dst, uint32(val>>32))
-		dst[4] = byte(val >> 24)
-	case 6:
-		binary.BigEndian.PutUint32(dst, uint32(val>>32))
-		binary.BigEndian.PutUint16(dst[4:], uint16(val>>16))
-	default:
-		binary.BigEndian.PutUint32(dst, uint32(val>>32))
-		binary.BigEndian.PutUint16(dst[4:], uint16(val>>16))
-		dst[6] = byte(val >> 8)
+// composeUnalignedFallbackTo 无尾部安全填充时按逐位段合成非对齐图像
+// 入参: dst 目标图像, xByte 目标字节横偏移, y 目标纵坐标, shift 位右移量, op 组合操作
+func (i *Image) composeUnalignedFallbackTo(dst *Image, xByte, y int32, shift uint, op ComposeOp) {
+	x := (xByte << 3) | int32(shift)
+	for srcY := int32(0); srcY < i.height; srcY++ {
+		dstY := y + srcY
+		for srcX := int32(0); srcX < i.width; {
+			dstX := x + srcX
+			count := int32(8 - (dstX & 7))
+			if remaining := i.width - srcX; count > remaining {
+				count = remaining
+			}
+			bitShift := uint(8 - (dstX & 7) - count)
+			mask := byte((uint16(1<<count) - 1) << bitShift)
+			srcBits := i.readBits(srcX, srcY, count) << bitShift
+			dstIndex := dstY*dst.stride + (dstX >> 3)
+			dst.data[dstIndex] = composeByte(dst.data[dstIndex], srcBits, mask, op)
+			srcX += count
+		}
 	}
 }
 

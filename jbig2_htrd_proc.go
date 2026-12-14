@@ -19,6 +19,20 @@ import (
 	"errors"
 )
 
+// bitPlaneExpandTable 将1字节的8个高位优先像素位展开至uint64的8个字节最低位
+var bitPlaneExpandTable = func() (table [256]uint64) {
+	for value := range table {
+		var expanded uint64
+		for bit := uint(0); bit < 8; bit++ {
+			if value&(1<<(7-bit)) != 0 {
+				expanded |= 1 << (bit * 8)
+			}
+		}
+		table[value] = expanded
+	}
+	return
+}()
+
 // HTRDProc 半色调区域的解码参数与状态
 type HTRDProc struct {
 	HBW, HBH    uint32
@@ -37,20 +51,6 @@ type HTRDProc struct {
 	budget      *decodeBudget
 }
 
-// bitPlaneExpandTable 将1字节的8个高位优先像素位展开至uint64的8个字节最低位
-var bitPlaneExpandTable = func() (table [256]uint64) {
-	for value := range table {
-		var expanded uint64
-		for bit := uint(0); bit < 8; bit++ {
-			if value&(1<<(7-bit)) != 0 {
-				expanded |= 1 << (bit * 8)
-			}
-		}
-		table[value] = expanded
-	}
-	return
-}()
-
 // NewHTRDProc 创建半色调区域解码器
 // 返回: *HTRDProc 半色调区域解码器
 func NewHTRDProc() *HTRDProc {
@@ -64,6 +64,10 @@ func (h *HTRDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts []ArithCtx
 	if err := checkContext(h.ctx); err != nil {
 		return nil, err
 	}
+	if arithDecoder == nil {
+		return nil, errors.New("arith decoder is nil")
+	}
+	defer arithDecoder.syncStream()
 	var hSkip *Image
 	if h.HENABLESKIP {
 		if _, err := h.budget.checkImage(int32(h.HGW), int32(h.HGH), false); err != nil {
