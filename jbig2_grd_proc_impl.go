@@ -16,210 +16,6 @@ package jbig2
 
 import "encoding/binary"
 
-// skipWhiteRunShift3 批量跳过偏移3模板的连续纯白字节，支持64/32/8像素级跳步
-// 入参: r0 当前行, r1 上一行, r2 上两行, idx 起始字节索引, end 结束字节索引, a 区间寄存器, cLimit 快速阈值, qe 当前状态概率估计
-// 返回: int 推进后的字节索引, uint32 更新后的区间寄存器
-func skipWhiteRunShift3(r0, r1, r2 []byte, idx, end int, a, cLimit, qe uint32) (int, uint32) {
-	slack := a - cLimit - 1
-	for idx+8 <= end && qe <= slack>>6 &&
-		((binary.BigEndian.Uint64(r1[idx:])|binary.BigEndian.Uint64(r2[idx:]))&0x1fffffffffffffff) == 0 &&
-		(r1[idx+8]|r2[idx+8])&0xe0 == 0 {
-		binary.LittleEndian.PutUint64(r0[idx:], 0)
-		d := qe << 6
-		a -= d
-		slack -= d
-		idx += 8
-	}
-	if idx+4 <= end && qe <= slack>>5 &&
-		((binary.BigEndian.Uint32(r1[idx:])|binary.BigEndian.Uint32(r2[idx:]))&0x1fffffff) == 0 &&
-		(r1[idx+4]|r2[idx+4])&0xe0 == 0 {
-		binary.LittleEndian.PutUint32(r0[idx:], 0)
-		d := qe << 5
-		a -= d
-		slack -= d
-		idx += 4
-	}
-	for idx < end && qe <= slack>>3 &&
-		(r1[idx]|r2[idx])&0x1f == 0 && (r1[idx+1]|r2[idx+1])&0xe0 == 0 {
-		r0[idx] = 0
-		d := qe << 3
-		a -= d
-		slack -= d
-		idx++
-	}
-	return idx, a
-}
-
-// skipBlackRunShift3 批量跳过偏移3模板的连续纯黑字节，支持64/32/8像素级跳步
-// 入参: r0 当前行, r1 上一行, r2 上两行, idx 起始字节索引, end 结束字节索引, a 区间寄存器, cLimit 快速阈值, qe 当前状态概率估计
-// 返回: int 推进后的字节索引, uint32 更新后的区间寄存器
-func skipBlackRunShift3(r0, r1, r2 []byte, idx, end int, a, cLimit, qe uint32) (int, uint32) {
-	slack := a - cLimit - 1
-	for idx+8 <= end && qe <= slack>>6 &&
-		(^(binary.BigEndian.Uint64(r1[idx:])&binary.BigEndian.Uint64(r2[idx:]))&0x1fffffffffffffff) == 0 &&
-		(r1[idx+8]&r2[idx+8]&0xe0) == 0xe0 {
-		binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
-		d := qe << 6
-		a -= d
-		slack -= d
-		idx += 8
-	}
-	if idx+4 <= end && qe <= slack>>5 &&
-		(^(binary.BigEndian.Uint32(r1[idx:])&binary.BigEndian.Uint32(r2[idx:]))&0x1fffffff) == 0 &&
-		(r1[idx+4]&r2[idx+4]&0xe0) == 0xe0 {
-		binary.LittleEndian.PutUint32(r0[idx:], ^uint32(0))
-		d := qe << 5
-		a -= d
-		slack -= d
-		idx += 4
-	}
-	for idx < end && qe <= slack>>3 &&
-		(r1[idx]&r2[idx]&0x1f) == 0x1f && (r1[idx+1]&r2[idx+1]&0xe0) == 0xe0 {
-		r0[idx] = 0xff
-		d := qe << 3
-		a -= d
-		slack -= d
-		idx++
-	}
-	return idx, a
-}
-
-// skipWhiteRunShift2 批量跳过偏移2双参考行模板的连续纯白字节，支持64/32/8像素级跳步
-// 入参: r0 当前行, r1 上一行, r2 上两行, idx 起始字节索引, end 结束字节索引, a 区间寄存器, cLimit 快速阈值, qe 当前状态概率估计
-// 返回: int 推进后的字节索引, uint32 更新后的区间寄存器
-func skipWhiteRunShift2(r0, r1, r2 []byte, idx, end int, a, cLimit, qe uint32) (int, uint32) {
-	slack := a - cLimit - 1
-	for idx+8 <= end && qe <= slack>>6 &&
-		((binary.BigEndian.Uint64(r1[idx:])|binary.BigEndian.Uint64(r2[idx:]))&0x3fffffffffffffff) == 0 &&
-		(r1[idx+8]|r2[idx+8])&0xc0 == 0 {
-		binary.LittleEndian.PutUint64(r0[idx:], 0)
-		d := qe << 6
-		a -= d
-		slack -= d
-		idx += 8
-	}
-	if idx+4 <= end && qe <= slack>>5 &&
-		((binary.BigEndian.Uint32(r1[idx:])|binary.BigEndian.Uint32(r2[idx:]))&0x3fffffff) == 0 &&
-		(r1[idx+4]|r2[idx+4])&0xc0 == 0 {
-		binary.LittleEndian.PutUint32(r0[idx:], 0)
-		d := qe << 5
-		a -= d
-		slack -= d
-		idx += 4
-	}
-	for idx < end && qe <= slack>>3 &&
-		(r1[idx]|r2[idx])&0x3f == 0 && (r1[idx+1]|r2[idx+1])&0xc0 == 0 {
-		r0[idx] = 0
-		d := qe << 3
-		a -= d
-		slack -= d
-		idx++
-	}
-	return idx, a
-}
-
-// skipBlackRunShift2 批量跳过偏移2双参考行模板的连续纯黑字节，支持64/32/8像素级跳步
-// 入参: r0 当前行, r1 上一行, r2 上两行, idx 起始字节索引, end 结束字节索引, a 区间寄存器, cLimit 快速阈值, qe 当前状态概率估计
-// 返回: int 推进后的字节索引, uint32 更新后的区间寄存器
-func skipBlackRunShift2(r0, r1, r2 []byte, idx, end int, a, cLimit, qe uint32) (int, uint32) {
-	slack := a - cLimit - 1
-	for idx+8 <= end && qe <= slack>>6 &&
-		(^(binary.BigEndian.Uint64(r1[idx:])&binary.BigEndian.Uint64(r2[idx:]))&0x3fffffffffffffff) == 0 &&
-		(r1[idx+8]&r2[idx+8]&0xc0) == 0xc0 {
-		binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
-		d := qe << 6
-		a -= d
-		slack -= d
-		idx += 8
-	}
-	if idx+4 <= end && qe <= slack>>5 &&
-		(^(binary.BigEndian.Uint32(r1[idx:])&binary.BigEndian.Uint32(r2[idx:]))&0x3fffffff) == 0 &&
-		(r1[idx+4]&r2[idx+4]&0xc0) == 0xc0 {
-		binary.LittleEndian.PutUint32(r0[idx:], ^uint32(0))
-		d := qe << 5
-		a -= d
-		slack -= d
-		idx += 4
-	}
-	for idx < end && qe <= slack>>3 &&
-		(r1[idx]&r2[idx]&0x3f) == 0x3f && (r1[idx+1]&r2[idx+1]&0xc0) == 0xc0 {
-		r0[idx] = 0xff
-		d := qe << 3
-		a -= d
-		slack -= d
-		idx++
-	}
-	return idx, a
-}
-
-// skipWhiteRunT3 批量跳过模板3单参考行的连续纯白字节，支持64/32/8像素级跳步
-// 入参: r0 当前行, r1 上一行, idx 起始字节索引, end 结束字节索引, a 区间寄存器, cLimit 快速阈值, qe 当前状态概率估计
-// 返回: int 推进后的字节索引, uint32 更新后的区间寄存器
-func skipWhiteRunT3(r0, r1 []byte, idx, end int, a, cLimit, qe uint32) (int, uint32) {
-	slack := a - cLimit - 1
-	for idx+8 <= end && qe <= slack>>6 &&
-		binary.BigEndian.Uint64(r1[idx:])&0x3fffffffffffffff == 0 &&
-		r1[idx+8]&0xc0 == 0 {
-		binary.LittleEndian.PutUint64(r0[idx:], 0)
-		d := qe << 6
-		a -= d
-		slack -= d
-		idx += 8
-	}
-	if idx+4 <= end && qe <= slack>>5 &&
-		binary.BigEndian.Uint32(r1[idx:])&0x3fffffff == 0 &&
-		r1[idx+4]&0xc0 == 0 {
-		binary.LittleEndian.PutUint32(r0[idx:], 0)
-		d := qe << 5
-		a -= d
-		slack -= d
-		idx += 4
-	}
-	for idx < end && qe <= slack>>3 &&
-		r1[idx]&0x3f == 0 && r1[idx+1]&0xc0 == 0 {
-		r0[idx] = 0
-		d := qe << 3
-		a -= d
-		slack -= d
-		idx++
-	}
-	return idx, a
-}
-
-// skipBlackRunT3 批量跳过模板3单参考行的连续纯黑字节，支持64/32/8像素级跳步
-// 入参: r0 当前行, r1 上一行, idx 起始字节索引, end 结束字节索引, a 区间寄存器, cLimit 快速阈值, qe 当前状态概率估计
-// 返回: int 推进后的字节索引, uint32 更新后的区间寄存器
-func skipBlackRunT3(r0, r1 []byte, idx, end int, a, cLimit, qe uint32) (int, uint32) {
-	slack := a - cLimit - 1
-	for idx+8 <= end && qe <= slack>>6 &&
-		(^binary.BigEndian.Uint64(r1[idx:])&0x3fffffffffffffff) == 0 &&
-		r1[idx+8]&0xc0 == 0xc0 {
-		binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
-		d := qe << 6
-		a -= d
-		slack -= d
-		idx += 8
-	}
-	if idx+4 <= end && qe <= slack>>5 &&
-		(^binary.BigEndian.Uint32(r1[idx:])&0x3fffffff) == 0 &&
-		r1[idx+4]&0xc0 == 0xc0 {
-		binary.LittleEndian.PutUint32(r0[idx:], ^uint32(0))
-		d := qe << 5
-		a -= d
-		slack -= d
-		idx += 4
-	}
-	for idx < end && qe <= slack>>3 &&
-		r1[idx]&0x3f == 0x3f && r1[idx+1]&0xc0 == 0xc0 {
-		r0[idx] = 0xff
-		d := qe << 3
-		a -= d
-		slack -= d
-		idx++
-	}
-	return idx, a
-}
-
 // clampWindowRange 根据行偏移约束8像素对齐滑窗的安全水平区间
 // 入参: start 起始列, end 结束列, dx 横向偏移, width 图像宽度, stride 行字节步长
 // 返回: int32 约束后起始列, int32 约束后结束列
@@ -327,44 +123,137 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 				_ = r0[end-1]
 				_ = r1[end]
 				_ = r2[end]
-				for idx := 0; idx < end; {
-					window1 := (uint16(r1[idx])<<8 | uint16(r1[idx+1])) << 3
-					window2 := (uint16(r2[idx])<<8 | uint16(r2[idx+1])) << 3
-					if (context | uint32((window1|window2)&0xff00)) == 0 {
-						if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-							if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
-								idx, a = skipWhiteRunShift3(r0, r1, r2, idx, end, a, cLimit, qe)
-								continue
-							}
-						}
-					} else if context == 0xffef && (window1&window2&0xff00) == 0xff00 {
-						if state1 := ctxArr[0xffff].state; state1&1 != 0 && a > cLimit {
-							if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
-								idx, a = skipBlackRunShift3(r0, r1, r2, idx, end, a, cLimit, qe)
-								continue
-							}
-						}
-					}
-					var outByte byte
-					for range 8 {
-						context |= uint32(window1>>15) << 4
-						cx := &ctxArr[context&0xffff]
-						st := cx.state
-						nextBase := (context<<1)&0xf7ee | uint32(window2>>15)<<11
-						window1 <<= 1
-						window2 <<= 1
-						a -= arithQeShifted[st]
-						var bVal int
-						if a <= cLimit {
-							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+				idx := 0
+				if end >= 8 {
+					cur1 := binary.BigEndian.Uint64(r1)
+					cur2 := binary.BigEndian.Uint64(r2)
+					for idx+8 <= end {
+						var nextW1, nextW2, w1, w2 uint64
+						if idx+16 <= end {
+							nextW1 = binary.BigEndian.Uint64(r1[idx+8:])
+							nextW2 = binary.BigEndian.Uint64(r2[idx+8:])
+							w1 = (cur1 << 3) | (nextW1 >> 61)
+							w2 = (cur2 << 3) | (nextW2 >> 61)
 						} else {
-							bVal = int(st & 1)
+							w1 = (cur1 << 3) | uint64(r1[idx+8]>>5)
+							w2 = (cur2 << 3) | uint64(r2[idx+8]>>5)
 						}
-						outByte = (outByte << 1) | byte(bVal)
-						context = nextBase | uint32(bVal)
+						cur1 = nextW1
+						cur2 = nextW2
+						if context == 0 && (w1|w2) == 0 {
+							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+								if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>6 {
+									binary.LittleEndian.PutUint64(r0[idx:], 0)
+									a -= qe << 6
+									idx += 8
+									continue
+								}
+							}
+						} else if context == 0xffef && (w1&w2) == ^uint64(0) {
+							if state1 := ctxArr[0xffff].state; state1&1 != 0 && a > cLimit {
+								if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>6 {
+									binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
+									a -= qe << 6
+									idx += 8
+									continue
+								}
+							}
+						}
+						var outWord uint64
+						for range 8 {
+							if context == 0 && (w1|w2)>>56 == 0 {
+								if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+									if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+										a -= qe << 3
+										outWord <<= 8
+										w1 <<= 8
+										w2 <<= 8
+										continue
+									}
+								}
+							} else if context == 0xffef && (w1&w2)>>56 == 0xff {
+								if state1 := ctxArr[0xffff].state; state1&1 != 0 && a > cLimit {
+									if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+										a -= qe << 3
+										outWord = (outWord << 8) | 0xff
+										w1 <<= 8
+										w2 <<= 8
+										continue
+									}
+								}
+							}
+							for range 8 {
+								context |= uint32(w1>>63) << 4
+								cx := &ctxArr[context&0xffff]
+								st := cx.state
+								nextBase := (context<<1)&0xf7ee | uint32(w2>>63)<<11
+								w1 <<= 1
+								w2 <<= 1
+								a -= arithQeShifted[st]
+								var bVal int
+								if a <= cLimit {
+									bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+								} else {
+									bVal = int(st & 1)
+								}
+								outWord = (outWord << 1) | uint64(bVal)
+								context = nextBase | uint32(bVal)
+							}
+						}
+						binary.BigEndian.PutUint64(r0[idx:], outWord)
+						idx += 8
 					}
-					r0[idx] = outByte
-					idx++
+				}
+				if idx < end {
+					b1 := r1[idx]
+					b2 := r2[idx]
+					for idx < end {
+						nb1 := r1[idx+1]
+						nb2 := r2[idx+1]
+						window1 := (uint16(b1)<<8 | uint16(nb1)) << 3
+						window2 := (uint16(b2)<<8 | uint16(nb2)) << 3
+						b1 = nb1
+						b2 = nb2
+						if context == 0 && (window1|window2)&0xff00 == 0 {
+							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+								if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+									r0[idx] = 0
+									a -= qe << 3
+									idx++
+									continue
+								}
+							}
+						} else if context == 0xffef && (window1&window2&0xff00) == 0xff00 {
+							if state1 := ctxArr[0xffff].state; state1&1 != 0 && a > cLimit {
+								if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+									r0[idx] = 0xff
+									a -= qe << 3
+									idx++
+									continue
+								}
+							}
+						}
+						var outByte byte
+						for range 8 {
+							context |= uint32(window1>>15) << 4
+							cx := &ctxArr[context&0xffff]
+							st := cx.state
+							nextBase := (context<<1)&0xf7ee | uint32(window2>>15)<<11
+							window1 <<= 1
+							window2 <<= 1
+							a -= arithQeShifted[st]
+							var bVal int
+							if a <= cLimit {
+								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							} else {
+								bVal = int(st & 1)
+							}
+							outByte = (outByte << 1) | byte(bVal)
+							context = nextBase | uint32(bVal)
+						}
+						r0[idx] = outByte
+						idx++
+					}
 				}
 				w = interiorBytes << 3
 			}
@@ -1217,44 +1106,137 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 				_ = r0[end-1]
 				_ = r1[end]
 				_ = r2[end]
-				for idx := 0; idx < end; {
-					window1 := (uint16(r1[idx])<<8 | uint16(r1[idx+1])) << 3
-					window2 := (uint16(r2[idx])<<8 | uint16(r2[idx+1])) << 3
-					if (context | uint32((window1|window2)&0xff00)) == 0 {
-						if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-							if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
-								idx, a = skipWhiteRunShift3(r0, r1, r2, idx, end, a, cLimit, qe)
-								continue
-							}
-						}
-					} else if context == 0x1ff7 && (window1&window2&0xff00) == 0xff00 {
-						if state1 := ctxArr[0x1fff].state; state1&1 != 0 && a > cLimit {
-							if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
-								idx, a = skipBlackRunShift3(r0, r1, r2, idx, end, a, cLimit, qe)
-								continue
-							}
-						}
-					}
-					var outByte byte
-					for range 8 {
-						context |= uint32(window1>>15) << 3
-						cx := &ctxArr[context&0x1fff]
-						st := cx.state
-						nextBase := (context<<1)&0x1df6 | uint32(window2>>15)<<9
-						window1 <<= 1
-						window2 <<= 1
-						a -= arithQeShifted[st]
-						var bVal int
-						if a <= cLimit {
-							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+				idx := 0
+				if end >= 8 {
+					cur1 := binary.BigEndian.Uint64(r1)
+					cur2 := binary.BigEndian.Uint64(r2)
+					for idx+8 <= end {
+						var nextW1, nextW2, w1, w2 uint64
+						if idx+16 <= end {
+							nextW1 = binary.BigEndian.Uint64(r1[idx+8:])
+							nextW2 = binary.BigEndian.Uint64(r2[idx+8:])
+							w1 = (cur1 << 3) | (nextW1 >> 61)
+							w2 = (cur2 << 3) | (nextW2 >> 61)
 						} else {
-							bVal = int(st & 1)
+							w1 = (cur1 << 3) | uint64(r1[idx+8]>>5)
+							w2 = (cur2 << 3) | uint64(r2[idx+8]>>5)
 						}
-						outByte = (outByte << 1) | byte(bVal)
-						context = nextBase | uint32(bVal)
+						cur1 = nextW1
+						cur2 = nextW2
+						if context == 0 && (w1|w2) == 0 {
+							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+								if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>6 {
+									binary.LittleEndian.PutUint64(r0[idx:], 0)
+									a -= qe << 6
+									idx += 8
+									continue
+								}
+							}
+						} else if context == 0x1ff7 && (w1&w2) == ^uint64(0) {
+							if state1 := ctxArr[0x1fff].state; state1&1 != 0 && a > cLimit {
+								if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>6 {
+									binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
+									a -= qe << 6
+									idx += 8
+									continue
+								}
+							}
+						}
+						var outWord uint64
+						for range 8 {
+							if context == 0 && (w1|w2)>>56 == 0 {
+								if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+									if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+										a -= qe << 3
+										outWord <<= 8
+										w1 <<= 8
+										w2 <<= 8
+										continue
+									}
+								}
+							} else if context == 0x1ff7 && (w1&w2)>>56 == 0xff {
+								if state1 := ctxArr[0x1fff].state; state1&1 != 0 && a > cLimit {
+									if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+										a -= qe << 3
+										outWord = (outWord << 8) | 0xff
+										w1 <<= 8
+										w2 <<= 8
+										continue
+									}
+								}
+							}
+							for range 8 {
+								context |= uint32(w1>>63) << 3
+								cx := &ctxArr[context&0x1fff]
+								st := cx.state
+								nextBase := (context<<1)&0x1df6 | uint32(w2>>63)<<9
+								w1 <<= 1
+								w2 <<= 1
+								a -= arithQeShifted[st]
+								var bVal int
+								if a <= cLimit {
+									bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+								} else {
+									bVal = int(st & 1)
+								}
+								outWord = (outWord << 1) | uint64(bVal)
+								context = nextBase | uint32(bVal)
+							}
+						}
+						binary.BigEndian.PutUint64(r0[idx:], outWord)
+						idx += 8
 					}
-					r0[idx] = outByte
-					idx++
+				}
+				if idx < end {
+					b1 := r1[idx]
+					b2 := r2[idx]
+					for idx < end {
+						nb1 := r1[idx+1]
+						nb2 := r2[idx+1]
+						window1 := (uint16(b1)<<8 | uint16(nb1)) << 3
+						window2 := (uint16(b2)<<8 | uint16(nb2)) << 3
+						b1 = nb1
+						b2 = nb2
+						if context == 0 && (window1|window2)&0xff00 == 0 {
+							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+								if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+									r0[idx] = 0
+									a -= qe << 3
+									idx++
+									continue
+								}
+							}
+						} else if context == 0x1ff7 && (window1&window2&0xff00) == 0xff00 {
+							if state1 := ctxArr[0x1fff].state; state1&1 != 0 && a > cLimit {
+								if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+									r0[idx] = 0xff
+									a -= qe << 3
+									idx++
+									continue
+								}
+							}
+						}
+						var outByte byte
+						for range 8 {
+							context |= uint32(window1>>15) << 3
+							cx := &ctxArr[context&0x1fff]
+							st := cx.state
+							nextBase := (context<<1)&0x1df6 | uint32(window2>>15)<<9
+							window1 <<= 1
+							window2 <<= 1
+							a -= arithQeShifted[st]
+							var bVal int
+							if a <= cLimit {
+								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							} else {
+								bVal = int(st & 1)
+							}
+							outByte = (outByte << 1) | byte(bVal)
+							context = nextBase | uint32(bVal)
+						}
+						r0[idx] = outByte
+						idx++
+					}
 				}
 				w = interiorBytes << 3
 			}
@@ -1557,44 +1539,137 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 				_ = r0[end-1]
 				_ = r1[end]
 				_ = r2[end]
-				for idx := 0; idx < end; {
-					window1 := (uint16(r1[idx])<<8 | uint16(r1[idx+1])) << 2
-					window2 := (uint16(r2[idx])<<8 | uint16(r2[idx+1])) << 2
-					if (context | uint32((window1|window2)&0xff00)) == 0 {
-						if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-							if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
-								idx, a = skipWhiteRunShift2(r0, r1, r2, idx, end, a, cLimit, qe)
-								continue
-							}
-						}
-					} else if context == 0x03fb && (window1&window2&0xff00) == 0xff00 {
-						if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
-							if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
-								idx, a = skipBlackRunShift2(r0, r1, r2, idx, end, a, cLimit, qe)
-								continue
-							}
-						}
-					}
-					var outByte byte
-					for range 8 {
-						context |= uint32(window1>>15) << 2
-						cx := &ctxArr[context&0x03ff]
-						st := cx.state
-						nextBase := (context<<1)&0x037a | uint32(window2>>15)<<7
-						window1 <<= 1
-						window2 <<= 1
-						a -= arithQeShifted[st]
-						var bVal int
-						if a <= cLimit {
-							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+				idx := 0
+				if end >= 8 {
+					cur1 := binary.BigEndian.Uint64(r1)
+					cur2 := binary.BigEndian.Uint64(r2)
+					for idx+8 <= end {
+						var nextW1, nextW2, w1, w2 uint64
+						if idx+16 <= end {
+							nextW1 = binary.BigEndian.Uint64(r1[idx+8:])
+							nextW2 = binary.BigEndian.Uint64(r2[idx+8:])
+							w1 = (cur1 << 2) | (nextW1 >> 62)
+							w2 = (cur2 << 2) | (nextW2 >> 62)
 						} else {
-							bVal = int(st & 1)
+							w1 = (cur1 << 2) | uint64(r1[idx+8]>>6)
+							w2 = (cur2 << 2) | uint64(r2[idx+8]>>6)
 						}
-						outByte = (outByte << 1) | byte(bVal)
-						context = nextBase | uint32(bVal)
+						cur1 = nextW1
+						cur2 = nextW2
+						if context == 0 && (w1|w2) == 0 {
+							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+								if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>6 {
+									binary.LittleEndian.PutUint64(r0[idx:], 0)
+									a -= qe << 6
+									idx += 8
+									continue
+								}
+							}
+						} else if context == 0x03fb && (w1&w2) == ^uint64(0) {
+							if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
+								if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>6 {
+									binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
+									a -= qe << 6
+									idx += 8
+									continue
+								}
+							}
+						}
+						var outWord uint64
+						for range 8 {
+							if context == 0 && (w1|w2)>>56 == 0 {
+								if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+									if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+										a -= qe << 3
+										outWord <<= 8
+										w1 <<= 8
+										w2 <<= 8
+										continue
+									}
+								}
+							} else if context == 0x03fb && (w1&w2)>>56 == 0xff {
+								if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
+									if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+										a -= qe << 3
+										outWord = (outWord << 8) | 0xff
+										w1 <<= 8
+										w2 <<= 8
+										continue
+									}
+								}
+							}
+							for range 8 {
+								context |= uint32(w1>>63) << 2
+								cx := &ctxArr[context&0x03ff]
+								st := cx.state
+								nextBase := (context<<1)&0x037a | uint32(w2>>63)<<7
+								w1 <<= 1
+								w2 <<= 1
+								a -= arithQeShifted[st]
+								var bVal int
+								if a <= cLimit {
+									bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+								} else {
+									bVal = int(st & 1)
+								}
+								outWord = (outWord << 1) | uint64(bVal)
+								context = nextBase | uint32(bVal)
+							}
+						}
+						binary.BigEndian.PutUint64(r0[idx:], outWord)
+						idx += 8
 					}
-					r0[idx] = outByte
-					idx++
+				}
+				if idx < end {
+					b1 := r1[idx]
+					b2 := r2[idx]
+					for idx < end {
+						nb1 := r1[idx+1]
+						nb2 := r2[idx+1]
+						window1 := (uint16(b1)<<8 | uint16(nb1)) << 2
+						window2 := (uint16(b2)<<8 | uint16(nb2)) << 2
+						b1 = nb1
+						b2 = nb2
+						if context == 0 && (window1|window2)&0xff00 == 0 {
+							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+								if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+									r0[idx] = 0
+									a -= qe << 3
+									idx++
+									continue
+								}
+							}
+						} else if context == 0x03fb && (window1&window2&0xff00) == 0xff00 {
+							if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
+								if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+									r0[idx] = 0xff
+									a -= qe << 3
+									idx++
+									continue
+								}
+							}
+						}
+						var outByte byte
+						for range 8 {
+							context |= uint32(window1>>15) << 2
+							cx := &ctxArr[context&0x03ff]
+							st := cx.state
+							nextBase := (context<<1)&0x037a | uint32(window2>>15)<<7
+							window1 <<= 1
+							window2 <<= 1
+							a -= arithQeShifted[st]
+							var bVal int
+							if a <= cLimit {
+								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							} else {
+								bVal = int(st & 1)
+							}
+							outByte = (outByte << 1) | byte(bVal)
+							context = nextBase | uint32(bVal)
+						}
+						r0[idx] = outByte
+						idx++
+					}
 				}
 				w = interiorBytes << 3
 			}
@@ -1884,42 +1959,124 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 				r1 := previousRow[:end+1]
 				_ = r0[end-1]
 				_ = r1[end]
-				for idx := 0; idx < end; {
-					window1 := (uint16(r1[idx])<<8 | uint16(r1[idx+1])) << 2
-					if (context | uint32(window1&0xff00)) == 0 {
-						if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-							if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
-								idx, a = skipWhiteRunT3(r0, r1, idx, end, a, cLimit, qe)
-								continue
-							}
-						}
-					} else if context == 0x03ef && (window1&0xff00) == 0xff00 {
-						if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
-							if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
-								idx, a = skipBlackRunT3(r0, r1, idx, end, a, cLimit, qe)
-								continue
-							}
-						}
-					}
-					var outByte byte
-					for range 8 {
-						context |= uint32(window1>>15) << 4
-						cx := &ctxArr[context&0x03ff]
-						st := cx.state
-						nextBase := (context << 1) & 0x03ee
-						window1 <<= 1
-						a -= arithQeShifted[st]
-						var bVal int
-						if a <= cLimit {
-							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+				idx := 0
+				if end >= 8 {
+					cur1 := binary.BigEndian.Uint64(r1)
+					for idx+8 <= end {
+						var nextW1, w1 uint64
+						if idx+16 <= end {
+							nextW1 = binary.BigEndian.Uint64(r1[idx+8:])
+							w1 = (cur1 << 2) | (nextW1 >> 62)
 						} else {
-							bVal = int(st & 1)
+							w1 = (cur1 << 2) | uint64(r1[idx+8]>>6)
 						}
-						outByte = (outByte << 1) | byte(bVal)
-						context = nextBase | uint32(bVal)
+						cur1 = nextW1
+						if context == 0 && w1 == 0 {
+							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+								if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>6 {
+									binary.LittleEndian.PutUint64(r0[idx:], 0)
+									a -= qe << 6
+									idx += 8
+									continue
+								}
+							}
+						} else if context == 0x03ef && w1 == ^uint64(0) {
+							if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
+								if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>6 {
+									binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
+									a -= qe << 6
+									idx += 8
+									continue
+								}
+							}
+						}
+						var outWord uint64
+						for range 8 {
+							if context == 0 && w1>>56 == 0 {
+								if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+									if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+										a -= qe << 3
+										outWord <<= 8
+										w1 <<= 8
+										continue
+									}
+								}
+							} else if context == 0x03ef && w1>>56 == 0xff {
+								if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
+									if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+										a -= qe << 3
+										outWord = (outWord << 8) | 0xff
+										w1 <<= 8
+										continue
+									}
+								}
+							}
+							for range 8 {
+								context |= uint32(w1>>63) << 4
+								cx := &ctxArr[context&0x03ff]
+								st := cx.state
+								nextBase := (context << 1) & 0x03ee
+								w1 <<= 1
+								a -= arithQeShifted[st]
+								var bVal int
+								if a <= cLimit {
+									bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+								} else {
+									bVal = int(st & 1)
+								}
+								outWord = (outWord << 1) | uint64(bVal)
+								context = nextBase | uint32(bVal)
+							}
+						}
+						binary.BigEndian.PutUint64(r0[idx:], outWord)
+						idx += 8
 					}
-					r0[idx] = outByte
-					idx++
+				}
+				if idx < end {
+					b1 := r1[idx]
+					for idx < end {
+						nb1 := r1[idx+1]
+						window1 := (uint16(b1)<<8 | uint16(nb1)) << 2
+						b1 = nb1
+						if context == 0 && window1&0xff00 == 0 {
+							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
+								if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+									r0[idx] = 0
+									a -= qe << 3
+									idx++
+									continue
+								}
+							}
+						} else if context == 0x03ef && (window1&0xff00) == 0xff00 {
+							if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
+								if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+									r0[idx] = 0xff
+									a -= qe << 3
+									idx++
+									continue
+								}
+							}
+						}
+						var outByte byte
+						for range 8 {
+							context |= uint32(window1>>15) << 4
+							cx := &ctxArr[context&0x03ff]
+							st := cx.state
+							nextBase := (context << 1) & 0x03ee
+							window1 <<= 1
+							a -= arithQeShifted[st]
+							var bVal int
+							if a <= cLimit {
+								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							} else {
+								bVal = int(st & 1)
+							}
+							outByte = (outByte << 1) | byte(bVal)
+							context = nextBase | uint32(bVal)
+						}
+						r0[idx] = outByte
+						idx++
+					}
 				}
 				w = interiorBytes << 3
 			}

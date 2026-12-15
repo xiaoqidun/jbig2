@@ -1221,26 +1221,34 @@ func composeOpFromRegionFlags(flags uint8) ComposeOp {
 	return ComposeOp(flags & 0x03)
 }
 
-// canDecodeTextRegionIntoPage 检查文本区域是否可直接解码到页面
-// 入参: segment 段, ri 区域信息, trd 文本区域解码器
-// 返回: bool 是否可直接解码
-func (d *Document) canDecodeTextRegionIntoPage(segment *Segment, ri *RegionInfo, trd *TRDProc) bool {
-	if d.colorPage != nil || d.pageWritten || segment.Flags.Type == 4 || d.page == nil || len(d.pageInfoList) == 0 {
-		return false
+// canDirectDecodeToPage 检查单区域完全覆盖页面时是否可直接零拷贝解码到页面及是否需预填充
+// 入参: ri 区域信息, regionDefPixel 区域默认像素值
+// 返回: bool 是否可直接解码到页面, bool 解码前是否需按区域默认像素填充页面
+func (d *Document) canDirectDecodeToPage(ri *RegionInfo, regionDefPixel bool) (bool, bool) {
+	if d.colorPage != nil || ri.Flags&0x08 != 0 || d.page == nil || len(d.pageInfoList) == 0 {
+		return false, false
 	}
 	pi := d.pageInfoList[len(d.pageInfoList)-1]
-	if pi.IsStriped || pi.Height == 0xFFFFFFFF || pi.DefaultPixelValue != trd.SBDEFPIXEL ||
-		ri.X != 0 || ri.Y != 0 || ri.Width != d.page.Width() || ri.Height != d.page.Height() {
-		return false
+	if pi.Height == 0xFFFFFFFF || ri.X != 0 || ri.Y != 0 || ri.Width != d.page.Width() || ri.Height != d.page.Height() {
+		return false, false
 	}
 	op := composeOpFromRegionFlags(ri.Flags)
 	if op == ComposeReplace {
-		return true
+		return true, d.pageWritten || pi.DefaultPixelValue != regionDefPixel
+	}
+	if d.pageWritten {
+		return false, false
 	}
 	if pi.DefaultPixelValue {
-		return op == ComposeAnd || op == ComposeXnor
+		if op == ComposeAnd || op == ComposeXnor {
+			return true, !regionDefPixel
+		}
+		return false, false
 	}
-	return op == ComposeOr || op == ComposeXor
+	if op == ComposeOr || op == ComposeXor {
+		return true, regionDefPixel
+	}
+	return false, false
 }
 
 // expandPageForRegion 根据区域扩展页面
@@ -1634,54 +1642,75 @@ func (d *Document) parseTextRegionData(segment *Segment, includeRunCode bool) Re
 		defer releaseArithCtx(grPooled)
 	}
 	segment.ResultType = JBig2ImagePointer
-	directToPage := d.canDecodeTextRegionIntoPage(segment, &ri, pTRD)
+	immediate := segment.Flags.Type != 4
+	var directToPage, needFill bool
 	var target *Image
-	if directToPage {
-		target = d.page
-		if includeRunCode {
-			target.Fill(pTRD.SBDEFPIXEL)
+	if immediate {
+		directToPage, needFill = d.canDirectDecodeToPage(&ri, pTRD.SBDEFPIXEL)
+		if directToPage {
+			target = d.page
+			if needFill || includeRunCode {
+				target.Fill(pTRD.SBDEFPIXEL)
+			}
+		} else {
+			if _, err := d.budget.checkImage(ri.Width, ri.Height, false); err != nil {
+				return d.fail(err)
+			}
+			tmp := acquirePooledImage(ri.Width, ri.Height)
+			if tmp == nil {
+				return ResultFailure
+			}
+			defer releasePooledImage(tmp)
+			if pTRD.SBDEFPIXEL {
+				tmp.Fill(true)
+			}
+			target = tmp
 		}
 	}
+	var img *Image
 	var err error
 	if pTRD.SBHUFF {
-		var img *Image
 		img, err = pTRD.decodeHuffmanInto(d.stream, grContexts, target)
 		if err == nil {
-			segment.Image = img
 			d.stream.AlignByte()
 		}
 	} else {
 		var arithDecoder ArithDecoder
 		arithDecoder.reset(d.stream)
-		var img *Image
 		img, err = pTRD.decodeArithInto(&arithDecoder, grContexts, nil, target)
 		arithDecoder.syncStream()
 		if err == nil {
-			segment.Image = img
 			d.stream.AlignByte()
 			d.stream.AddOffset(2)
 		}
 	}
-	if err != nil || segment.Image == nil {
+	if err != nil || img == nil {
 		return d.fail(err)
 	}
-	segment.colorImage = pTRD.colorImage
 	d.referenceColors = d.referenceColors || referenceColors
-	if segment.Flags.Type != 4 {
+	if immediate {
 		if !directToPage {
 			if err := d.expandPageForRegion(&ri); err != nil {
 				return d.fail(err)
 			}
 			if d.colorPage == nil {
-				d.page.ComposeFrom(ri.X, ri.Y, segment.Image, composeOpFromRegionFlags(ri.Flags))
-			} else if d.composeColorRegion(segment, &ri) != ResultSuccess {
-				return ResultFailure
+				d.page.ComposeFrom(ri.X, ri.Y, img, composeOpFromRegionFlags(ri.Flags))
+			} else {
+				segment.Image = img
+				segment.colorImage = pTRD.colorImage
+				res := d.composeColorRegion(segment, &ri)
+				segment.Image = nil
+				segment.colorImage = nil
+				if res != ResultSuccess {
+					return res
+				}
 			}
 		}
-		segment.Image = nil
-		segment.colorImage = nil
 		d.pageWritten = true
+		return ResultSuccess
 	}
+	segment.Image = img
+	segment.colorImage = pTRD.colorImage
 	return ResultSuccess
 }
 
@@ -1821,10 +1850,36 @@ func (d *Document) parseHalftoneRegion(segment *Segment) Result {
 	pHRD.HPW = uint8(pPatternDict.HDPATS[0].Width())
 	pHRD.HPH = uint8(pPatternDict.HDPATS[0].Height())
 	segment.ResultType = JBig2ImagePointer
+	immediate := segment.Flags.Type != 20
+	var directToPage, needFill bool
+	var target *Image
+	if immediate {
+		directToPage, needFill = d.canDirectDecodeToPage(&ri, pHRD.HDEFPIXEL)
+		if directToPage {
+			target = d.page
+			if needFill {
+				target.Fill(pHRD.HDEFPIXEL)
+			}
+		} else {
+			if _, err := d.budget.checkImage(ri.Width, ri.Height, false); err != nil {
+				return d.fail(err)
+			}
+			tmp := acquirePooledImage(ri.Width, ri.Height)
+			if tmp == nil {
+				return ResultFailure
+			}
+			defer releasePooledImage(tmp)
+			if pHRD.HDEFPIXEL {
+				tmp.Fill(true)
+			}
+			target = tmp
+		}
+	}
+	var img *Image
 	var err error
 	if pHRD.HMMR {
 		d.stream.AlignByte()
-		segment.Image, err = pHRD.DecodeMMR(d.stream)
+		img, err = pHRD.decodeMMRInto(d.stream, target)
 		if err != nil {
 			return d.fail(err)
 		}
@@ -1835,7 +1890,7 @@ func (d *Document) parseHalftoneRegion(segment *Segment) Result {
 		defer releaseArithCtx(gbPooled)
 		var arithDecoder ArithDecoder
 		arithDecoder.reset(d.stream)
-		segment.Image, err = pHRD.DecodeArith(&arithDecoder, gbContexts)
+		img, err = pHRD.decodeArithInto(&arithDecoder, gbContexts, target)
 		arithDecoder.syncStream()
 		if err != nil {
 			return d.fail(err)
@@ -1843,34 +1898,27 @@ func (d *Document) parseHalftoneRegion(segment *Segment) Result {
 		d.stream.AlignByte()
 		d.stream.AddOffset(2)
 	}
-	if segment.Flags.Type != 20 {
-		if err := d.expandPageForRegion(&ri); err != nil {
-			return d.fail(err)
+	if immediate {
+		if !directToPage {
+			if err := d.expandPageForRegion(&ri); err != nil {
+				return d.fail(err)
+			}
+			if d.colorPage == nil {
+				d.page.ComposeFrom(ri.X, ri.Y, img, composeOpFromRegionFlags(ri.Flags))
+			} else {
+				segment.Image = img
+				res := d.composeColorRegion(segment, &ri)
+				segment.Image = nil
+				if res != ResultSuccess {
+					return res
+				}
+			}
 		}
-		if d.colorPage == nil {
-			d.page.ComposeFrom(ri.X, ri.Y, segment.Image, composeOpFromRegionFlags(ri.Flags))
-		} else if d.composeColorRegion(segment, &ri) != ResultSuccess {
-			return ResultFailure
-		}
-		segment.Image = nil
 		d.pageWritten = true
+		return ResultSuccess
 	}
+	segment.Image = img
 	return ResultSuccess
-}
-
-// canDecodeGenericRegionIntoPage 检查通用区域是否可直接写入空白页面
-// 入参: segment 段, ri 区域信息
-// 返回: bool 是否可直接解码
-func (d *Document) canDecodeGenericRegionIntoPage(segment *Segment, ri *RegionInfo) bool {
-	if d.colorPage != nil || d.pageWritten || segment.Flags.Type == 36 || ri.Flags&0x08 != 0 || d.page == nil || len(d.pageInfoList) == 0 {
-		return false
-	}
-	pi := d.pageInfoList[len(d.pageInfoList)-1]
-	if pi.IsStriped || pi.Height == 0xFFFFFFFF || pi.DefaultPixelValue || ri.X != 0 || ri.Y != 0 || ri.Width != d.page.Width() || ri.Height != d.page.Height() {
-		return false
-	}
-	op := composeOpFromRegionFlags(ri.Flags)
-	return op == ComposeOr || op == ComposeXor || op == ComposeReplace
 }
 
 // parseGenericRegion 解析通用区域段
@@ -1944,19 +1992,43 @@ func (d *Document) parseGenericRegion(segment *Segment) Result {
 	}
 	pGRD.USESKIP = false
 	segment.ResultType = JBig2ImagePointer
-	direct := d.canDecodeGenericRegionIntoPage(segment, &ri)
-	if pGRD.MMR {
+	immediate := segment.Flags.Type != 36
+	var direct, needClear bool
+	var target *Image
+	if immediate {
+		direct, needClear = d.canDirectDecodeToPage(&ri, false)
 		if direct {
 			if pGRD.GBW > JBig2MaxImageSize || pGRD.GBH > JBig2MaxImageSize {
 				return ResultFailure
 			}
-			segment.Image = d.page
-			if err := decodeG4Context(d.ctx, d.stream, segment.Image, false); err != nil {
-				return d.fail(err)
+			target = d.page
+			if needClear {
+				target.Fill(false)
 			}
 		} else {
-			res := pGRD.StartDecodeMMR(&segment.Image, d.stream)
-			if res != JBig2SegmentParseComplete {
+			if pGRD.GBW > JBig2MaxImageSize || pGRD.GBH > JBig2MaxImageSize {
+				return ResultFailure
+			}
+			if _, err := d.budget.checkImage(ri.Width, ri.Height, false); err != nil {
+				return d.fail(err)
+			}
+			tmp := acquirePooledImage(ri.Width, ri.Height)
+			if tmp == nil {
+				return ResultFailure
+			}
+			defer releasePooledImage(tmp)
+			target = tmp
+		}
+	}
+	var img *Image
+	if pGRD.MMR {
+		if target != nil {
+			if pGRD.decodeMMRClean(target, d.stream) != JBig2SegmentParseComplete {
+				return d.fail(pGRD.err)
+			}
+			img = target
+		} else {
+			if pGRD.StartDecodeMMR(&img, d.stream) != JBig2SegmentParseComplete {
 				return d.fail(pGRD.err)
 			}
 		}
@@ -1967,10 +2039,11 @@ func (d *Document) parseGenericRegion(segment *Segment) Result {
 		var arithDecoder ArithDecoder
 		arithDecoder.reset(d.stream)
 		var err error
-		if direct {
-			segment.Image = d.page
+		if target != nil {
+			img, err = pGRD.decodeArithClean(&arithDecoder, gbContexts, target)
+		} else {
+			img, err = pGRD.decodeArithInto(&arithDecoder, gbContexts, nil)
 		}
-		segment.Image, err = pGRD.decodeArithInto(&arithDecoder, gbContexts, segment.Image)
 		arithDecoder.syncStream()
 		if err != nil {
 			return d.fail(err)
@@ -1982,30 +2055,41 @@ func (d *Document) parseGenericRegion(segment *Segment) Result {
 			d.stream.AddOffset(2)
 		}
 	}
+	var colorImg *image.NRGBA64
 	if ri.Flags&0x08 != 0 {
 		if _, err := d.budget.checkImage(ri.Width, ri.Height, true); err != nil {
 			return d.fail(err)
 		}
-		segment.colorImage = newColorImage(ri.Width, ri.Height)
-		if segment.colorImage == nil {
+		colorImg = newColorImage(ri.Width, ri.Height)
+		if colorImg == nil {
 			return ResultFailure
 		}
-		paintColorMask(segment.colorImage, segment.Image, 0, 0, foreground)
+		paintColorMask(colorImg, img, 0, 0, foreground)
 	}
-	if segment.Flags.Type != 36 {
-		if err := d.expandPageForRegion(&ri); err != nil {
-			return d.fail(err)
+	if immediate {
+		if !direct {
+			if err := d.expandPageForRegion(&ri); err != nil {
+				return d.fail(err)
+			}
+			if d.colorPage == nil {
+				rect := pGRD.GetReplaceRect()
+				d.page.ComposeFrom(ri.X+rect.Left, ri.Y+rect.Top, img, composeOpFromRegionFlags(ri.Flags))
+			} else {
+				segment.Image = img
+				segment.colorImage = colorImg
+				res := d.composeColorRegion(segment, &ri)
+				segment.Image = nil
+				segment.colorImage = nil
+				if res != ResultSuccess {
+					return res
+				}
+			}
 		}
-		if d.colorPage == nil && !direct {
-			rect := pGRD.GetReplaceRect()
-			d.page.ComposeFrom(ri.X+rect.Left, ri.Y+rect.Top, segment.Image, composeOpFromRegionFlags(ri.Flags))
-		} else if d.colorPage != nil && d.composeColorRegion(segment, &ri) != ResultSuccess {
-			return ResultFailure
-		}
-		segment.Image = nil
-		segment.colorImage = nil
 		d.pageWritten = true
+		return ResultSuccess
 	}
+	segment.Image = img
+	segment.colorImage = colorImg
 	return ResultSuccess
 }
 
@@ -2072,8 +2156,15 @@ func (d *Document) parseGenericRefinementRegion(segment *Segment) Result {
 		} else {
 			return ResultFailure
 		}
-	} else {
-		pageSubImage = d.page.SubImage(ri.X, ri.Y, ri.Width, ri.Height)
+	} else if ri.Width > 0 && ri.Height > 0 && pGRRD.GRW <= JBig2MaxImageSize && pGRRD.GRH <= JBig2MaxImageSize {
+		if _, err := d.budget.checkImage(ri.Width, ri.Height, false); err != nil {
+			return d.fail(err)
+		}
+		pageSubImage = acquirePooledImage(ri.Width, ri.Height)
+		if pageSubImage != nil {
+			defer releasePooledImage(pageSubImage)
+			d.page.ComposeTo(pageSubImage, -ri.X, -ri.Y, ComposeReplace)
+		}
 		pGRRD.GRREFERENCE = pageSubImage
 	}
 	pGRRD.GRREFERENCEDX = 0
@@ -2087,22 +2178,56 @@ func (d *Document) parseGenericRefinementRegion(segment *Segment) Result {
 	var arithDecoder ArithDecoder
 	arithDecoder.reset(d.stream)
 	segment.ResultType = JBig2ImagePointer
+	immediate := segment.Flags.Type != 40
+	var directToPage, needClear bool
+	var img *Image
 	var err error
-	segment.Image, err = pGRRD.Decode(&arithDecoder, grContexts)
+	if immediate {
+		directToPage, needClear = d.canDirectDecodeToPage(&ri, false)
+		var target *Image
+		if directToPage {
+			if pGRRD.GRW > JBig2MaxImageSize || pGRRD.GRH > JBig2MaxImageSize {
+				return ResultFailure
+			}
+			target = d.page
+			if needClear {
+				target.Fill(false)
+			}
+		} else {
+			if pGRRD.GRW > JBig2MaxImageSize || pGRRD.GRH > JBig2MaxImageSize {
+				return ResultFailure
+			}
+			if _, err := d.budget.checkImage(ri.Width, ri.Height, false); err != nil {
+				return d.fail(err)
+			}
+			tmp := acquirePooledImage(ri.Width, ri.Height)
+			if tmp == nil {
+				return ResultFailure
+			}
+			defer releasePooledImage(tmp)
+			target = tmp
+		}
+		img, err = pGRRD.decodeIntoClean(&arithDecoder, grContexts, target)
+	} else {
+		img, err = pGRRD.Decode(&arithDecoder, grContexts)
+	}
 	arithDecoder.syncStream()
 	if err != nil {
 		return d.fail(err)
 	}
 	d.stream.AlignByte()
 	d.stream.AddOffset(2)
-	if segment.Flags.Type != 40 {
-		if err := d.expandPageForRegion(&ri); err != nil {
-			return d.fail(err)
+	if immediate {
+		if !directToPage {
+			if err := d.expandPageForRegion(&ri); err != nil {
+				return d.fail(err)
+			}
+			d.page.ComposeFrom(ri.X, ri.Y, img, composeOpFromRegionFlags(ri.Flags))
 		}
-		d.page.ComposeFrom(ri.X, ri.Y, segment.Image, composeOpFromRegionFlags(ri.Flags))
-		segment.Image = nil
 		d.pageWritten = true
+		return ResultSuccess
 	}
+	segment.Image = img
 	return ResultSuccess
 }
 

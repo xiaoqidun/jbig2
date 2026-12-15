@@ -379,6 +379,8 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 	HCHEIGHT := uint32(0)
 	NSYMSDECODED := uint32(0)
 	var symMem uint64
+	var pooledBHC *Image
+	defer func() { releasePooledImage(pooledBHC) }()
 	for NSYMSDECODED < s.SDNUMNEWSYMS {
 		if err := checkContext(s.ctx); err != nil {
 			return nil, err
@@ -524,10 +526,12 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 				if stream.GetByteLeft() < stride*HCHEIGHT {
 					return nil, errors.New("insufficient data for grid")
 				}
-				BHC = NewImage(int32(TOTWIDTH), int32(HCHEIGHT))
-				if BHC == nil {
+				nextBHC := reusePooledImage(pooledBHC, int32(TOTWIDTH), int32(HCHEIGHT))
+				if nextBHC == nil {
 					return nil, errors.New("failed to create grid image")
 				}
+				pooledBHC = nextBHC
+				BHC = pooledBHC
 				dataSize := stride * HCHEIGHT
 				copy(BHC.Data(), stream.GetPointer()[:dataSize])
 				stream.AddOffset(dataSize)
@@ -541,17 +545,27 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 				subStream.reset(mmrData, 0, false)
 				var mmrFailed bool
 				var mmrErr error
-				if TOTWIDTH > JBig2MaxImageSize {
-					mmrDec := NewMMRDecompressor(int(TOTWIDTH), int(HCHEIGHT), &subStream)
-					mmrDec.ctx = s.ctx
-					mmrDec.budget = s.budget
-					BHC, mmrErr = mmrDec.Uncompress()
-					mmrFailed = mmrErr != nil
+				if _, err := s.budget.checkImage(int32(TOTWIDTH), int32(HCHEIGHT), false); err != nil {
+					return nil, err
+				}
+				nextBHC := reusePooledImage(pooledBHC, int32(TOTWIDTH), int32(HCHEIGHT))
+				if nextBHC == nil {
+					mmrFailed = true
 				} else {
-					grd.GBW = TOTWIDTH
-					grd.GBH = HCHEIGHT
-					mmrFailed = grd.StartDecodeMMR(&BHC, &subStream) == JBig2SegmentError
-					mmrErr = grd.err
+					pooledBHC = nextBHC
+					BHC = pooledBHC
+					if TOTWIDTH > JBig2MaxImageSize {
+						mmrDec := NewMMRDecompressor(int(TOTWIDTH), int(HCHEIGHT), &subStream)
+						mmrDec.ctx = s.ctx
+						mmrDec.budget = s.budget
+						mmrErr = mmrDec.uncompressInto(BHC, false)
+						mmrFailed = mmrErr != nil
+					} else {
+						grd.GBW = TOTWIDTH
+						grd.GBH = HCHEIGHT
+						mmrFailed = grd.decodeMMRClean(BHC, &subStream) == JBig2SegmentError
+						mmrErr = grd.err
+					}
 				}
 				if mmrFailed || BHC == nil {
 					if mmrErr != nil && (errors.Is(mmrErr, ErrLimitExceeded) || checkContext(s.ctx) != nil) {

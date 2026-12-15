@@ -33,84 +33,6 @@ const maxIaidCodeLen = 24
 // maxPooledIaidSize 符号标识解码器切片池化上限
 const maxPooledIaidSize = 65536
 
-// arithIntDecodeData 算术整数各数值范围的位数与基值
-type arithIntDecodeData struct {
-	nNeedBits int
-	nValue    int32
-}
-
-// ArithQe 算术编码的概率估计值及状态转移参数
-type ArithQe struct {
-	Qe     uint16
-	NMPS   uint8
-	NLPS   uint8
-	Switch bool
-}
-
-// ArithCtx 算术编解码的概率状态与MPS位
-type ArithCtx struct {
-	state uint8
-}
-
-// ArithDecoder 算术解码器
-type ArithDecoder struct {
-	stream   *BitStream
-	data     []byte
-	pos      uint32
-	c        uint32
-	cLimit   uint32
-	a        uint32
-	ct       uint32
-	buf      uint32
-	b        uint8
-	bufLeft  uint8
-	dirty    bool
-	complete bool
-}
-
-// ArithIntDecoder 算术整数解码器
-type ArithIntDecoder struct {
-	iax [512]ArithCtx
-}
-
-// ArithIaidDecoder 符号标识的算术解码器
-type ArithIaidDecoder struct {
-	iaid         []ArithCtx
-	sbsymCodeLen uint8
-}
-
-// sddArithIntDecoders 符号字典解码复用的扁平算术整数解码器组
-type sddArithIntDecoders struct {
-	iadh  ArithIntDecoder
-	iadw  ArithIntDecoder
-	iaai  ArithIntDecoder
-	iardx ArithIntDecoder
-	iardy ArithIntDecoder
-	iaex  ArithIntDecoder
-	iadt  ArithIntDecoder
-	iafs  ArithIntDecoder
-	iads  ArithIntDecoder
-	iait  ArithIntDecoder
-	iari  ArithIntDecoder
-	iardw ArithIntDecoder
-	iardh ArithIntDecoder
-	iaid  ArithIaidDecoder
-}
-
-// trdArithIntDecoders 文本区域解码复用的扁平算术整数解码器组
-type trdArithIntDecoders struct {
-	iadt  ArithIntDecoder
-	iafs  ArithIntDecoder
-	iads  ArithIntDecoder
-	iait  ArithIntDecoder
-	iari  ArithIntDecoder
-	iardw ArithIntDecoder
-	iardh ArithIntDecoder
-	iardx ArithIntDecoder
-	iardy ArithIntDecoder
-	iaid  ArithIaidDecoder
-}
-
 // 解码与编码复用的算术上下文及整数解码器对象池
 var (
 	arithCtx64KPool = sync.Pool{New: func() any { return new([65536]ArithCtx) }}
@@ -166,6 +88,81 @@ var arithQeShifted = func() (table [256]uint32) {
 // kArithIntDecodeData 算术整数各数值范围的解码参数
 var kArithIntDecodeData = []arithIntDecodeData{
 	{2, 0}, {4, 4}, {6, 20}, {8, 84}, {12, 340}, {32, 4436},
+}
+
+// arithIntDecodeData 算术整数各数值范围的位数与基值
+type arithIntDecodeData struct {
+	nNeedBits int
+	nValue    int32
+}
+
+// ArithQe 算术编码的概率估计值及状态转移参数
+type ArithQe struct {
+	Qe     uint16
+	NMPS   uint8
+	NLPS   uint8
+	Switch bool
+}
+
+// ArithCtx 算术编解码的概率状态与MPS位
+type ArithCtx struct {
+	state uint8
+}
+
+// ArithDecoder 算术解码器
+type ArithDecoder struct {
+	stream   *BitStream
+	data     []byte
+	c        uint64
+	pos      uint32
+	cLimit   uint32
+	a        uint32
+	ct       uint32
+	b        uint8
+	complete bool
+}
+
+// ArithIntDecoder 算术整数解码器
+type ArithIntDecoder struct {
+	iax [512]ArithCtx
+}
+
+// ArithIaidDecoder 符号标识的算术解码器
+type ArithIaidDecoder struct {
+	iaid         []ArithCtx
+	sbsymCodeLen uint8
+}
+
+// sddArithIntDecoders 符号字典解码复用的扁平算术整数解码器组
+type sddArithIntDecoders struct {
+	iadh  ArithIntDecoder
+	iadw  ArithIntDecoder
+	iaai  ArithIntDecoder
+	iardx ArithIntDecoder
+	iardy ArithIntDecoder
+	iaex  ArithIntDecoder
+	iadt  ArithIntDecoder
+	iafs  ArithIntDecoder
+	iads  ArithIntDecoder
+	iait  ArithIntDecoder
+	iari  ArithIntDecoder
+	iardw ArithIntDecoder
+	iardh ArithIntDecoder
+	iaid  ArithIaidDecoder
+}
+
+// trdArithIntDecoders 文本区域解码复用的扁平算术整数解码器组
+type trdArithIntDecoders struct {
+	iadt  ArithIntDecoder
+	iafs  ArithIntDecoder
+	iads  ArithIntDecoder
+	iait  ArithIntDecoder
+	iari  ArithIntDecoder
+	iardw ArithIntDecoder
+	iardh ArithIntDecoder
+	iardx ArithIntDecoder
+	iardy ArithIntDecoder
+	iaid  ArithIaidDecoder
 }
 
 // DecodeNLPS 返回当前低概率符号并转移到对应的后继状态
@@ -352,19 +349,26 @@ func (aid *ArithIaidDecoder) prepare(codeLen uint8) error {
 	return nil
 }
 
+// streamPos 计算与逐字节规范等价的当前位流字节偏移
+// 返回: uint32 位流字节偏移
+func (ad *ArithDecoder) streamPos() uint32 {
+	return ad.pos - (ad.ct >> 3)
+}
+
 // syncStream 将算术解码器缓存的字节位置写回底层位流
 func (ad *ArithDecoder) syncStream() {
-	if ad != nil && ad.stream != nil && ad.dirty {
-		ad.stream.byteIdx = ad.pos
-		ad.stream.bitIdx = 0
-		ad.dirty = false
+	if ad != nil && ad.stream != nil && !ad.complete {
+		pos := ad.streamPos()
+		if ad.stream.byteIdx < pos {
+			ad.stream.byteIdx = pos
+			ad.stream.bitIdx = 0
+		}
 	}
 }
 
 // reset 重置算术解码器状态并绑定新位流
 // 入参: stream 位流
 func (ad *ArithDecoder) reset(stream *BitStream) {
-	ad.syncStream()
 	*ad = ArithDecoder{stream: stream, a: defaultAShifted, cLimit: defaultAShifted - 1}
 	if stream == nil || !stream.IsInBounds() {
 		ad.complete = true
@@ -373,11 +377,21 @@ func (ad *ArithDecoder) reset(stream *BitStream) {
 	ad.data = stream.data
 	ad.pos = stream.byteIdx
 	ad.b = ad.data[ad.pos]
-	ad.c = (uint32(ad.b) ^ 0xff) << 16
+	ad.c = uint64(ad.b^0xff) << 48
 	ad.byteIn()
 	ad.c <<= 7
 	ad.ct -= 7
-	ad.cLimit = max(ad.c, defaultAShifted-1)
+	size := uint32(len(ad.data))
+	if ad.b != 0xff && ad.pos < size && size-ad.pos > 4 {
+		inv := ^binary.BigEndian.Uint32(ad.data[ad.pos+1:])
+		if (inv-0x01010101)&^inv&0x80808080 == 0 {
+			ad.c |= uint64(inv) << (16 - ad.ct)
+			ad.pos += 4
+			ad.b = 0
+			ad.ct += 32
+		}
+	}
+	ad.cLimit = max(uint32(ad.c>>32), defaultAShifted-1)
 }
 
 // decodeSlowReg 使用寄存器化的A值执行慢路径解码并返回更新后的寄存器状态
@@ -391,9 +405,10 @@ func (ad *ArithDecoder) decodeSlowReg(cx *ArithCtx, a uint32) (int, uint32, uint
 	qeValue := uint32(packed >> 32)
 	mps := int(st & 1)
 	aLtQe := a < qeValue
-	cGeA := c >= a
+	a64 := uint64(a) << 32
+	cGeA := c >= a64
 	if cGeA {
-		c -= a
+		c -= a64
 		a = qeValue
 	}
 	var diff uint32
@@ -408,20 +423,9 @@ func (ad *ArithDecoder) decodeSlowReg(cx *ArithCtx, a uint32) (int, uint32, uint
 		c <<= shift
 		ct -= shift
 	} else {
-		c <<= ct
-		shift -= ct
-		if ad.bufLeft > 0 && shift <= 8 {
-			c = (c + ((ad.buf >> 16) & 0xff00)) << shift
-			ad.buf <<= 8
-			ad.bufLeft--
-			ad.pos++
-			ad.dirty = true
-			ct = 8 - shift
-		} else {
-			c, ct = ad.renormBytes(c, shift)
-		}
+		c, ct = ad.renormBytes(c, ct, shift)
 	}
-	cLimit := max(c, defaultAShifted-1)
+	cLimit := max(uint32(c>>32), defaultAShifted-1)
 	ad.a = a
 	ad.c = c
 	ad.ct = ct
@@ -429,12 +433,14 @@ func (ad *ArithDecoder) decodeSlowReg(cx *ArithCtx, a uint32) (int, uint32, uint
 	return mps, a, cLimit
 }
 
-// renormBytes 在寄存器内循环读取字节完成算术解码归一化
-// 入参: c 当前码字寄存器, shift 剩余左移位数
-// 返回: uint32 更新后的码字寄存器, uint32 剩余计数
-func (ad *ArithDecoder) renormBytes(c, shift uint32) (uint32, uint32) {
+// renormBytes 在64位码字寄存器内批量补充字节完成算术解码归一化
+// 入参: c 当前码字寄存器, ct 剩余可用位数, shift 需左移位数
+// 返回: uint64 更新后的码字寄存器, uint32 剩余可用位数
+func (ad *ArithDecoder) renormBytes(c uint64, ct, shift uint32) (uint64, uint32) {
 	if ad.stream == nil {
 		ad.b = 0xff
+		c <<= ct
+		shift -= ct
 		for {
 			if shift <= 8 {
 				return c << shift, 8 - shift
@@ -447,118 +453,59 @@ func (ad *ArithDecoder) renormBytes(c, shift uint32) (uint32, uint32) {
 	size := uint32(len(data))
 	pos := ad.pos
 	b := ad.b
-	buf := ad.buf
-	bufLeft := ad.bufLeft
-	dirty := ad.dirty
-	if bufLeft > 0 {
-		if shift <= 8 {
-			c = (c + ((buf >> 16) & 0xff00)) << shift
-			ad.pos = pos + 1
-			ad.buf = buf << 8
-			ad.bufLeft = bufLeft - 1
-			ad.dirty = true
-			return c, 8 - shift
-		}
-		if bufLeft >= 2 && shift <= 16 {
-			c = ((c << 8) + ((buf >> 8) & 0x00ffff00)) << (shift - 8)
-			ad.pos = pos + 2
-			ad.buf = buf << 16
-			ad.bufLeft = bufLeft - 2
-			ad.dirty = true
-			return c, 16 - shift
-		}
-		c = (c + ((buf >> 16) & 0xff00)) << 8
-		shift -= 8
-		pos++
-		buf <<= 8
-		bufLeft--
-		dirty = true
-		for bufLeft > 0 && shift > 8 {
-			c = (c + ((buf >> 16) & 0xff00)) << 8
-			shift -= 8
-			pos++
-			buf <<= 8
-			bufLeft--
-		}
-		if bufLeft > 0 {
-			c = (c + ((buf >> 16) & 0xff00)) << shift
-			ad.pos = pos + 1
-			ad.buf = buf << 8
-			ad.bufLeft = bufLeft - 1
-			ad.dirty = true
-			return c, 8 - shift
+	if b != 0xff && pos < size && size-pos > 4 {
+		inv := ^binary.BigEndian.Uint32(data[pos+1:])
+		if (inv-0x01010101)&^inv&0x80808080 == 0 {
+			ad.pos = pos + 4
+			ad.b = 0
+			c |= uint64(inv) << (16 - ct)
+			return c << shift, ct + 32 - shift
 		}
 	}
+	c <<= ct
+	shift -= ct
 	for {
 		if b != 0xff && pos < size && size-pos > 4 {
 			inv := ^binary.BigEndian.Uint32(data[pos+1:])
 			if (inv-0x01010101)&^inv&0x80808080 == 0 {
-				if shift <= 8 {
-					c = (c + ((inv >> 16) & 0xff00)) << shift
-					ad.pos = pos + 1
-					ad.b = 0
-					ad.buf = inv << 8
-					ad.bufLeft = 3
-					ad.dirty = true
-					return c, 8 - shift
-				}
-				if shift <= 16 {
-					c = ((c << 8) + ((inv >> 8) & 0x00ffff00)) << (shift - 8)
-					ad.pos = pos + 2
-					ad.b = 0
-					ad.buf = inv << 16
-					ad.bufLeft = 2
-					ad.dirty = true
-					return c, 16 - shift
-				}
-				c = ((c << 8) + ((inv >> 8) & 0x00ffff00)) << 8
-				shift -= 16
-				pos += 2
-				b = 0
-				dirty = true
-				continue
+				ad.pos = pos + 4
+				ad.b = 0
+				return (c | (uint64(inv) << 16)) << shift, 32 - shift
 			}
 		}
-		var ct uint32
+		var add uint32
 		if b == 0xff {
 			var b1 uint8 = 0xff
 			if uint64(pos)+1 < uint64(size) {
 				b1 = data[pos+1]
 			}
 			if b1 > 0x8f {
-				ct = 8
+				add = 8
 			} else {
 				pos++
-				dirty = true
 				b = b1
-				c = c + 0xfe00 - (uint32(b1) << 9)
-				ct = 7
+				c += uint64(uint32(0xfe00)-(uint32(b1)<<9)) << 32
+				add = 7
 			}
 		} else {
 			if pos < size {
 				pos++
 			}
-			dirty = true
 			if pos < size {
 				b = data[pos]
 			} else {
 				b = 0xff
 			}
-			c += (uint32(b) ^ 0xff) << 8
-			ct = 8
+			c += uint64(b^0xff) << 40
+			add = 8
 		}
-		if shift <= ct {
-			c <<= shift
-			ct -= shift
+		if shift <= add {
 			ad.pos = pos
 			ad.b = b
-			ad.buf = 0
-			ad.bufLeft = 0
-			ad.dirty = dirty
-			return c, ct
+			return c << shift, add - shift
 		}
-		c <<= ct
-		shift -= ct
+		c <<= add
+		shift -= add
 	}
 }
 
@@ -580,22 +527,20 @@ func (ad *ArithDecoder) byteIn() {
 			return
 		}
 		ad.pos++
-		ad.dirty = true
 		ad.b = b1
-		ad.c = ad.c + 0xfe00 - (uint32(b1) << 9)
+		ad.c += uint64(uint32(0xfe00)-(uint32(b1)<<9)) << 32
 		ad.ct = 7
 		return
 	}
 	if ad.pos < size {
 		ad.pos++
 	}
-	ad.dirty = true
 	if ad.pos < size {
 		ad.b = ad.data[ad.pos]
 	} else {
 		ad.b = 0xff
 	}
-	ad.c += (uint32(ad.b) ^ 0xff) << 8
+	ad.c += uint64(ad.b^0xff) << 40
 	ad.ct = 8
 }
 

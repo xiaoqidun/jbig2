@@ -200,6 +200,7 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 	var subStream BitStream
 	var arithDecoder ArithDecoder
 	var refinementImage *Image
+	defer func() { releasePooledImage(refinementImage) }()
 	stripBits := uint32(ceilLog2(t.SBSTRIPS))
 	grrd := GRRDProc{
 		GRTEMPLATE: t.SBRTEMPLATE,
@@ -322,6 +323,17 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 				if !okDX || !okDY {
 					return nil, errors.New("ref check failed")
 				}
+				if WOI > JBig2MaxImageSize || HOI > JBig2MaxImageSize {
+					return nil, errors.New("image size too large")
+				}
+				if _, err := t.budget.checkImage(int32(WOI), int32(HOI), false); err != nil {
+					return nil, err
+				}
+				nextRef := reusePooledImage(refinementImage, int32(WOI), int32(HOI))
+				if nextRef == nil {
+					return nil, errors.New("failed to create image")
+				}
+				refinementImage = nextRef
 				grrd.GRW = WOI
 				grrd.GRH = HOI
 				grrd.GRREFERENCE = IBOI
@@ -330,11 +342,10 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 				subStream.reset(stream.GetPointer()[:uffrsize], stream.GetKey(), stream.littleEndian)
 				arithDecoder.reset(&subStream)
 				var err error
-				IBI, err = grrd.decodeInto(&arithDecoder, grContexts, refinementImage)
+				IBI, err = grrd.decodeIntoClean(&arithDecoder, grContexts, refinementImage)
 				if err != nil {
 					return nil, err
 				}
-				refinementImage = IBI
 				stream.AddOffset(uint32(uffrsize))
 			}
 			if IBI != nil {
@@ -455,6 +466,7 @@ func (t *TRDProc) decodeArithInto(arithDecoder *ArithDecoder, grContexts []Arith
 	FIRSTS := int64(0)
 	NINSTANCES := uint32(0)
 	var refinementImage *Image
+	defer func() { releasePooledImage(refinementImage) }()
 	grrd := GRRDProc{
 		GRTEMPLATE: t.SBRTEMPLATE,
 		TPGRON:     false,
@@ -559,16 +571,26 @@ func (t *TRDProc) decodeArithInto(arithDecoder *ArithDecoder, grContexts []Arith
 					refDX, okDX := checkTRDReferenceDimension(rdwi, 1, rdxi)
 					refDY, okDY := checkTRDReferenceDimension(rdhi, 1, rdyi)
 					if okW && okH && okDX && okDY {
+						if WOI > JBig2MaxImageSize || HOI > JBig2MaxImageSize {
+							return nil, errors.New("image size too large")
+						}
+						if _, err := t.budget.checkImage(int32(WOI), int32(HOI), false); err != nil {
+							return nil, err
+						}
+						nextRef := reusePooledImage(refinementImage, int32(WOI), int32(HOI))
+						if nextRef == nil {
+							return nil, errors.New("failed to create image")
+						}
+						refinementImage = nextRef
 						grrd.GRW = WOI
 						grrd.GRH = HOI
 						grrd.GRREFERENCE = IBOI
 						grrd.GRREFERENCEDX = refDX
 						grrd.GRREFERENCEDY = refDY
-						IBI, err = grrd.decodeInto(arithDecoder, grContexts, refinementImage)
+						IBI, err = grrd.decodeIntoClean(arithDecoder, grContexts, refinementImage)
 						if err != nil {
 							return nil, err
 						}
-						refinementImage = IBI
 					}
 				}
 			}

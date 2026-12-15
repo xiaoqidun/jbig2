@@ -115,6 +115,27 @@ func (g *GRDProc) StartDecodeMMR(image **Image, stream *BitStream) JBig2SegmentS
 	return JBig2SegmentParseComplete
 }
 
+// decodeMMRClean 将MMR通用区域直接解码到已清零且尺寸匹配的目标位图
+// 入参: image 已清零的目标位图, stream 位流
+// 返回: JBig2SegmentState 状态
+func (g *GRDProc) decodeMMRClean(image *Image, stream *BitStream) JBig2SegmentState {
+	g.err = nil
+	if err := checkContext(g.ctx); err != nil {
+		g.err = err
+		return JBig2SegmentError
+	}
+	if image == nil || g.GBW > JBig2MaxImageSize || g.GBH > JBig2MaxImageSize ||
+		image.Width() != int32(g.GBW) || image.Height() != int32(g.GBH) {
+		return JBig2SegmentError
+	}
+	if err := decodeG4Context(g.ctx, stream, image, false); err != nil {
+		g.err = err
+		return JBig2SegmentError
+	}
+	g.replaceRect = Rect{0, 0, image.Width(), image.Height()}
+	return JBig2SegmentParseComplete
+}
+
 // ContinueDecode 从当前行继续通用区域解码
 // 入参: state 解码状态
 // 返回: JBig2SegmentState 状态
@@ -161,7 +182,8 @@ func (g *GRDProc) decodeArithClean(decoder *ArithDecoder, contexts []ArithCtx, i
 		g.err = err
 		return nil, err
 	}
-	if img == nil || g.GBW > JBig2MaxImageSize || g.GBH > JBig2MaxImageSize {
+	if img == nil || g.GBW > JBig2MaxImageSize || g.GBH > JBig2MaxImageSize ||
+		img.Width() != int32(g.GBW) || img.Height() != int32(g.GBH) {
 		return nil, errors.New("decoding error")
 	}
 	g.decodeType = 1

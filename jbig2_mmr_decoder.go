@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"math/bits"
 	"sync"
 )
 
@@ -49,7 +50,19 @@ const (
 	mmrLenMask           = 0x1f
 	mmrValMask           = 0xffff
 	mmrL2Capacity        = 512
-	mmrMaxPooledOffsets  = 65536
+	mmrPoolMinShift      = 10
+	mmrPoolMaxShift      = 16
+	mmrPoolBuckets       = mmrPoolMaxShift - mmrPoolMinShift + 1
+	mmrMaxPooledOffsets  = 1 << mmrPoolMaxShift
+)
+
+// MMR模式码、黑白游程码及其零指针查找表和偏移切片池
+var (
+	whiteTable         mmrFlatTable
+	blackTable         mmrFlatTable
+	modeTable          mmrFlatTable
+	mmrOffsetsPools    [mmrPoolBuckets]sync.Pool
+	errInsufficientMMR = errors.New("insufficient mmr data")
 )
 
 // mmrFlatTable 零指针扁平两级MMR查找表
@@ -70,15 +83,6 @@ type MMRDecompressor struct {
 	bitBuf  uint64
 	bitCnt  uint8
 }
-
-// MMR模式码、黑白游程码及其零指针查找表和偏移切片池
-var (
-	whiteTable         mmrFlatTable
-	blackTable         mmrFlatTable
-	modeTable          mmrFlatTable
-	mmrOffsetsPool     sync.Pool
-	errInsufficientMMR = errors.New("insufficient mmr data")
-)
 
 // init 构建MMR模式及黑白游程的零指针扁平查找表
 func init() {
@@ -185,27 +189,51 @@ func createFlatTable(codes [][3]int) mmrFlatTable {
 	return table
 }
 
-// acquireMMROffsets 从对象池获取指定长度的MMR行转换偏移切片
+// mmrOffsetsBucket 计算MMR行转换偏移切片对应的对象池分桶索引与2的幂次容量
+// 入参: size 所需元素个数
+// 返回: int 桶索引，超限时返回-1, int 桶容量
+func mmrOffsetsBucket(size int) (int, int) {
+	if size <= 1<<mmrPoolMinShift {
+		return 0, 1 << mmrPoolMinShift
+	}
+	if size > mmrMaxPooledOffsets {
+		return -1, 0
+	}
+	shift := bits.Len(uint(size - 1))
+	return shift - mmrPoolMinShift, 1 << shift
+}
+
+// acquireMMROffsets 从分桶对象池获取指定长度的MMR行转换偏移切片
 // 入参: size 所需元素个数
 // 返回: []int32 偏移切片, *[]int32 归还凭证
 func acquireMMROffsets(size int) ([]int32, *[]int32) {
-	if v := mmrOffsetsPool.Get(); v != nil {
-		p := v.(*[]int32)
-		if cap(*p) >= size {
-			return (*p)[:size], p
+	bucket, capSize := mmrOffsetsBucket(size)
+	if bucket >= 0 {
+		if v := mmrOffsetsPools[bucket].Get(); v != nil {
+			p := v.(*[]int32)
+			if cap(*p) >= size {
+				return (*p)[:size], p
+			}
 		}
-		mmrOffsetsPool.Put(p)
+		buf := make([]int32, size, capSize)
+		return buf, &buf
 	}
 	buf := make([]int32, size)
-	return buf, &buf
+	return buf, nil
 }
 
-// releaseMMROffsets 将MMR行转换偏移切片归还对象池
+// releaseMMROffsets 将MMR行转换偏移切片归还至对应的分桶对象池
 // 入参: p 归还凭证
 func releaseMMROffsets(p *[]int32) {
-	if p != nil && cap(*p) <= mmrMaxPooledOffsets {
-		mmrOffsetsPool.Put(p)
+	if p == nil {
+		return
 	}
+	c := cap(*p)
+	if c < 1<<mmrPoolMinShift || c > mmrMaxPooledOffsets || c&(c-1) != 0 {
+		return
+	}
+	bucket := bits.TrailingZeros(uint(c)) - mmrPoolMinShift
+	mmrOffsetsPools[bucket].Put(p)
 }
 
 // NewMMRDecompressor 创建MMR解码器
@@ -324,6 +352,29 @@ func (m *MMRDecompressor) UncompressInto(img *Image) error {
 		return errors.New("invalid mmr target image")
 	}
 	return m.uncompressInto(img, true)
+}
+
+// uncompressPooled 从分桶对象池获取短命位图并按MMR游程解码
+// 返回: *Image 池化图像，需由调用方归还, error 错误信息
+func (m *MMRDecompressor) uncompressPooled() (*Image, error) {
+	if err := checkContext(m.ctx); err != nil {
+		return nil, err
+	}
+	if m.width <= 0 || m.height <= 0 {
+		return nil, errors.New("failed to create image")
+	}
+	if _, err := m.budget.checkImage(int32(m.width), int32(m.height), false); err != nil {
+		return nil, err
+	}
+	img := acquirePooledImage(int32(m.width), int32(m.height))
+	if img == nil {
+		return nil, errors.New("failed to create image")
+	}
+	if err := m.uncompressInto(img, false); err != nil {
+		releasePooledImage(img)
+		return nil, err
+	}
+	return img, nil
 }
 
 // uncompressInto 执行MMR逐行解码并写入目标位图

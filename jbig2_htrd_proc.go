@@ -61,6 +61,13 @@ func NewHTRDProc() *HTRDProc {
 // 入参: arithDecoder 算术解码器, gbContexts 上下文
 // 返回: *Image 图像, error 错误信息
 func (h *HTRDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts []ArithCtx) (*Image, error) {
+	return h.decodeArithInto(arithDecoder, gbContexts, nil)
+}
+
+// decodeArithInto 使用算术编码将半色调区域解码到指定图像
+// 入参: arithDecoder 算术解码器, gbContexts 上下文, dst 目标图像，为nil时新建
+// 返回: *Image 图像, error 错误信息
+func (h *HTRDProc) decodeArithInto(arithDecoder *ArithDecoder, gbContexts []ArithCtx, dst *Image) (*Image, error) {
 	if err := checkContext(h.ctx); err != nil {
 		return nil, err
 	}
@@ -73,10 +80,11 @@ func (h *HTRDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts []ArithCtx
 		if _, err := h.budget.checkImage(int32(h.HGW), int32(h.HGH), false); err != nil {
 			return nil, err
 		}
-		hSkip = NewImage(int32(h.HGW), int32(h.HGH))
+		hSkip = acquirePooledImage(int32(h.HGW), int32(h.HGH))
 		if hSkip == nil {
 			return nil, errors.New("failed to create skip image")
 		}
+		defer releasePooledImage(hSkip)
 		hbw, hbh := int64(h.HBW), int64(h.HBH)
 		hpw, hph := int64(h.HPW), int64(h.HPH)
 		hrx, hry := int64(h.HRX), int64(h.HRY)
@@ -127,87 +135,98 @@ func (h *HTRDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts []ArithCtx
 	}
 	gsbpp := int(hbpp)
 	gsplanes := make([]*Image, gsbpp)
+	defer func() {
+		for _, p := range gsplanes {
+			releasePooledImage(p)
+		}
+	}()
 	for i := gsbpp - 1; i >= 0; i-- {
 		if err := checkContext(h.ctx); err != nil {
 			return nil, err
 		}
-		var pImage *Image
-		state := &ProgressiveArithDecodeState{
-			Image:        &pImage,
-			ArithDecoder: arithDecoder,
-			GbContexts:   gbContexts,
+		if h.HGW > JBig2MaxImageSize || h.HGH > JBig2MaxImageSize {
+			return nil, errors.New("arith decoding failure")
 		}
-		status := grd.StartDecodeArith(state)
-		if status == JBig2SegmentError {
+		if _, err := h.budget.checkImage(int32(h.HGW), int32(h.HGH), false); err != nil {
+			return nil, err
+		}
+		pImage := acquirePooledImage(int32(h.HGW), int32(h.HGH))
+		if pImage == nil {
+			return nil, errors.New("failed to decode plane")
+		}
+		gsplanes[i] = pImage
+		if _, err := grd.decodeArithClean(arithDecoder, gbContexts, pImage); err != nil {
 			if grd.err != nil {
 				return nil, grd.err
 			}
 			return nil, errors.New("arith decoding failure")
 		}
-		if pImage == nil {
-			return nil, errors.New("failed to decode plane")
-		}
-		gsplanes[i] = pImage
 		if i < gsbpp-1 {
 			gsplanes[i].ComposeFrom(0, 0, gsplanes[i+1], ComposeXor)
 		}
 	}
-	return h.decodeImage(gsplanes)
+	return h.decodeImageInto(gsplanes, dst)
 }
 
 // DecodeMMR 使用MMR解码半色调区域
 // 入参: stream 位流
 // 返回: *Image 半色调区域图像, error 错误信息
 func (h *HTRDProc) DecodeMMR(stream *BitStream) (*Image, error) {
+	return h.decodeMMRInto(stream, nil)
+}
+
+// decodeMMRInto 使用MMR将半色调区域解码到指定图像
+// 入参: stream 位流, dst 目标图像，为nil时新建
+// 返回: *Image 半色调区域图像, error 错误信息
+func (h *HTRDProc) decodeMMRInto(stream *BitStream, dst *Image) (*Image, error) {
 	if err := checkContext(h.ctx); err != nil {
 		return nil, err
 	}
 	hbpp := max(ceilLog2(h.HNUMPATS), 1)
 	gsbpp := int(hbpp)
 	gsplanes := make([]*Image, gsbpp)
-	j := gsbpp - 1
-	decoder := NewMMRDecompressor(int(h.HGW), int(h.HGH), stream)
-	decoder.ctx = h.ctx
-	decoder.budget = h.budget
-	pImage, err := decoder.Uncompress()
-	if err != nil {
-		return nil, err
-	}
-	gsplanes[j] = pImage
-	for j > 0 {
+	defer func() {
+		for _, p := range gsplanes {
+			releasePooledImage(p)
+		}
+	}()
+	for j := gsbpp - 1; j >= 0; j-- {
 		if err := checkContext(h.ctx); err != nil {
 			return nil, err
 		}
-		j--
-		decoder = NewMMRDecompressor(int(h.HGW), int(h.HGH), stream)
+		decoder := NewMMRDecompressor(int(h.HGW), int(h.HGH), stream)
 		decoder.ctx = h.ctx
 		decoder.budget = h.budget
-		pImg, err := decoder.Uncompress()
+		pImg, err := decoder.uncompressPooled()
 		if err != nil {
 			return nil, err
 		}
 		gsplanes[j] = pImg
-		gsplanes[j].ComposeFrom(0, 0, gsplanes[j+1], ComposeXor)
+		if j < gsbpp-1 {
+			gsplanes[j].ComposeFrom(0, 0, gsplanes[j+1], ComposeXor)
+		}
 	}
-	return h.decodeImage(gsplanes)
+	return h.decodeImageInto(gsplanes, dst)
 }
 
-// decodeImage 根据索引位平面在半色调网格上放置字典模式
-// 入参: gsplanes 从低位到高位排列的模式索引位平面
+// decodeImageInto 根据索引位平面在半色调网格上将字典模式合成到目标图像
+// 入参: gsplanes 从低位到高位排列的模式索引位平面, htReg 目标图像，为nil时新建
 // 返回: *Image 图像, error 错误信息
-func (h *HTRDProc) decodeImage(gsplanes []*Image) (*Image, error) {
+func (h *HTRDProc) decodeImageInto(gsplanes []*Image, htReg *Image) (*Image, error) {
 	if err := checkContext(h.ctx); err != nil {
 		return nil, err
 	}
-	if _, err := h.budget.checkImage(int32(h.HBW), int32(h.HBH), false); err != nil {
-		return nil, err
-	}
-	htReg := NewImage(int32(h.HBW), int32(h.HBH))
 	if htReg == nil {
-		return nil, errors.New("failed to create target image")
-	}
-	if h.HDEFPIXEL {
-		htReg.Fill(true)
+		if _, err := h.budget.checkImage(int32(h.HBW), int32(h.HBH), false); err != nil {
+			return nil, err
+		}
+		htReg = NewImage(int32(h.HBW), int32(h.HBH))
+		if htReg == nil {
+			return nil, errors.New("failed to create target image")
+		}
+		if h.HDEFPIXEL {
+			htReg.Fill(true)
+		}
 	}
 	patCount := min(h.HNUMPATS, uint32(len(h.HPATS)))
 	if patCount == 0 || h.HGW == 0 || h.HGH == 0 {

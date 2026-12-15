@@ -80,14 +80,15 @@ func (p *PDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts []ArithCtx)
 		grd.GBAT[6] = -2
 		grd.GBAT[7] = -2
 	}
-	var bhdc *Image
-	state := &ProgressiveArithDecodeState{
-		Image:        &bhdc,
-		ArithDecoder: arithDecoder,
-		GbContexts:   gbContexts,
+	if _, err := p.budget.checkImage(int32(grd.GBW), int32(grd.GBH), false); err != nil {
+		return nil, err
 	}
-	status := grd.StartDecodeArith(state)
-	if status == JBig2SegmentError || bhdc == nil {
+	bhdc := acquirePooledImage(int32(grd.GBW), int32(grd.GBH))
+	if bhdc == nil {
+		return nil, errors.New("arith decoding failure")
+	}
+	defer releasePooledImage(bhdc)
+	if _, err := grd.decodeArithClean(arithDecoder, gbContexts, bhdc); err != nil {
 		if grd.err != nil {
 			return nil, grd.err
 		}
@@ -121,9 +122,15 @@ func (p *PDDProc) DecodeMMR(stream *BitStream) (*PatternDict, error) {
 	if grd == nil {
 		return nil, errors.New("failed to create grdproc")
 	}
-	var bhdc *Image
-	status := grd.StartDecodeMMR(&bhdc, stream)
-	if status == JBig2SegmentError || bhdc == nil {
+	if _, err := p.budget.checkImage(int32(grd.GBW), int32(grd.GBH), false); err != nil {
+		return nil, err
+	}
+	bhdc := acquirePooledImage(int32(grd.GBW), int32(grd.GBH))
+	if bhdc == nil {
+		return nil, errors.New("mmr decoding failure")
+	}
+	defer releasePooledImage(bhdc)
+	if grd.decodeMMRClean(bhdc, stream) == JBig2SegmentError {
 		if grd.err != nil {
 			return nil, grd.err
 		}
