@@ -17,6 +17,7 @@ package jbig2
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"image"
 )
 
@@ -48,9 +49,12 @@ func prepareEncodedPage(ctx context.Context, src image.Image, opts *Options, num
 	if options.MaxPageBytes <= overhead {
 		return nil, ErrLimitExceeded
 	}
-	img, err := packEncodeImage(ctx, src, options.MaxPixels)
+	img, owned, err := packEncodeImage(ctx, src, options.MaxPixels)
 	if err != nil {
 		return nil, err
+	}
+	if owned {
+		defer releasePooledImage(img)
 	}
 	data, err := encodeGenericRegion(ctx, img, int(options.MaxPageBytes-overhead))
 	if err != nil {
@@ -74,11 +78,17 @@ func encodeGenericRegion(ctx context.Context, img *Image, limit int) ([]byte, er
 	}
 	contexts, pooled := acquireArithCtx(1 << 16)
 	defer releaseArithCtx(pooled)
-	encoder := newArithEncoder(limit)
+	ctxArr := (*[65536]ArithCtx)(contexts)
+	rawBytes := int64(img.stride) * int64(img.height)
+	initialCap := int(min(int64(limit), max(int64(256), min(rawBytes>>4, int64(1<<20)))))
+	encoder := newArithEncoderWithCap(limit, initialCap)
+	a, c, ct := encoder.a, encoder.c, encoder.ct
 	var ltp uint8
 	for y := int32(0); y < img.height; y++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
 		row := img.row(y)
 		previous := img.row(y - 1)
@@ -86,7 +96,16 @@ func encodeGenericRegion(ctx context.Context, img *Image, limit int) ([]byte, er
 		if equalGenericRows(row, previous, img.width) {
 			predicted = 1
 		}
-		encoder.encode(&contexts[0x9b25], predicted^ltp)
+		ltpBit := predicted ^ ltp
+		ltpCx := &ctxArr[0x9b25]
+		ltpState := ltpCx.state
+		ltpQe := arithQe[ltpState]
+		a -= ltpQe
+		if ltpBit == ltpState&1 && a >= defaultAValue {
+			c += ltpQe
+		} else {
+			a, c, ct = encoder.encodeSlowReg(ltpCx, ltpBit, a, c, ct)
+		}
 		ltp = predicted
 		if encoder.err != nil {
 			return nil, encoder.err
@@ -107,28 +126,160 @@ func encodeGenericRegion(ctx context.Context, img *Image, limit int) ([]byte, er
 		if previous == nil || older == nil {
 			interiorEnd = 0
 		}
+		interiorBytes := int(interiorEnd >> 3)
 		x := int32(0)
-		for ; x < interiorEnd; x += 8 {
-			index := x >> 3
-			pixels := row[index]
-			previousWindow := (uint16(previous[index])<<8 | uint16(previous[index+1])) << 4
-			olderWindow := (uint16(older[index])<<8 | uint16(older[index+1])) << 3
-			for range 8 {
-				bit := pixels >> 7
-				cx := &contexts[context]
-				if !encoder.encodeFast(cx, bit) {
-					encoder.encodeSlow(cx, bit)
+		if interiorBytes > 0 {
+			r0 := row[:interiorBytes]
+			r1 := previous[:interiorBytes+1]
+			r2 := older[:interiorBytes+1]
+			_ = r0[interiorBytes-1]
+			_ = r1[interiorBytes]
+			_ = r2[interiorBytes]
+			idx := 0
+			if interiorBytes >= 8 {
+				cur1 := binary.BigEndian.Uint64(r1)
+				cur2 := binary.BigEndian.Uint64(r2)
+				for idx+8 <= interiorBytes {
+					w0 := binary.BigEndian.Uint64(r0[idx:])
+					var nextW1, nextW2, w1, w2 uint64
+					if idx+16 <= interiorBytes {
+						nextW1 = binary.BigEndian.Uint64(r1[idx+8:])
+						nextW2 = binary.BigEndian.Uint64(r2[idx+8:])
+						w1 = (cur1 << 4) | (nextW1 >> 60)
+						w2 = (cur2 << 3) | (nextW2 >> 61)
+					} else {
+						w1 = (cur1 << 4) | uint64(r1[idx+8]>>4)
+						w2 = (cur2 << 3) | uint64(r2[idx+8]>>5)
+					}
+					cur1 = nextW1
+					cur2 = nextW2
+					if uint64(context)|(w0|w1|w2) == 0 {
+						if state0 := ctxArr[0].state; state0&1 == 0 {
+							if delta := arithQe[state0] << 6; a >= defaultAValue+delta {
+								a -= delta
+								c += delta
+								idx += 8
+								continue
+							}
+						}
+					} else if context == 0xffff && (w0&w1&w2) == ^uint64(0) {
+						if state1 := ctxArr[0xffff].state; state1&1 != 0 {
+							if delta := arithQe[state1] << 6; a >= defaultAValue+delta {
+								a -= delta
+								c += delta
+								idx += 8
+								continue
+							}
+						}
+					}
+					for range 8 {
+						if uint64(context)|((w0|w1|w2)>>56) == 0 {
+							if state0 := ctxArr[0].state; state0&1 == 0 {
+								if delta := arithQe[state0] << 3; a >= defaultAValue+delta {
+									a -= delta
+									c += delta
+									w0 <<= 8
+									w1 <<= 8
+									w2 <<= 8
+									continue
+								}
+							}
+						} else if context == 0xffff && (w0&w1&w2)>>56 == 0xff {
+							if state1 := ctxArr[0xffff].state; state1&1 != 0 {
+								if delta := arithQe[state1] << 3; a >= defaultAValue+delta {
+									a -= delta
+									c += delta
+									w0 <<= 8
+									w1 <<= 8
+									w2 <<= 8
+									continue
+								}
+							}
+						}
+						for range 8 {
+							bit := uint8(w0 >> 63)
+							cx := &ctxArr[uint16(context)]
+							st := cx.state
+							qe := arithQe[st]
+							nextCtx := (context<<1)&0xf7ee | uint32(bit) | uint32(w1>>63)<<4 | uint32(w2>>63)<<11
+							w0 <<= 1
+							w1 <<= 1
+							w2 <<= 1
+							a -= qe
+							if a>>15 > uint32(bit^(st&1)) {
+								c += qe
+							} else {
+								a, c, ct = encoder.encodeSlowReg(cx, bit, a, c, ct)
+							}
+							context = nextCtx
+						}
+					}
+					idx += 8
 				}
-				context = (context<<1)&0xf7ee | uint32(bit) |
-					uint32(previousWindow>>15)<<4 | uint32(olderWindow>>15)<<11
-				pixels <<= 1
-				previousWindow <<= 1
-				olderWindow <<= 1
 			}
+			if idx < interiorBytes {
+				b1 := r1[idx]
+				b2 := r2[idx]
+				for idx < interiorBytes {
+					pixels := r0[idx]
+					nb1 := r1[idx+1]
+					nb2 := r2[idx+1]
+					window1 := (uint16(b1)<<8 | uint16(nb1)) << 4
+					window2 := (uint16(b2)<<8 | uint16(nb2)) << 3
+					b1 = nb1
+					b2 = nb2
+					if context|uint32(pixels)|uint32((window1|window2)&0xff00) == 0 {
+						if state0 := ctxArr[0].state; state0&1 == 0 {
+							if delta := arithQe[state0] << 3; a >= defaultAValue+delta {
+								a -= delta
+								c += delta
+								idx++
+								continue
+							}
+						}
+					} else if context == 0xffff && pixels == 0xff && (window1&window2)&0xff00 == 0xff00 {
+						if state1 := ctxArr[0xffff].state; state1&1 != 0 {
+							if delta := arithQe[state1] << 3; a >= defaultAValue+delta {
+								a -= delta
+								c += delta
+								idx++
+								continue
+							}
+						}
+					}
+					for range 8 {
+						bit := pixels >> 7
+						cx := &ctxArr[uint16(context)]
+						st := cx.state
+						qe := arithQe[st]
+						nextCtx := (context<<1)&0xf7ee | uint32(bit) | uint32(window1>>15)<<4 | uint32(window2>>15)<<11
+						pixels <<= 1
+						window1 <<= 1
+						window2 <<= 1
+						a -= qe
+						if a>>15 > uint32(bit^(st&1)) {
+							c += qe
+						} else {
+							a, c, ct = encoder.encodeSlowReg(cx, bit, a, c, ct)
+						}
+						context = nextCtx
+					}
+					idx++
+				}
+			}
+			x = interiorEnd
 		}
 		for ; x < img.width; x++ {
 			bit := getPixelFromRowUnchecked(row, x)
-			encoder.encode(&contexts[context], uint8(bit))
+			cx := &ctxArr[uint16(context)]
+			st := cx.state
+			qe := arithQe[st]
+			a -= qe
+			if a>>15 > (bit ^ uint32(st&1)) {
+				c += qe
+			} else {
+				a, c, ct = encoder.encodeSlowReg(cx, uint8(bit), a, c, ct)
+			}
 			context = (context<<1)&0xf7ee | bit |
 				getPixelFromRow(previous, x+4, img.width)<<4 | getPixelFromRow(older, x+3, img.width)<<11
 		}
@@ -136,6 +287,9 @@ func encodeGenericRegion(ctx context.Context, img *Image, limit int) ([]byte, er
 			return nil, encoder.err
 		}
 	}
+	encoder.a = a
+	encoder.c = c
+	encoder.ct = ct
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

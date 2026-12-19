@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"runtime"
+	"sync"
 )
 
 var (
@@ -57,6 +59,19 @@ type Encoder struct {
 	started       bool
 	closed        bool
 	err           error
+}
+
+// encodePageJob 并发页编码任务
+type encodePageJob struct {
+	pageNumber uint32
+	src        image.Image
+	done       chan encodePageResult
+}
+
+// encodePageResult 并发页编码结果
+type encodePageResult struct {
+	page *encodedPage
+	err  error
 }
 
 // NewEncoder 创建编码器
@@ -129,10 +144,113 @@ func (e *Encoder) EncodeAllContext(ctx context.Context, images []image.Image, op
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	for _, img := range images {
-		if err := e.EncodeContext(ctx, img, opts); err != nil {
+	if len(images) == 0 {
+		return nil
+	}
+	workers := min(len(images), runtime.GOMAXPROCS(0))
+	if workers <= 1 {
+		for _, img := range images {
+			if err := e.EncodeContext(ctx, img, opts); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	maxByPage := uint64(^uint32(0)) - uint64(e.pageIndex)
+	var maxBySeg uint64
+	if e.segmentNumber <= uint64(^uint32(0)) {
+		maxBySeg = (uint64(^uint32(0)) - e.segmentNumber) / 3
+	}
+	limitCount := min(maxByPage, maxBySeg)
+	if limitCount == 0 {
+		return ErrLimitExceeded
+	}
+	validCount := len(images)
+	if uint64(validCount) > limitCount {
+		validCount = int(limitCount)
+	}
+	workers = min(workers, validCount)
+	if workers <= 1 {
+		for _, img := range images {
+			if err := e.EncodeContext(ctx, img, opts); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	optVal := normalizeEncodeOptions(opts)
+	workCtx, cancel := context.WithCancel(ctx)
+	jobs := make(chan encodePageJob, workers)
+	slots := make([]chan encodePageResult, workers)
+	for i := range slots {
+		slots[i] = make(chan encodePageResult, 1)
+	}
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for job := range jobs {
+				page, err := prepareEncodedPage(workCtx, job.src, &optVal, job.pageNumber, true)
+				job.done <- encodePageResult{page: page, err: err}
+			}
+		}()
+	}
+	basePage := e.pageIndex
+	nextSubmit := 0
+	for ; nextSubmit < workers; nextSubmit++ {
+		jobs <- encodePageJob{
+			pageNumber: basePage + uint32(nextSubmit) + 1,
+			src:        images[nextSubmit],
+			done:       slots[nextSubmit],
+		}
+	}
+	var retErr error
+	for nextWrite := 0; nextWrite < validCount; nextWrite++ {
+		slot := slots[nextWrite%workers]
+		res := <-slot
+		pageNumber := basePage + uint32(nextWrite) + 1
+		if res.err != nil {
+			retErr = fmt.Errorf("page %d: %w", pageNumber, res.err)
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			retErr = err
+			break
+		}
+		if nextSubmit < validCount {
+			jobs <- encodePageJob{
+				pageNumber: basePage + uint32(nextSubmit) + 1,
+				src:        images[nextSubmit],
+				done:       slot,
+			}
+			nextSubmit++
+		}
+		if !e.started {
+			if err := e.writeFileHeader(ctx); err != nil {
+				retErr = err
+				break
+			}
+			e.started = true
+		}
+		if err := e.writePage(ctx, res.page, pageNumber, true); err != nil {
+			retErr = err
+			break
+		}
+		e.pageIndex = pageNumber
+		e.segmentNumber += 3
+	}
+	cancel()
+	close(jobs)
+	wg.Wait()
+	if retErr != nil {
+		return retErr
+	}
+	if validCount < len(images) {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
+		return ErrLimitExceeded
 	}
 	return nil
 }

@@ -71,36 +71,40 @@ func encodeImageBounds(src image.Image, maxPixels uint64) (image.Rectangle, erro
 // packEncodeImage 获取只读二值位图
 // 打包图像借用原数据，其他图像验证全部像素后转换，不修改输入
 // 入参: ctx 取消上下文, src 图像, maxPixels 像素上限
-// 返回: *Image 位图, error 错误信息
-func packEncodeImage(ctx context.Context, src image.Image, maxPixels uint64) (*Image, error) {
+// 返回: *Image 位图, bool 是否为内部池化分配, error 错误信息
+func packEncodeImage(ctx context.Context, src image.Image, maxPixels uint64) (*Image, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	bounds, err := encodeImageBounds(src, maxPixels)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	w, h := bounds.Dx(), bounds.Dy()
 	if packed, ok := src.(*Image); ok {
 		if packed.stride < (packed.width+7)/8 || int64(packed.stride)*int64(packed.height) > int64(len(packed.data)) {
-			return nil, ErrInvalidImage
+			return nil, false, ErrInvalidImage
 		}
-		return packed, nil
+		return packed, false, nil
 	}
-	img := NewImage(int32(w), int32(h))
+	img := acquirePooledImage(int32(w), int32(h))
 	if img == nil {
-		return nil, ErrInvalidImage
+		return nil, false, ErrInvalidImage
 	}
 	if gray, ok := src.(*image.Gray); ok {
 		if !validPixelBuffer(len(gray.Pix), gray.Stride, w, h) {
-			return nil, ErrInvalidImage
+			releasePooledImage(img)
+			return nil, false, ErrInvalidImage
 		}
 		for y := 0; y < h; y++ {
-			if err := ctx.Err(); err != nil {
-				return nil, err
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					releasePooledImage(img)
+					return nil, false, err
+				}
 			}
 			row := img.row(int32(y))
 			pixels := gray.Pix[y*gray.Stride : y*gray.Stride+w]
@@ -118,49 +122,69 @@ func packEncodeImage(ctx context.Context, src image.Image, maxPixels uint64) (*I
 					setPixelInRow(row, int32(x))
 				case 255:
 				default:
-					return nil, fmt.Errorf("%w at (%d, %d)", ErrNonBinaryImage, bounds.Min.X+x, bounds.Min.Y+y)
+					releasePooledImage(img)
+					return nil, false, fmt.Errorf("%w at (%d, %d)", ErrNonBinaryImage, bounds.Min.X+x, bounds.Min.Y+y)
 				}
 			}
 		}
-		return img, ctx.Err()
+		if err := ctx.Err(); err != nil {
+			releasePooledImage(img)
+			return nil, false, err
+		}
+		return img, true, nil
 	}
+	var out *Image
 	switch src := src.(type) {
 	case *image.Gray16:
-		return packWidePixels(ctx, img, src.Pix, src.Stride, bounds, 2)
+		out, err = packWidePixels(ctx, img, src.Pix, src.Stride, bounds, 2)
 	case *image.RGBA64:
-		return packWidePixels(ctx, img, src.Pix, src.Stride, bounds, 8)
+		out, err = packWidePixels(ctx, img, src.Pix, src.Stride, bounds, 8)
 	case *image.NRGBA64:
-		return packWidePixels(ctx, img, src.Pix, src.Stride, bounds, 8)
+		out, err = packWidePixels(ctx, img, src.Pix, src.Stride, bounds, 8)
 	case *image.RGBA:
-		return packRGBAPixels(ctx, img, src.Pix, src.Stride, bounds)
+		out, err = packRGBAPixels(ctx, img, src.Pix, src.Stride, bounds)
 	case *image.NRGBA:
-		return packRGBAPixels(ctx, img, src.Pix, src.Stride, bounds)
+		out, err = packRGBAPixels(ctx, img, src.Pix, src.Stride, bounds)
 	case *image.Paletted:
-		return packPalettedPixels(ctx, img, src)
-	}
-	native, _ := src.(image.RGBA64Image)
-	for y := 0; y < h; y++ {
+		out, err = packPalettedPixels(ctx, img, src)
+	default:
+		native, _ := src.(image.RGBA64Image)
+		for y := 0; y < h; y++ {
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					releasePooledImage(img)
+					return nil, false, err
+				}
+			}
+			row := img.row(int32(y))
+			for x := 0; x < w; x++ {
+				var r, g, b, a uint32
+				if native != nil {
+					pixel := native.RGBA64At(bounds.Min.X+x, bounds.Min.Y+y)
+					r, g, b, a = uint32(pixel.R), uint32(pixel.G), uint32(pixel.B), uint32(pixel.A)
+				} else {
+					r, g, b, a = src.At(bounds.Min.X+x, bounds.Min.Y+y).RGBA()
+				}
+				if a != 0xffff || r != g || r != b || r != 0 && r != 0xffff {
+					releasePooledImage(img)
+					return nil, false, fmt.Errorf("%w at (%d, %d)", ErrNonBinaryImage, bounds.Min.X+x, bounds.Min.Y+y)
+				}
+				if r == 0 {
+					setPixelInRow(row, int32(x))
+				}
+			}
+		}
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			releasePooledImage(img)
+			return nil, false, err
 		}
-		row := img.row(int32(y))
-		for x := 0; x < w; x++ {
-			var r, g, b, a uint32
-			if native != nil {
-				pixel := native.RGBA64At(bounds.Min.X+x, bounds.Min.Y+y)
-				r, g, b, a = uint32(pixel.R), uint32(pixel.G), uint32(pixel.B), uint32(pixel.A)
-			} else {
-				r, g, b, a = src.At(bounds.Min.X+x, bounds.Min.Y+y).RGBA()
-			}
-			if a != 0xffff || r != g || r != b || r != 0 && r != 0xffff {
-				return nil, fmt.Errorf("%w at (%d, %d)", ErrNonBinaryImage, bounds.Min.X+x, bounds.Min.Y+y)
-			}
-			if r == 0 {
-				setPixelInRow(row, int32(x))
-			}
-		}
+		return img, true, nil
 	}
-	return img, ctx.Err()
+	if err != nil {
+		releasePooledImage(img)
+		return nil, false, err
+	}
+	return out, true, nil
 }
 
 // validPixelBuffer 检查像素缓冲是否容纳全部有效行
@@ -264,29 +288,88 @@ func packPalettedPixels(ctx context.Context, dst *Image, src *image.Paletted) (*
 		return nil, ErrInvalidImage
 	}
 	var colors [256]byte
+	palLen := min(len(src.Palette), 256)
+	for i := 0; i < palLen; i++ {
+		if src.Palette[i] == nil {
+			continue
+		}
+		r, g, b, a := src.Palette[i].RGBA()
+		if a != 0xffff || r != g || r != b || r != 0 && r != 0xffff {
+			colors[i] = 1
+		} else if r == 0 {
+			colors[i] = 3
+		} else {
+			colors[i] = 2
+		}
+	}
+	fastBinary := palLen >= 2 && colors[0] >= 2 && colors[1] >= 2
+	invertMask := byte(0)
+	if fastBinary && colors[0] == 3 {
+		invertMask = 0xff
+	}
+	sameColor := fastBinary && colors[0] == colors[1]
 	for y := 0; y < h; y++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
 		row := dst.row(int32(y))
-		for x, index := range src.Pix[y*src.Stride : y*src.Stride+w] {
-			value := colors[index]
-			if value == 0 {
-				if int(index) >= len(src.Palette) || src.Palette[index] == nil {
-					return nil, ErrInvalidImage
+		pix := src.Pix[y*src.Stride : y*src.Stride+w]
+		x := 0
+		if fastBinary {
+			if sameColor {
+				for ; x <= w-32; x += 32 {
+					s := pix[x : x+32]
+					if (binary.LittleEndian.Uint64(s[0:8])|binary.LittleEndian.Uint64(s[8:16])|binary.LittleEndian.Uint64(s[16:24])|binary.LittleEndian.Uint64(s[24:32]))&0xfefefefefefefefe != 0 {
+						break
+					}
+					o := row[x>>3 : x>>3+4]
+					o[0] = invertMask
+					o[1] = invertMask
+					o[2] = invertMask
+					o[3] = invertMask
 				}
-				r, g, b, a := src.Palette[index].RGBA()
-				if a != 0xffff || r != g || r != b || r != 0 && r != 0xffff {
-					return nil, fmt.Errorf("%w at (%d, %d)", ErrNonBinaryImage, src.Rect.Min.X+x, src.Rect.Min.Y+y)
+				for ; x <= w-8; x += 8 {
+					if binary.LittleEndian.Uint64(pix[x:])&0xfefefefefefefefe != 0 {
+						break
+					}
+					row[x>>3] = invertMask
 				}
-				value = 1
-				if r == 0 {
-					value = 2
+			} else {
+				for ; x <= w-32; x += 32 {
+					s := pix[x : x+32]
+					v0 := binary.LittleEndian.Uint64(s[0:8])
+					v1 := binary.LittleEndian.Uint64(s[8:16])
+					v2 := binary.LittleEndian.Uint64(s[16:24])
+					v3 := binary.LittleEndian.Uint64(s[24:32])
+					if (v0|v1|v2|v3)&0xfefefefefefefefe != 0 {
+						break
+					}
+					o := row[x>>3 : x>>3+4]
+					o[0] = byte((v0*0x8040201008040201)>>56) ^ invertMask
+					o[1] = byte((v1*0x8040201008040201)>>56) ^ invertMask
+					o[2] = byte((v2*0x8040201008040201)>>56) ^ invertMask
+					o[3] = byte((v3*0x8040201008040201)>>56) ^ invertMask
 				}
-				colors[index] = value
+				for ; x <= w-8; x += 8 {
+					v := binary.LittleEndian.Uint64(pix[x:])
+					if v&0xfefefefefefefefe != 0 {
+						break
+					}
+					row[x>>3] = byte((v*0x8040201008040201)>>56) ^ invertMask
+				}
 			}
-			if value == 2 {
+		}
+		for ; x < w; x++ {
+			switch colors[pix[x]] {
+			case 3:
 				setPixelInRow(row, int32(x))
+			case 2:
+			case 1:
+				return nil, fmt.Errorf("%w at (%d, %d)", ErrNonBinaryImage, src.Rect.Min.X+x, src.Rect.Min.Y+y)
+			default:
+				return nil, ErrInvalidImage
 			}
 		}
 	}
@@ -377,18 +460,76 @@ func binarizeRGBAPixels(dst *Image, pixels []byte, stride int, threshold uint8, 
 	if !validPixelBuffer(len(pixels), stride, w*4, h) {
 		return nil, ErrInvalidImage
 	}
+	if threshold == 0 {
+		return dst, nil
+	}
+	const alphaMask = 0xff000000ff000000
+	limit := (uint64(threshold) << 24) - 32768
+	limit32 := uint32(limit)
+	thresh64 := uint64(threshold)
 	for y := 0; y < h; y++ {
 		row := dst.row(int32(y))
 		src := pixels[y*stride : y*stride+w*4]
-		for x := 0; x < w; x++ {
-			pixel := src[x*4 : x*4+4]
-			r, g, b, a := uint32(pixel[0])*257, uint32(pixel[1])*257, uint32(pixel[2])*257, uint32(pixel[3])
-			if !premultiplied {
-				r, g, b = r*a/255, g*a/255, b*a/255
+		x := 0
+		for ; x <= w-8; x += 8 {
+			s := src[x*4 : x*4+32]
+			q0 := binary.LittleEndian.Uint64(s[0:8])
+			q1 := binary.LittleEndian.Uint64(s[8:16])
+			q2 := binary.LittleEndian.Uint64(s[16:24])
+			q3 := binary.LittleEndian.Uint64(s[24:32])
+			if (q0 & q1 & q2 & q3 & alphaMask) == alphaMask {
+				b0 := (uint64(5035915*uint32(s[0])+9886790*uint32(s[1])+1920047*uint32(s[2])) - limit) >> 63
+				b1 := (uint64(5035915*uint32(s[4])+9886790*uint32(s[5])+1920047*uint32(s[6])) - limit) >> 63
+				b2 := (uint64(5035915*uint32(s[8])+9886790*uint32(s[9])+1920047*uint32(s[10])) - limit) >> 63
+				b3 := (uint64(5035915*uint32(s[12])+9886790*uint32(s[13])+1920047*uint32(s[14])) - limit) >> 63
+				b4 := (uint64(5035915*uint32(s[16])+9886790*uint32(s[17])+1920047*uint32(s[18])) - limit) >> 63
+				b5 := (uint64(5035915*uint32(s[20])+9886790*uint32(s[21])+1920047*uint32(s[22])) - limit) >> 63
+				b6 := (uint64(5035915*uint32(s[24])+9886790*uint32(s[25])+1920047*uint32(s[26])) - limit) >> 63
+				b7 := (uint64(5035915*uint32(s[28])+9886790*uint32(s[29])+1920047*uint32(s[30])) - limit) >> 63
+				row[x>>3] = byte(b0<<7 | b1<<6 | b2<<5 | b3<<4 | b4<<3 | b5<<2 | b6<<1 | b7)
+				continue
 			}
-			if binaryLuminance(r, g, b, a*257) < uint64(threshold) {
-				setPixelInRow(row, int32(x))
+			var out byte
+			for i := 0; i < 8; i++ {
+				p := s[i*4 : i*4+4]
+				a := uint32(p[3])
+				if a == 255 {
+					if 5035915*uint32(p[0])+9886790*uint32(p[1])+1920047*uint32(p[2]) < limit32 {
+						out |= 1 << uint(7-i)
+					}
+				} else if a != 0 {
+					r, g, b := uint32(p[0])*257, uint32(p[1])*257, uint32(p[2])*257
+					if !premultiplied {
+						r, g, b = r*a/255, g*a/255, b*a/255
+					}
+					if binaryLuminance(r, g, b, a*257) < thresh64 {
+						out |= 1 << uint(7-i)
+					}
+				}
 			}
+			row[x>>3] = out
+		}
+		if x < w {
+			tailIdx := x >> 3
+			var out byte
+			for bit := uint(7); x < w; x, bit = x+1, bit-1 {
+				p := src[x*4 : x*4+4]
+				a := uint32(p[3])
+				if a == 255 {
+					if 5035915*uint32(p[0])+9886790*uint32(p[1])+1920047*uint32(p[2]) < limit32 {
+						out |= 1 << bit
+					}
+				} else if a != 0 {
+					r, g, b := uint32(p[0])*257, uint32(p[1])*257, uint32(p[2])*257
+					if !premultiplied {
+						r, g, b = r*a/255, g*a/255, b*a/255
+					}
+					if binaryLuminance(r, g, b, a*257) < thresh64 {
+						out |= 1 << bit
+					}
+				}
+			}
+			row[tailIdx] = out
 		}
 	}
 	return dst, nil
