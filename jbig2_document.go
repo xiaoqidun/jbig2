@@ -48,6 +48,8 @@ type Document struct {
 	groupedLastRef   map[uint32]int
 	symbolRefs       map[*Image]uint32
 	page             *Image
+	pagePooled       bool
+	retainPage       bool
 	colorPage        *image.NRGBA64
 	referenceColors  bool
 	pageInfoList     []*PageInfo
@@ -93,6 +95,91 @@ type Globals struct {
 	hasData      bool
 }
 
+// NewDocument 创建文档对象
+// data为不含文件头的段数据，不进行格式探测或自动解析全局段，完整文件使用NewDecoder
+// 直接引用data和globalData，不复制段数据
+// 入参: data 数据流, globalData 全局数据, randomAccess 是否允许前向段引用, littleEndian 小端序
+// 返回: *Document 文档对象
+func NewDocument(data []byte, globalData []byte, randomAccess bool, littleEndian bool) *Document {
+	stream := NewBitStream(data, 0)
+	stream.SetLittleEndian(littleEndian)
+	doc := &Document{
+		stream:       stream,
+		segmentIndex: make(map[uint32]*Segment),
+		randomAccess: randomAccess,
+	}
+	if len(globalData) > 0 {
+		globalStream := NewBitStream(globalData, 0)
+		globalStream.SetLittleEndian(littleEndian)
+		doc.globalContext = &Document{
+			stream:       globalStream,
+			segmentIndex: make(map[uint32]*Segment),
+		}
+	}
+	return doc
+}
+
+// GetHuffContextSize 获取通用区域算术解码上下文数量
+// 模板0返回65536，模板1返回8192，模板2和3返回1024
+// 入参: template 模板号，范围为0至3
+// 返回: int 上下文数量
+func GetHuffContextSize(template byte) int {
+	if template == 0 {
+		return 65536
+	} else if template == 1 {
+		return 8192
+	}
+	return 1024
+}
+
+// estimateSegmentMemory 估算段除符号字典位图外长期保留的数据内存字节数
+// 入参: seg 段
+// 返回: uint64 字节数
+func estimateSegmentMemory(seg *Segment) uint64 {
+	var total uint64
+	if seg.Image != nil {
+		total += uint64(len(seg.Image.data))
+	}
+	if seg.colorImage != nil {
+		total += uint64(len(seg.colorImage.Pix))
+	}
+	if seg.PatternDict != nil {
+		for _, img := range seg.PatternDict.HDPATS {
+			if img != nil {
+				total += uint64(len(img.data))
+			}
+		}
+	}
+	total += uint64(len(seg.ColorPalette)) * 8
+	total += uint64(len(seg.GBContexts)) + uint64(len(seg.GRContexts))
+	return total
+}
+
+// composeOpFromRegionFlags 从区域标志获取组合操作
+// 入参: flags 区域标志
+// 返回: ComposeOp 组合操作
+func composeOpFromRegionFlags(flags uint8) ComposeOp {
+	if (flags & 0x07) == 4 {
+		return ComposeReplace
+	}
+	return ComposeOp(flags & 0x03)
+}
+
+// attachDocument 为页面文档构造共享只读全局段索引的轻量外壳
+// 入参: ctx Context, budget 页面解码预算
+// 返回: *Document 轻量全局段文档
+func (g *Globals) attachDocument(ctx context.Context, budget *decodeBudget) *Document {
+	if g == nil || !g.hasData {
+		return nil
+	}
+	return &Document{
+		segmentList:  g.segmentList,
+		segmentIndex: g.segmentIndex,
+		ctx:          ctx,
+		budget:       budget,
+	}
+}
+
 // GetSegments 获取段列表
 // 返回当前保留段的内部切片而非副本，后续解码或释放页面段会改变列表及段数据
 // 返回: []*Segment 段列表
@@ -117,30 +204,6 @@ func (d *Document) GetPageInfo(index int) (PageInfo, bool) {
 		return PageInfo{}, false
 	}
 	return *d.pageInfoList[index], true
-}
-
-// NewDocument 创建文档对象
-// data为不含文件头的段数据，不进行格式探测或自动解析全局段，完整文件使用NewDecoder
-// 直接引用data和globalData，不复制段数据
-// 入参: data 数据流, globalData 全局数据, randomAccess 是否允许前向段引用, littleEndian 小端序
-// 返回: *Document 文档对象
-func NewDocument(data []byte, globalData []byte, randomAccess bool, littleEndian bool) *Document {
-	stream := NewBitStream(data, 0)
-	stream.SetLittleEndian(littleEndian)
-	doc := &Document{
-		stream:       stream,
-		segmentIndex: make(map[uint32]*Segment),
-		randomAccess: randomAccess,
-	}
-	if len(globalData) > 0 {
-		globalStream := NewBitStream(globalData, 0)
-		globalStream.SetLittleEndian(littleEndian)
-		doc.globalContext = &Document{
-			stream:       globalStream,
-			segmentIndex: make(map[uint32]*Segment),
-		}
-	}
-	return doc
 }
 
 // DecodePacked 解码下一页并直接返回只读1位打包黑白位图视图
@@ -174,6 +237,9 @@ func (d *Document) DecodePackedContext(ctx context.Context) (PackedBitmap, error
 			}
 		}()
 	}
+	prevRetain := d.retainPage
+	d.retainPage = true
+	defer func() { d.retainPage = prevRetain }()
 	if err := d.stepToNextPage(); err != nil {
 		return PackedBitmap{}, err
 	}
@@ -183,23 +249,9 @@ func (d *Document) DecodePackedContext(ctx context.Context) (PackedBitmap, error
 		return PackedBitmap{}, ErrColorPage
 	}
 	bm := d.page.PackedBitmap()
+	d.pagePooled = false
 	d.releaseCurrentPage()
 	return bm, nil
-}
-
-// attachDocument 为页面文档构造共享只读全局段索引的轻量外壳
-// 入参: ctx Context, budget 页面解码预算
-// 返回: *Document 轻量全局段文档
-func (g *Globals) attachDocument(ctx context.Context, budget *decodeBudget) *Document {
-	if g == nil || !g.hasData {
-		return nil
-	}
-	return &Document{
-		segmentList:  g.segmentList,
-		segmentIndex: g.segmentIndex,
-		ctx:          ctx,
-		budget:       budget,
-	}
 }
 
 // decodeGlobalSegments 顺序解析当前文档中的全部全局段
@@ -258,6 +310,15 @@ func (d *Document) stepToNextPage() error {
 	}
 }
 
+// releasePageBitmap 释放尚未移交调用方的池化页位图缓冲
+func (d *Document) releasePageBitmap() {
+	if d.pagePooled && d.page != nil {
+		releasePooledImage(d.page)
+	}
+	d.page = nil
+	d.pagePooled = false
+}
+
 // releaseCurrentPage 释放当前页面关联段并重置页面缓存与内存配额
 func (d *Document) releaseCurrentPage() {
 	pageAssoc := d.currentPageAssoc
@@ -265,7 +326,7 @@ func (d *Document) releaseCurrentPage() {
 		pageAssoc = d.pageIndex
 	}
 	d.ReleasePageSegments(pageAssoc)
-	d.page = nil
+	d.releasePageBitmap()
 	d.colorPage = nil
 	_ = d.setPageMemory(0)
 }
@@ -308,29 +369,6 @@ func (d *Document) resizePageMemory(width, height int32, colorPage bool) error {
 		return err
 	}
 	return d.setPageMemory(totalBytes)
-}
-
-// estimateSegmentMemory 估算段除符号字典位图外长期保留的数据内存字节数
-// 入参: seg 段
-// 返回: uint64 字节数
-func estimateSegmentMemory(seg *Segment) uint64 {
-	var total uint64
-	if seg.Image != nil {
-		total += uint64(len(seg.Image.data))
-	}
-	if seg.colorImage != nil {
-		total += uint64(len(seg.colorImage.Pix))
-	}
-	if seg.PatternDict != nil {
-		for _, img := range seg.PatternDict.HDPATS {
-			if img != nil {
-				total += uint64(len(img.data))
-			}
-		}
-	}
-	total += uint64(len(seg.ColorPalette)) * 8
-	total += uint64(len(seg.GBContexts)) + uint64(len(seg.GRContexts))
-	return total
 }
 
 // chargeSegmentMemory 将段保留数据计入内存预算，对共享符号位图按指针去重计数
@@ -1086,11 +1124,7 @@ func (d *Document) parseSymbolDict(segment *Segment) Result {
 	gbContextSize := 0
 	grContextSize := 0
 	if !sdd.SDHUFF {
-		if sdd.SDTEMPLATE == 0 {
-			gbContextSize = 65536
-		} else {
-			gbContextSize = 8192
-		}
+		gbContextSize = GetHuffContextSize(sdd.SDTEMPLATE)
 	}
 	if sdd.SDREFAGG {
 		if sdd.SDRTEMPLATE {
@@ -1209,16 +1243,6 @@ func (d *Document) ParseRegionInfo(ri *RegionInfo) Result {
 		return ResultFailure
 	}
 	return ResultSuccess
-}
-
-// composeOpFromRegionFlags 从区域标志获取组合操作
-// 入参: flags 区域标志
-// 返回: ComposeOp 组合操作
-func composeOpFromRegionFlags(flags uint8) ComposeOp {
-	if (flags & 0x07) == 4 {
-		return ComposeReplace
-	}
-	return ComposeOp(flags & 0x03)
 }
 
 // canDirectDecodeToPage 检查单区域完全覆盖页面时是否可直接零拷贝解码到页面及是否需预填充
@@ -1756,13 +1780,7 @@ func (d *Document) parsePatternDict(segment *Segment) Result {
 		}
 		d.stream.AlignByte()
 	} else {
-		size := 1024
-		if pPDD.HDTEMPLATE == 0 {
-			size = 65536
-		} else if pPDD.HDTEMPLATE == 1 {
-			size = 8192
-		}
-		gbContexts, gbPooled := acquireArithCtx(size)
+		gbContexts, gbPooled := acquireArithCtx(GetHuffContextSize(pPDD.HDTEMPLATE))
 		defer releaseArithCtx(gbPooled)
 		var arithDecoder ArithDecoder
 		arithDecoder.reset(d.stream)
@@ -2093,19 +2111,6 @@ func (d *Document) parseGenericRegion(segment *Segment) Result {
 	return ResultSuccess
 }
 
-// GetHuffContextSize 获取通用区域算术解码上下文数量
-// 模板0返回65536，模板1返回8192，模板2和3返回1024
-// 入参: template 模板号，范围为0至3
-// 返回: int 上下文数量
-func GetHuffContextSize(template byte) int {
-	if template == 0 {
-		return 65536
-	} else if template == 1 {
-		return 8192
-	}
-	return 1024
-}
-
 // parseGenericRefinementRegion 解析通用细化区域段
 // 入参: segment 段
 // 返回: Result 解析结果
@@ -2281,6 +2286,7 @@ func (d *Document) parsePageInfo(segment *Segment) Result {
 	} else if height == 0 || height > 0x7FFFFFFF {
 		return ResultFailure
 	}
+	d.releasePageBitmap()
 	if height == 0 {
 		w := int32(pi.Width)
 		d.page = &Image{
@@ -2300,8 +2306,15 @@ func (d *Document) parsePageInfo(segment *Segment) Result {
 		if err := d.resizePageMemory(int32(pi.Width), int32(height), flags&0x80 != 0); err != nil {
 			return d.fail(err)
 		}
-		d.page = NewImage(int32(pi.Width), int32(height))
+		if d.retainPage && flags&0x80 == 0 {
+			d.page = NewImage(int32(pi.Width), int32(height))
+			d.pagePooled = false
+		} else {
+			d.page = acquirePooledImage(int32(pi.Width), int32(height))
+			d.pagePooled = true
+		}
 		if d.page == nil {
+			d.pagePooled = false
 			return ResultFailure
 		}
 		d.colorPage = nil

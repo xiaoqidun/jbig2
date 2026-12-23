@@ -14,7 +14,10 @@
 
 package jbig2
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"math/bits"
+)
 
 // clampWindowRange 根据行偏移约束8像素对齐滑窗的安全水平区间
 // 入参: start 起始列, end 结束列, dx 横向偏移, width 图像宽度, stride 行字节步长
@@ -59,11 +62,11 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 		return g.decodeTemplate0Opt3Narrow(state)
 	}
 	ctxArr := (*[65536]ArithCtx)(gbContexts)
-	a, cLimit := decoder.a, decoder.cLimit
+	a, c, ct, cLimit := decoder.a, decoder.c, decoder.ct, decoder.cLimit
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
-				decoder.a = a
+				decoder.saveRegs(a, c, ct, cLimit)
 				g.err = err
 				return JBig2SegmentError
 			}
@@ -71,12 +74,22 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 		h := int32(g.loopIndex)
 		if g.TPGDON {
 			cx := &ctxArr[0x9b25]
-			a -= arithQeShifted[cx.state]
+			st := cx.state
+			a -= arithQeShifted[st]
 			var bit int
 			if a <= cLimit {
-				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+				bit, a, c = arithStep(cx, st, a, c)
+				shift := uint32(bits.LeadingZeros32(a)) & 31
+				a <<= shift
+				if shift <= ct {
+					c <<= shift
+					ct -= shift
+				} else {
+					c, ct = decoder.renormBytes(c, ct, shift)
+				}
+				cLimit = max(uint32(c>>32), defaultAShifted-1)
 			} else {
-				bit = int(cx.state & 1)
+				bit = int(st & 1)
 			}
 			if bit != 0 {
 				g.ltp ^= 1
@@ -112,7 +125,7 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 		w := int32(0)
 		if skipRow == nil {
 			if complete && interiorBytes > 0 {
-				decoder.a = a
+				decoder.saveRegs(a, c, ct, cLimit)
 				return JBig2SegmentError
 			}
 			if interiorBytes > 0 {
@@ -192,7 +205,16 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 								a -= arithQeShifted[st]
 								var bVal int
 								if a <= cLimit {
-									bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+									bVal, a, c = arithStep(cx, st, a, c)
+									shift := uint32(bits.LeadingZeros32(a)) & 31
+									a <<= shift
+									if shift <= ct {
+										c <<= shift
+										ct -= shift
+									} else {
+										c, ct = decoder.renormBytes(c, ct, shift)
+									}
+									cLimit = max(uint32(c>>32), defaultAShifted-1)
 								} else {
 									bVal = int(st & 1)
 								}
@@ -244,7 +266,16 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 							a -= arithQeShifted[st]
 							var bVal int
 							if a <= cLimit {
-								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+								bVal, a, c = arithStep(cx, st, a, c)
+								shift := uint32(bits.LeadingZeros32(a)) & 31
+								a <<= shift
+								if shift <= ct {
+									c <<= shift
+									ct -= shift
+								} else {
+									c, ct = decoder.renormBytes(c, ct, shift)
+								}
+								cLimit = max(uint32(c>>32), defaultAShifted-1)
 							} else {
 								bVal = int(st & 1)
 							}
@@ -276,7 +307,7 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 					continue
 				}
 				if complete {
-					decoder.a = a
+					decoder.saveRegs(a, c, ct, cLimit)
 					return JBig2SegmentError
 				}
 				window1 := (uint16(r1[idx])<<8 | uint16(r1[idx+1])) << 3
@@ -307,7 +338,16 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 						a -= arithQeShifted[st]
 						var bVal int
 						if a <= cLimit {
-							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							bVal, a, c = arithStep(cx, st, a, c)
+							shift := uint32(bits.LeadingZeros32(a)) & 31
+							a <<= shift
+							if shift <= ct {
+								c <<= shift
+								ct -= shift
+							} else {
+								c, ct = decoder.renormBytes(c, ct, shift)
+							}
+							cLimit = max(uint32(c>>32), defaultAShifted-1)
 						} else {
 							bVal = int(st & 1)
 						}
@@ -325,7 +365,16 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 							st := cx.state
 							a -= arithQeShifted[st]
 							if a <= cLimit {
-								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+								bVal, a, c = arithStep(cx, st, a, c)
+								shift := uint32(bits.LeadingZeros32(a)) & 31
+								a <<= shift
+								if shift <= ct {
+									c <<= shift
+									ct -= shift
+								} else {
+									c, ct = decoder.renormBytes(c, ct, shift)
+								}
+								cLimit = max(uint32(c>>32), defaultAShifted-1)
 							} else {
 								bVal = int(st & 1)
 							}
@@ -348,15 +397,25 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 			context |= row1Next << 4
 			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
 				if complete {
-					decoder.a = a
+					decoder.saveRegs(a, c, ct, cLimit)
 					return JBig2SegmentError
 				}
 				cx := &ctxArr[context&0xffff]
-				a -= arithQeShifted[cx.state]
+				st := cx.state
+				a -= arithQeShifted[st]
 				if a <= cLimit {
-					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+					bVal, a, c = arithStep(cx, st, a, c)
+					shift := uint32(bits.LeadingZeros32(a)) & 31
+					a <<= shift
+					if shift <= ct {
+						c <<= shift
+						ct -= shift
+					} else {
+						c, ct = decoder.renormBytes(c, ct, shift)
+					}
+					cLimit = max(uint32(c>>32), defaultAShifted-1)
 				} else {
-					bVal = int(cx.state & 1)
+					bVal = int(st & 1)
 				}
 			}
 			if bVal != 0 {
@@ -365,7 +424,7 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 			context = (context<<1)&0xf7ee | row2Next<<11 | uint32(bVal)
 		}
 	}
-	decoder.a = a
+	decoder.saveRegs(a, c, ct, cLimit)
 	return JBig2SegmentParseComplete
 }
 
@@ -376,7 +435,7 @@ func (g *GRDProc) decodeTemplate0Opt3Narrow(state *ProgressiveArithDecodeState) 
 	img := *state.Image
 	ctxArr := (*[65536]ArithCtx)(state.GbContexts)
 	decoder := state.ArithDecoder
-	a, cLimit := decoder.a, decoder.cLimit
+	a, c, ct, cLimit := decoder.a, decoder.c, decoder.ct, decoder.cLimit
 	gbw := int32(g.GBW)
 	gbh := g.GBH
 	stride := int(img.stride)
@@ -399,7 +458,7 @@ func (g *GRDProc) decodeTemplate0Opt3Narrow(state *ProgressiveArithDecodeState) 
 	for ; loopIndex < gbh; loopIndex, rowOff = loopIndex+1, rowOff+stride {
 		if loopIndex&63 == 0 {
 			if err := checkContext(ctx); err != nil {
-				decoder.a = a
+				decoder.saveRegs(a, c, ct, cLimit)
 				g.loopIndex = loopIndex
 				g.ltp = ltp
 				g.err = err
@@ -412,7 +471,16 @@ func (g *GRDProc) decodeTemplate0Opt3Narrow(state *ProgressiveArithDecodeState) 
 			a -= arithQeShifted[st]
 			var bit int
 			if a <= cLimit {
-				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+				bit, a, c = arithStep(cx, st, a, c)
+				shift := uint32(bits.LeadingZeros32(a)) & 31
+				a <<= shift
+				if shift <= ct {
+					c <<= shift
+					ct -= shift
+				} else {
+					c, ct = decoder.renormBytes(c, ct, shift)
+				}
+				cLimit = max(uint32(c>>32), defaultAShifted-1)
 			} else {
 				bit = int(st & 1)
 			}
@@ -450,7 +518,16 @@ func (g *GRDProc) decodeTemplate0Opt3Narrow(state *ProgressiveArithDecodeState) 
 			a -= arithQeShifted[st]
 			var bVal int
 			if a <= cLimit {
-				bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+				bVal, a, c = arithStep(cx, st, a, c)
+				shift := uint32(bits.LeadingZeros32(a)) & 31
+				a <<= shift
+				if shift <= ct {
+					c <<= shift
+					ct -= shift
+				} else {
+					c, ct = decoder.renormBytes(c, ct, shift)
+				}
+				cLimit = max(uint32(c>>32), defaultAShifted-1)
 			} else {
 				bVal = int(st & 1)
 			}
@@ -464,7 +541,7 @@ func (g *GRDProc) decodeTemplate0Opt3Narrow(state *ProgressiveArithDecodeState) 
 	}
 	g.loopIndex = loopIndex
 	g.ltp = ltp
-	decoder.a = a
+	decoder.saveRegs(a, c, ct, cLimit)
 	return JBig2SegmentParseComplete
 }
 
@@ -517,14 +594,14 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 			winATCount++
 		}
 	}
-	a, cLimit := decoder.a, decoder.cLimit
+	a, c, ct, cLimit := decoder.a, decoder.c, decoder.ct, decoder.cLimit
 	gbw := int32(g.GBW)
 	width := img.width
 	stride := img.stride
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
-				decoder.a = a
+				decoder.saveRegs(a, c, ct, cLimit)
 				g.err = err
 				return JBig2SegmentError
 			}
@@ -532,12 +609,22 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 		h := int32(g.loopIndex)
 		if g.TPGDON {
 			cx := &gbContexts[0x9b25]
-			a -= arithQeShifted[cx.state]
+			st := cx.state
+			a -= arithQeShifted[st]
 			var bit int
 			if a <= cLimit {
-				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+				bit, a, c = arithStep(cx, st, a, c)
+				shift := uint32(bits.LeadingZeros32(a)) & 31
+				a <<= shift
+				if shift <= ct {
+					c <<= shift
+					ct -= shift
+				} else {
+					c, ct = decoder.renormBytes(c, ct, shift)
+				}
+				cLimit = max(uint32(c>>32), defaultAShifted-1)
 			} else {
-				bit = int(cx.state & 1)
+				bit = int(st & 1)
 			}
 			if bit != 0 {
 				g.ltp ^= 1
@@ -594,7 +681,7 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 			bVal := 0
 			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
 				if complete {
-					decoder.a = a
+					decoder.saveRegs(a, c, ct, cLimit)
 					return JBig2SegmentError
 				}
 				context := baseCtx
@@ -602,11 +689,21 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 					context |= getPixelFromRow(atRows[i], w+atX[i], width) << shifts[i]
 				}
 				cx := &gbContexts[context]
-				a -= arithQeShifted[cx.state]
+				st := cx.state
+				a -= arithQeShifted[st]
 				if a <= cLimit {
-					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+					bVal, a, c = arithStep(cx, st, a, c)
+					shift := uint32(bits.LeadingZeros32(a)) & 31
+					a <<= shift
+					if shift <= ct {
+						c <<= shift
+						ct -= shift
+					} else {
+						c, ct = decoder.renormBytes(c, ct, shift)
+					}
+					cLimit = max(uint32(c>>32), defaultAShifted-1)
 				} else {
-					bVal = int(cx.state & 1)
+					bVal = int(st & 1)
 				}
 			}
 			if bVal != 0 {
@@ -633,7 +730,7 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 				continue
 			}
 			if complete {
-				decoder.a = a
+				decoder.saveRegs(a, c, ct, cLimit)
 				return JBig2SegmentError
 			}
 			for k := 0; k < activeWinCount; k++ {
@@ -652,12 +749,22 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 						context |= uint32((curHist>>sameATs[k].dist)&1) << sameATs[k].shift
 					}
 					cx := &gbContexts[context]
-					a -= arithQeShifted[cx.state]
+					st := cx.state
+					a -= arithQeShifted[st]
 					var bVal int
 					if a <= cLimit {
-						bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+						bVal, a, c = arithStep(cx, st, a, c)
+						shift := uint32(bits.LeadingZeros32(a)) & 31
+						a <<= shift
+						if shift <= ct {
+							c <<= shift
+							ct -= shift
+						} else {
+							c, ct = decoder.renormBytes(c, ct, shift)
+						}
+						cLimit = max(uint32(c>>32), defaultAShifted-1)
 					} else {
-						bVal = int(cx.state & 1)
+						bVal = int(st & 1)
 					}
 					outByte = (outByte << 1) | byte(bVal)
 					curHist = (curHist << 1) | uint16(bVal)
@@ -676,11 +783,21 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 							context |= uint32((curHist>>sameATs[k].dist)&1) << sameATs[k].shift
 						}
 						cx := &gbContexts[context]
-						a -= arithQeShifted[cx.state]
+						st := cx.state
+						a -= arithQeShifted[st]
 						if a <= cLimit {
-							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							bVal, a, c = arithStep(cx, st, a, c)
+							shift := uint32(bits.LeadingZeros32(a)) & 31
+							a <<= shift
+							if shift <= ct {
+								c <<= shift
+								ct -= shift
+							} else {
+								c, ct = decoder.renormBytes(c, ct, shift)
+							}
+							cLimit = max(uint32(c>>32), defaultAShifted-1)
 						} else {
-							bVal = int(cx.state & 1)
+							bVal = int(st & 1)
 						}
 					}
 					for k := 0; k < activeWinCount; k++ {
@@ -700,7 +817,7 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 			bVal := 0
 			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
 				if complete {
-					decoder.a = a
+					decoder.saveRegs(a, c, ct, cLimit)
 					return JBig2SegmentError
 				}
 				context := baseCtx
@@ -708,11 +825,21 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 					context |= getPixelFromRow(atRows[i], w+atX[i], width) << shifts[i]
 				}
 				cx := &gbContexts[context]
-				a -= arithQeShifted[cx.state]
+				st := cx.state
+				a -= arithQeShifted[st]
 				if a <= cLimit {
-					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+					bVal, a, c = arithStep(cx, st, a, c)
+					shift := uint32(bits.LeadingZeros32(a)) & 31
+					a <<= shift
+					if shift <= ct {
+						c <<= shift
+						ct -= shift
+					} else {
+						c, ct = decoder.renormBytes(c, ct, shift)
+					}
+					cLimit = max(uint32(c>>32), defaultAShifted-1)
 				} else {
-					bVal = int(cx.state & 1)
+					bVal = int(st & 1)
 				}
 			}
 			if bVal != 0 {
@@ -721,7 +848,7 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 			baseCtx = (baseCtx<<1)&0x0180 | getPixelFromRow(row1, w+2, width)<<6 | uint32(bVal)
 		}
 	}
-	decoder.a = a
+	decoder.saveRegs(a, c, ct, cLimit)
 	return JBig2SegmentParseComplete
 }
 
@@ -753,14 +880,14 @@ func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2
 	dist1 := uint(-ax1 - 1)
 	dist2 := uint(-ax2 - 1)
 	dist3 := uint(-ax3 - 1)
-	a, cLimit := decoder.a, decoder.cLimit
+	a, c, ct, cLimit := decoder.a, decoder.c, decoder.ct, decoder.cLimit
 	gbw := int32(g.GBW)
 	width := img.width
 	stride := img.stride
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
-				decoder.a = a
+				decoder.saveRegs(a, c, ct, cLimit)
 				g.err = err
 				return JBig2SegmentError
 			}
@@ -768,12 +895,22 @@ func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2
 		h := int32(g.loopIndex)
 		if g.TPGDON {
 			cx := &gbContexts[0x9b25]
-			a -= arithQeShifted[cx.state]
+			st := cx.state
+			a -= arithQeShifted[st]
 			var bit int
 			if a <= cLimit {
-				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+				bit, a, c = arithStep(cx, st, a, c)
+				shift := uint32(bits.LeadingZeros32(a)) & 31
+				a <<= shift
+				if shift <= ct {
+					c <<= shift
+					ct -= shift
+				} else {
+					c, ct = decoder.renormBytes(c, ct, shift)
+				}
+				cLimit = max(uint32(c>>32), defaultAShifted-1)
 			} else {
-				bit = int(cx.state & 1)
+				bit = int(st & 1)
 			}
 			if bit != 0 {
 				g.ltp ^= 1
@@ -838,7 +975,7 @@ func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2
 			bVal := 0
 			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
 				if complete {
-					decoder.a = a
+					decoder.saveRegs(a, c, ct, cLimit)
 					return JBig2SegmentError
 				}
 				context := baseCtx |
@@ -847,11 +984,21 @@ func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2
 					getPixelFromRow(at2Row, w+ax2, width)<<11 |
 					getPixelFromRow(at3Row, w+ax3, width)<<15
 				cx := &gbContexts[context]
-				a -= arithQeShifted[cx.state]
+				st := cx.state
+				a -= arithQeShifted[st]
 				if a <= cLimit {
-					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+					bVal, a, c = arithStep(cx, st, a, c)
+					shift := uint32(bits.LeadingZeros32(a)) & 31
+					a <<= shift
+					if shift <= ct {
+						c <<= shift
+						ct -= shift
+					} else {
+						c, ct = decoder.renormBytes(c, ct, shift)
+					}
+					cLimit = max(uint32(c>>32), defaultAShifted-1)
 				} else {
-					bVal = int(cx.state & 1)
+					bVal = int(st & 1)
 				}
 			}
 			if bVal != 0 {
@@ -880,7 +1027,7 @@ func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2
 				continue
 			}
 			if complete {
-				decoder.a = a
+				decoder.saveRegs(a, c, ct, cLimit)
 				return JBig2SegmentError
 			}
 			var atW0, atW1, atW2, atW3 uint16
@@ -903,12 +1050,22 @@ func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2
 						context := baseCtx | uint32((curHist>>dist0)&1)<<4 |
 							uint32(atW1>>15)<<10 | uint32(atW2>>15)<<11 | uint32(atW3>>15)<<15
 						cx := &gbContexts[context]
-						a -= arithQeShifted[cx.state]
+						st := cx.state
+						a -= arithQeShifted[st]
 						var bVal int
 						if a <= cLimit {
-							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							bVal, a, c = arithStep(cx, st, a, c)
+							shift := uint32(bits.LeadingZeros32(a)) & 31
+							a <<= shift
+							if shift <= ct {
+								c <<= shift
+								ct -= shift
+							} else {
+								c, ct = decoder.renormBytes(c, ct, shift)
+							}
+							cLimit = max(uint32(c>>32), defaultAShifted-1)
 						} else {
-							bVal = int(cx.state & 1)
+							bVal = int(st & 1)
 						}
 						outByte = (outByte << 1) | byte(bVal)
 						curHist = (curHist << 1) | uint16(bVal)
@@ -924,12 +1081,22 @@ func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2
 						context := baseCtx | uint32(atW0>>15)<<4 |
 							uint32(atW1>>15)<<10 | uint32(atW2>>15)<<11 | uint32(atW3>>15)<<15
 						cx := &gbContexts[context]
-						a -= arithQeShifted[cx.state]
+						st := cx.state
+						a -= arithQeShifted[st]
 						var bVal int
 						if a <= cLimit {
-							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							bVal, a, c = arithStep(cx, st, a, c)
+							shift := uint32(bits.LeadingZeros32(a)) & 31
+							a <<= shift
+							if shift <= ct {
+								c <<= shift
+								ct -= shift
+							} else {
+								c, ct = decoder.renormBytes(c, ct, shift)
+							}
+							cLimit = max(uint32(c>>32), defaultAShifted-1)
 						} else {
-							bVal = int(cx.state & 1)
+							bVal = int(st & 1)
 						}
 						outByte = (outByte << 1) | byte(bVal)
 						curHist = (curHist << 1) | uint16(bVal)
@@ -969,11 +1136,21 @@ func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2
 						}
 						context := baseCtx | b0<<4 | b1<<10 | b2<<11 | b3<<15
 						cx := &gbContexts[context]
-						a -= arithQeShifted[cx.state]
+						st := cx.state
+						a -= arithQeShifted[st]
 						if a <= cLimit {
-							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							bVal, a, c = arithStep(cx, st, a, c)
+							shift := uint32(bits.LeadingZeros32(a)) & 31
+							a <<= shift
+							if shift <= ct {
+								c <<= shift
+								ct -= shift
+							} else {
+								c, ct = decoder.renormBytes(c, ct, shift)
+							}
+							cLimit = max(uint32(c>>32), defaultAShifted-1)
 						} else {
-							bVal = int(cx.state & 1)
+							bVal = int(st & 1)
 						}
 					}
 					outByte = (outByte << 1) | byte(bVal)
@@ -995,7 +1172,7 @@ func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2
 			bVal := 0
 			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
 				if complete {
-					decoder.a = a
+					decoder.saveRegs(a, c, ct, cLimit)
 					return JBig2SegmentError
 				}
 				context := baseCtx |
@@ -1004,11 +1181,21 @@ func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2
 					getPixelFromRow(at2Row, w+ax2, width)<<11 |
 					getPixelFromRow(at3Row, w+ax3, width)<<15
 				cx := &gbContexts[context]
-				a -= arithQeShifted[cx.state]
+				st := cx.state
+				a -= arithQeShifted[st]
 				if a <= cLimit {
-					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+					bVal, a, c = arithStep(cx, st, a, c)
+					shift := uint32(bits.LeadingZeros32(a)) & 31
+					a <<= shift
+					if shift <= ct {
+						c <<= shift
+						ct -= shift
+					} else {
+						c, ct = decoder.renormBytes(c, ct, shift)
+					}
+					cLimit = max(uint32(c>>32), defaultAShifted-1)
 				} else {
-					bVal = int(cx.state & 1)
+					bVal = int(st & 1)
 				}
 			}
 			if bVal != 0 {
@@ -1017,7 +1204,7 @@ func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2
 			baseCtx = (baseCtx<<1)&0x63ce | getPixelFromRow(row2, w+2, width)<<12 | getPixelFromRow(row1, w+3, width)<<5 | uint32(bVal)
 		}
 	}
-	decoder.a = a
+	decoder.saveRegs(a, c, ct, cLimit)
 	return JBig2SegmentParseComplete
 }
 
@@ -1042,11 +1229,11 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 		return g.decodeTemplate1Opt3Narrow(state)
 	}
 	ctxArr := (*[8192]ArithCtx)(gbContexts)
-	a, cLimit := decoder.a, decoder.cLimit
+	a, c, ct, cLimit := decoder.a, decoder.c, decoder.ct, decoder.cLimit
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
-				decoder.a = a
+				decoder.saveRegs(a, c, ct, cLimit)
 				g.err = err
 				return JBig2SegmentError
 			}
@@ -1054,12 +1241,22 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 		h := int32(g.loopIndex)
 		if g.TPGDON {
 			cx := &ctxArr[0x0795]
-			a -= arithQeShifted[cx.state]
+			st := cx.state
+			a -= arithQeShifted[st]
 			var bit int
 			if a <= cLimit {
-				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+				bit, a, c = arithStep(cx, st, a, c)
+				shift := uint32(bits.LeadingZeros32(a)) & 31
+				a <<= shift
+				if shift <= ct {
+					c <<= shift
+					ct -= shift
+				} else {
+					c, ct = decoder.renormBytes(c, ct, shift)
+				}
+				cLimit = max(uint32(c>>32), defaultAShifted-1)
 			} else {
-				bit = int(cx.state & 1)
+				bit = int(st & 1)
 			}
 			if bit != 0 {
 				g.ltp ^= 1
@@ -1095,7 +1292,7 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 		w := int32(0)
 		if skipRow == nil {
 			if complete && interiorBytes > 0 {
-				decoder.a = a
+				decoder.saveRegs(a, c, ct, cLimit)
 				return JBig2SegmentError
 			}
 			if interiorBytes > 0 {
@@ -1175,7 +1372,16 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 								a -= arithQeShifted[st]
 								var bVal int
 								if a <= cLimit {
-									bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+									bVal, a, c = arithStep(cx, st, a, c)
+									shift := uint32(bits.LeadingZeros32(a)) & 31
+									a <<= shift
+									if shift <= ct {
+										c <<= shift
+										ct -= shift
+									} else {
+										c, ct = decoder.renormBytes(c, ct, shift)
+									}
+									cLimit = max(uint32(c>>32), defaultAShifted-1)
 								} else {
 									bVal = int(st & 1)
 								}
@@ -1227,7 +1433,16 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 							a -= arithQeShifted[st]
 							var bVal int
 							if a <= cLimit {
-								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+								bVal, a, c = arithStep(cx, st, a, c)
+								shift := uint32(bits.LeadingZeros32(a)) & 31
+								a <<= shift
+								if shift <= ct {
+									c <<= shift
+									ct -= shift
+								} else {
+									c, ct = decoder.renormBytes(c, ct, shift)
+								}
+								cLimit = max(uint32(c>>32), defaultAShifted-1)
 							} else {
 								bVal = int(st & 1)
 							}
@@ -1259,7 +1474,7 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 					continue
 				}
 				if complete {
-					decoder.a = a
+					decoder.saveRegs(a, c, ct, cLimit)
 					return JBig2SegmentError
 				}
 				window1 := (uint16(r1[idx])<<8 | uint16(r1[idx+1])) << 3
@@ -1290,7 +1505,16 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 						a -= arithQeShifted[st]
 						var bVal int
 						if a <= cLimit {
-							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							bVal, a, c = arithStep(cx, st, a, c)
+							shift := uint32(bits.LeadingZeros32(a)) & 31
+							a <<= shift
+							if shift <= ct {
+								c <<= shift
+								ct -= shift
+							} else {
+								c, ct = decoder.renormBytes(c, ct, shift)
+							}
+							cLimit = max(uint32(c>>32), defaultAShifted-1)
 						} else {
 							bVal = int(st & 1)
 						}
@@ -1308,7 +1532,16 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 							st := cx.state
 							a -= arithQeShifted[st]
 							if a <= cLimit {
-								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+								bVal, a, c = arithStep(cx, st, a, c)
+								shift := uint32(bits.LeadingZeros32(a)) & 31
+								a <<= shift
+								if shift <= ct {
+									c <<= shift
+									ct -= shift
+								} else {
+									c, ct = decoder.renormBytes(c, ct, shift)
+								}
+								cLimit = max(uint32(c>>32), defaultAShifted-1)
 							} else {
 								bVal = int(st & 1)
 							}
@@ -1329,15 +1562,25 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 			context |= getPixelFromRow(row1, w+3, img.width) << 3
 			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
 				if complete {
-					decoder.a = a
+					decoder.saveRegs(a, c, ct, cLimit)
 					return JBig2SegmentError
 				}
 				cx := &ctxArr[context&0x1fff]
-				a -= arithQeShifted[cx.state]
+				st := cx.state
+				a -= arithQeShifted[st]
 				if a <= cLimit {
-					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+					bVal, a, c = arithStep(cx, st, a, c)
+					shift := uint32(bits.LeadingZeros32(a)) & 31
+					a <<= shift
+					if shift <= ct {
+						c <<= shift
+						ct -= shift
+					} else {
+						c, ct = decoder.renormBytes(c, ct, shift)
+					}
+					cLimit = max(uint32(c>>32), defaultAShifted-1)
 				} else {
-					bVal = int(cx.state & 1)
+					bVal = int(st & 1)
 				}
 			}
 			if bVal != 0 {
@@ -1346,7 +1589,7 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 			context = (context<<1)&0x1df6 | getPixelFromRow(row2, w+3, img.width)<<9 | uint32(bVal)
 		}
 	}
-	decoder.a = a
+	decoder.saveRegs(a, c, ct, cLimit)
 	return JBig2SegmentParseComplete
 }
 
@@ -1357,7 +1600,7 @@ func (g *GRDProc) decodeTemplate1Opt3Narrow(state *ProgressiveArithDecodeState) 
 	img := *state.Image
 	ctxArr := (*[8192]ArithCtx)(state.GbContexts)
 	decoder := state.ArithDecoder
-	a, cLimit := decoder.a, decoder.cLimit
+	a, c, ct, cLimit := decoder.a, decoder.c, decoder.ct, decoder.cLimit
 	gbw := int32(g.GBW)
 	gbh := g.GBH
 	stride := int(img.stride)
@@ -1380,7 +1623,7 @@ func (g *GRDProc) decodeTemplate1Opt3Narrow(state *ProgressiveArithDecodeState) 
 	for ; loopIndex < gbh; loopIndex, rowOff = loopIndex+1, rowOff+stride {
 		if loopIndex&63 == 0 {
 			if err := checkContext(ctx); err != nil {
-				decoder.a = a
+				decoder.saveRegs(a, c, ct, cLimit)
 				g.loopIndex = loopIndex
 				g.ltp = ltp
 				g.err = err
@@ -1393,7 +1636,16 @@ func (g *GRDProc) decodeTemplate1Opt3Narrow(state *ProgressiveArithDecodeState) 
 			a -= arithQeShifted[st]
 			var bit int
 			if a <= cLimit {
-				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+				bit, a, c = arithStep(cx, st, a, c)
+				shift := uint32(bits.LeadingZeros32(a)) & 31
+				a <<= shift
+				if shift <= ct {
+					c <<= shift
+					ct -= shift
+				} else {
+					c, ct = decoder.renormBytes(c, ct, shift)
+				}
+				cLimit = max(uint32(c>>32), defaultAShifted-1)
 			} else {
 				bit = int(st & 1)
 			}
@@ -1431,7 +1683,16 @@ func (g *GRDProc) decodeTemplate1Opt3Narrow(state *ProgressiveArithDecodeState) 
 			a -= arithQeShifted[st]
 			var bVal int
 			if a <= cLimit {
-				bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+				bVal, a, c = arithStep(cx, st, a, c)
+				shift := uint32(bits.LeadingZeros32(a)) & 31
+				a <<= shift
+				if shift <= ct {
+					c <<= shift
+					ct -= shift
+				} else {
+					c, ct = decoder.renormBytes(c, ct, shift)
+				}
+				cLimit = max(uint32(c>>32), defaultAShifted-1)
 			} else {
 				bVal = int(st & 1)
 			}
@@ -1445,7 +1706,7 @@ func (g *GRDProc) decodeTemplate1Opt3Narrow(state *ProgressiveArithDecodeState) 
 	}
 	g.loopIndex = loopIndex
 	g.ltp = ltp
-	decoder.a = a
+	decoder.saveRegs(a, c, ct, cLimit)
 	return JBig2SegmentParseComplete
 }
 
@@ -1477,11 +1738,11 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 		return g.decodeTemplate2OptNarrow(state)
 	}
 	ctxArr := (*[1024]ArithCtx)(gbContexts)
-	a, cLimit := decoder.a, decoder.cLimit
+	a, c, ct, cLimit := decoder.a, decoder.c, decoder.ct, decoder.cLimit
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
-				decoder.a = a
+				decoder.saveRegs(a, c, ct, cLimit)
 				g.err = err
 				return JBig2SegmentError
 			}
@@ -1489,12 +1750,22 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 		h := int32(g.loopIndex)
 		if g.TPGDON {
 			cx := &ctxArr[0x00e5]
-			a -= arithQeShifted[cx.state]
+			st := cx.state
+			a -= arithQeShifted[st]
 			var bit int
 			if a <= cLimit {
-				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+				bit, a, c = arithStep(cx, st, a, c)
+				shift := uint32(bits.LeadingZeros32(a)) & 31
+				a <<= shift
+				if shift <= ct {
+					c <<= shift
+					ct -= shift
+				} else {
+					c, ct = decoder.renormBytes(c, ct, shift)
+				}
+				cLimit = max(uint32(c>>32), defaultAShifted-1)
 			} else {
-				bit = int(cx.state & 1)
+				bit = int(st & 1)
 			}
 			if bit != 0 {
 				g.ltp ^= 1
@@ -1528,7 +1799,7 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 		w := int32(0)
 		if skipRow == nil {
 			if complete && interiorBytes > 0 {
-				decoder.a = a
+				decoder.saveRegs(a, c, ct, cLimit)
 				return JBig2SegmentError
 			}
 			if interiorBytes > 0 {
@@ -1608,7 +1879,16 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 								a -= arithQeShifted[st]
 								var bVal int
 								if a <= cLimit {
-									bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+									bVal, a, c = arithStep(cx, st, a, c)
+									shift := uint32(bits.LeadingZeros32(a)) & 31
+									a <<= shift
+									if shift <= ct {
+										c <<= shift
+										ct -= shift
+									} else {
+										c, ct = decoder.renormBytes(c, ct, shift)
+									}
+									cLimit = max(uint32(c>>32), defaultAShifted-1)
 								} else {
 									bVal = int(st & 1)
 								}
@@ -1660,7 +1940,16 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 							a -= arithQeShifted[st]
 							var bVal int
 							if a <= cLimit {
-								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+								bVal, a, c = arithStep(cx, st, a, c)
+								shift := uint32(bits.LeadingZeros32(a)) & 31
+								a <<= shift
+								if shift <= ct {
+									c <<= shift
+									ct -= shift
+								} else {
+									c, ct = decoder.renormBytes(c, ct, shift)
+								}
+								cLimit = max(uint32(c>>32), defaultAShifted-1)
 							} else {
 								bVal = int(st & 1)
 							}
@@ -1692,7 +1981,7 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 					continue
 				}
 				if complete {
-					decoder.a = a
+					decoder.saveRegs(a, c, ct, cLimit)
 					return JBig2SegmentError
 				}
 				window1 := (uint16(r1[idx])<<8 | uint16(r1[idx+1])) << 2
@@ -1723,7 +2012,16 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 						a -= arithQeShifted[st]
 						var bVal int
 						if a <= cLimit {
-							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							bVal, a, c = arithStep(cx, st, a, c)
+							shift := uint32(bits.LeadingZeros32(a)) & 31
+							a <<= shift
+							if shift <= ct {
+								c <<= shift
+								ct -= shift
+							} else {
+								c, ct = decoder.renormBytes(c, ct, shift)
+							}
+							cLimit = max(uint32(c>>32), defaultAShifted-1)
 						} else {
 							bVal = int(st & 1)
 						}
@@ -1741,7 +2039,16 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 							st := cx.state
 							a -= arithQeShifted[st]
 							if a <= cLimit {
-								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+								bVal, a, c = arithStep(cx, st, a, c)
+								shift := uint32(bits.LeadingZeros32(a)) & 31
+								a <<= shift
+								if shift <= ct {
+									c <<= shift
+									ct -= shift
+								} else {
+									c, ct = decoder.renormBytes(c, ct, shift)
+								}
+								cLimit = max(uint32(c>>32), defaultAShifted-1)
 							} else {
 								bVal = int(st & 1)
 							}
@@ -1762,15 +2069,25 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 			context |= getPixelFromRow(row1, w+2, img.width) << 2
 			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
 				if complete {
-					decoder.a = a
+					decoder.saveRegs(a, c, ct, cLimit)
 					return JBig2SegmentError
 				}
 				cx := &ctxArr[context&0x03ff]
-				a -= arithQeShifted[cx.state]
+				st := cx.state
+				a -= arithQeShifted[st]
 				if a <= cLimit {
-					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+					bVal, a, c = arithStep(cx, st, a, c)
+					shift := uint32(bits.LeadingZeros32(a)) & 31
+					a <<= shift
+					if shift <= ct {
+						c <<= shift
+						ct -= shift
+					} else {
+						c, ct = decoder.renormBytes(c, ct, shift)
+					}
+					cLimit = max(uint32(c>>32), defaultAShifted-1)
 				} else {
-					bVal = int(cx.state & 1)
+					bVal = int(st & 1)
 				}
 			}
 			if bVal != 0 {
@@ -1779,7 +2096,7 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 			context = (context<<1)&0x037a | getPixelFromRow(row2, w+2, img.width)<<7 | uint32(bVal)
 		}
 	}
-	decoder.a = a
+	decoder.saveRegs(a, c, ct, cLimit)
 	return JBig2SegmentParseComplete
 }
 
@@ -1790,7 +2107,7 @@ func (g *GRDProc) decodeTemplate2OptNarrow(state *ProgressiveArithDecodeState) J
 	img := *state.Image
 	ctxArr := (*[1024]ArithCtx)(state.GbContexts)
 	decoder := state.ArithDecoder
-	a, cLimit := decoder.a, decoder.cLimit
+	a, c, ct, cLimit := decoder.a, decoder.c, decoder.ct, decoder.cLimit
 	gbw := int32(g.GBW)
 	gbh := g.GBH
 	stride := int(img.stride)
@@ -1813,7 +2130,7 @@ func (g *GRDProc) decodeTemplate2OptNarrow(state *ProgressiveArithDecodeState) J
 	for ; loopIndex < gbh; loopIndex, rowOff = loopIndex+1, rowOff+stride {
 		if loopIndex&63 == 0 {
 			if err := checkContext(ctx); err != nil {
-				decoder.a = a
+				decoder.saveRegs(a, c, ct, cLimit)
 				g.loopIndex = loopIndex
 				g.ltp = ltp
 				g.err = err
@@ -1826,7 +2143,16 @@ func (g *GRDProc) decodeTemplate2OptNarrow(state *ProgressiveArithDecodeState) J
 			a -= arithQeShifted[st]
 			var bit int
 			if a <= cLimit {
-				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+				bit, a, c = arithStep(cx, st, a, c)
+				shift := uint32(bits.LeadingZeros32(a)) & 31
+				a <<= shift
+				if shift <= ct {
+					c <<= shift
+					ct -= shift
+				} else {
+					c, ct = decoder.renormBytes(c, ct, shift)
+				}
+				cLimit = max(uint32(c>>32), defaultAShifted-1)
 			} else {
 				bit = int(st & 1)
 			}
@@ -1864,7 +2190,16 @@ func (g *GRDProc) decodeTemplate2OptNarrow(state *ProgressiveArithDecodeState) J
 			a -= arithQeShifted[st]
 			var bVal int
 			if a <= cLimit {
-				bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+				bVal, a, c = arithStep(cx, st, a, c)
+				shift := uint32(bits.LeadingZeros32(a)) & 31
+				a <<= shift
+				if shift <= ct {
+					c <<= shift
+					ct -= shift
+				} else {
+					c, ct = decoder.renormBytes(c, ct, shift)
+				}
+				cLimit = max(uint32(c>>32), defaultAShifted-1)
 			} else {
 				bVal = int(st & 1)
 			}
@@ -1878,7 +2213,7 @@ func (g *GRDProc) decodeTemplate2OptNarrow(state *ProgressiveArithDecodeState) J
 	}
 	g.loopIndex = loopIndex
 	g.ltp = ltp
-	decoder.a = a
+	decoder.saveRegs(a, c, ct, cLimit)
 	return JBig2SegmentParseComplete
 }
 
@@ -1903,11 +2238,11 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 		return g.decodeTemplate3OptNarrow(state)
 	}
 	ctxArr := (*[1024]ArithCtx)(gbContexts)
-	a, cLimit := decoder.a, decoder.cLimit
+	a, c, ct, cLimit := decoder.a, decoder.c, decoder.ct, decoder.cLimit
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
-				decoder.a = a
+				decoder.saveRegs(a, c, ct, cLimit)
 				g.err = err
 				return JBig2SegmentError
 			}
@@ -1915,12 +2250,22 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 		h := int32(g.loopIndex)
 		if g.TPGDON {
 			cx := &ctxArr[0x0195]
-			a -= arithQeShifted[cx.state]
+			st := cx.state
+			a -= arithQeShifted[st]
 			var bit int
 			if a <= cLimit {
-				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+				bit, a, c = arithStep(cx, st, a, c)
+				shift := uint32(bits.LeadingZeros32(a)) & 31
+				a <<= shift
+				if shift <= ct {
+					c <<= shift
+					ct -= shift
+				} else {
+					c, ct = decoder.renormBytes(c, ct, shift)
+				}
+				cLimit = max(uint32(c>>32), defaultAShifted-1)
 			} else {
-				bit = int(cx.state & 1)
+				bit = int(st & 1)
 			}
 			if bit != 0 {
 				g.ltp ^= 1
@@ -1950,7 +2295,7 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 		w := int32(0)
 		if skipRow == nil {
 			if complete && interiorBytes > 0 {
-				decoder.a = a
+				decoder.saveRegs(a, c, ct, cLimit)
 				return JBig2SegmentError
 			}
 			if interiorBytes > 0 {
@@ -2020,7 +2365,16 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 								a -= arithQeShifted[st]
 								var bVal int
 								if a <= cLimit {
-									bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+									bVal, a, c = arithStep(cx, st, a, c)
+									shift := uint32(bits.LeadingZeros32(a)) & 31
+									a <<= shift
+									if shift <= ct {
+										c <<= shift
+										ct -= shift
+									} else {
+										c, ct = decoder.renormBytes(c, ct, shift)
+									}
+									cLimit = max(uint32(c>>32), defaultAShifted-1)
 								} else {
 									bVal = int(st & 1)
 								}
@@ -2067,7 +2421,16 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 							a -= arithQeShifted[st]
 							var bVal int
 							if a <= cLimit {
-								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+								bVal, a, c = arithStep(cx, st, a, c)
+								shift := uint32(bits.LeadingZeros32(a)) & 31
+								a <<= shift
+								if shift <= ct {
+									c <<= shift
+									ct -= shift
+								} else {
+									c, ct = decoder.renormBytes(c, ct, shift)
+								}
+								cLimit = max(uint32(c>>32), defaultAShifted-1)
 							} else {
 								bVal = int(st & 1)
 							}
@@ -2096,7 +2459,7 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 					continue
 				}
 				if complete {
-					decoder.a = a
+					decoder.saveRegs(a, c, ct, cLimit)
 					return JBig2SegmentError
 				}
 				window1 := (uint16(r1[idx])<<8 | uint16(r1[idx+1])) << 2
@@ -2126,7 +2489,16 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 						a -= arithQeShifted[st]
 						var bVal int
 						if a <= cLimit {
-							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							bVal, a, c = arithStep(cx, st, a, c)
+							shift := uint32(bits.LeadingZeros32(a)) & 31
+							a <<= shift
+							if shift <= ct {
+								c <<= shift
+								ct -= shift
+							} else {
+								c, ct = decoder.renormBytes(c, ct, shift)
+							}
+							cLimit = max(uint32(c>>32), defaultAShifted-1)
 						} else {
 							bVal = int(st & 1)
 						}
@@ -2143,7 +2515,16 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 							st := cx.state
 							a -= arithQeShifted[st]
 							if a <= cLimit {
-								bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+								bVal, a, c = arithStep(cx, st, a, c)
+								shift := uint32(bits.LeadingZeros32(a)) & 31
+								a <<= shift
+								if shift <= ct {
+									c <<= shift
+									ct -= shift
+								} else {
+									c, ct = decoder.renormBytes(c, ct, shift)
+								}
+								cLimit = max(uint32(c>>32), defaultAShifted-1)
 							} else {
 								bVal = int(st & 1)
 							}
@@ -2163,15 +2544,25 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 			context |= getPixelFromRow(previousRow, w+2, img.width) << 4
 			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
 				if complete {
-					decoder.a = a
+					decoder.saveRegs(a, c, ct, cLimit)
 					return JBig2SegmentError
 				}
 				cx := &ctxArr[context&0x03ff]
-				a -= arithQeShifted[cx.state]
+				st := cx.state
+				a -= arithQeShifted[st]
 				if a <= cLimit {
-					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+					bVal, a, c = arithStep(cx, st, a, c)
+					shift := uint32(bits.LeadingZeros32(a)) & 31
+					a <<= shift
+					if shift <= ct {
+						c <<= shift
+						ct -= shift
+					} else {
+						c, ct = decoder.renormBytes(c, ct, shift)
+					}
+					cLimit = max(uint32(c>>32), defaultAShifted-1)
 				} else {
-					bVal = int(cx.state & 1)
+					bVal = int(st & 1)
 				}
 			}
 			if bVal != 0 {
@@ -2180,7 +2571,7 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 			context = (context<<1)&0x03ee | uint32(bVal)
 		}
 	}
-	decoder.a = a
+	decoder.saveRegs(a, c, ct, cLimit)
 	return JBig2SegmentParseComplete
 }
 
@@ -2191,7 +2582,7 @@ func (g *GRDProc) decodeTemplate3OptNarrow(state *ProgressiveArithDecodeState) J
 	img := *state.Image
 	ctxArr := (*[1024]ArithCtx)(state.GbContexts)
 	decoder := state.ArithDecoder
-	a, cLimit := decoder.a, decoder.cLimit
+	a, c, ct, cLimit := decoder.a, decoder.c, decoder.ct, decoder.cLimit
 	gbw := int32(g.GBW)
 	gbh := g.GBH
 	stride := int(img.stride)
@@ -2211,7 +2602,7 @@ func (g *GRDProc) decodeTemplate3OptNarrow(state *ProgressiveArithDecodeState) J
 	for ; loopIndex < gbh; loopIndex, rowOff = loopIndex+1, rowOff+stride {
 		if loopIndex&63 == 0 {
 			if err := checkContext(ctx); err != nil {
-				decoder.a = a
+				decoder.saveRegs(a, c, ct, cLimit)
 				g.loopIndex = loopIndex
 				g.ltp = ltp
 				g.err = err
@@ -2224,7 +2615,16 @@ func (g *GRDProc) decodeTemplate3OptNarrow(state *ProgressiveArithDecodeState) J
 			a -= arithQeShifted[st]
 			var bit int
 			if a <= cLimit {
-				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+				bit, a, c = arithStep(cx, st, a, c)
+				shift := uint32(bits.LeadingZeros32(a)) & 31
+				a <<= shift
+				if shift <= ct {
+					c <<= shift
+					ct -= shift
+				} else {
+					c, ct = decoder.renormBytes(c, ct, shift)
+				}
+				cLimit = max(uint32(c>>32), defaultAShifted-1)
 			} else {
 				bit = int(st & 1)
 			}
@@ -2258,7 +2658,16 @@ func (g *GRDProc) decodeTemplate3OptNarrow(state *ProgressiveArithDecodeState) J
 			a -= arithQeShifted[st]
 			var bVal int
 			if a <= cLimit {
-				bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+				bVal, a, c = arithStep(cx, st, a, c)
+				shift := uint32(bits.LeadingZeros32(a)) & 31
+				a <<= shift
+				if shift <= ct {
+					c <<= shift
+					ct -= shift
+				} else {
+					c, ct = decoder.renormBytes(c, ct, shift)
+				}
+				cLimit = max(uint32(c>>32), defaultAShifted-1)
 			} else {
 				bVal = int(st & 1)
 			}
@@ -2271,7 +2680,7 @@ func (g *GRDProc) decodeTemplate3OptNarrow(state *ProgressiveArithDecodeState) J
 	}
 	g.loopIndex = loopIndex
 	g.ltp = ltp
-	decoder.a = a
+	decoder.saveRegs(a, c, ct, cLimit)
 	return JBig2SegmentParseComplete
 }
 
@@ -2294,7 +2703,7 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 	canWindow := !(ay0 > 0 || (ay0 == 0 && ax0 >= 0))
 	same0 := ay0 == 0 && ax0 >= -7 && ax0 <= -1
 	dist0 := uint(-ax0 - 1)
-	a, cLimit := decoder.a, decoder.cLimit
+	a, c, ct, cLimit := decoder.a, decoder.c, decoder.ct, decoder.cLimit
 	gbw := int32(g.GBW)
 	width := img.width
 	stride := img.stride
@@ -2320,7 +2729,7 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
-				decoder.a = a
+				decoder.saveRegs(a, c, ct, cLimit)
 				g.err = err
 				return JBig2SegmentError
 			}
@@ -2328,12 +2737,22 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 		h := int32(g.loopIndex)
 		if g.TPGDON {
 			cx := &gbContexts[tpgdCtx]
-			a -= arithQeShifted[cx.state]
+			st := cx.state
+			a -= arithQeShifted[st]
 			var bit int
 			if a <= cLimit {
-				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+				bit, a, c = arithStep(cx, st, a, c)
+				shift := uint32(bits.LeadingZeros32(a)) & 31
+				a <<= shift
+				if shift <= ct {
+					c <<= shift
+					ct -= shift
+				} else {
+					c, ct = decoder.renormBytes(c, ct, shift)
+				}
+				cLimit = max(uint32(c>>32), defaultAShifted-1)
 			} else {
-				bit = int(cx.state & 1)
+				bit = int(st & 1)
 			}
 			if bit != 0 {
 				g.ltp ^= 1
@@ -2390,16 +2809,26 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 			bVal := 0
 			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
 				if complete {
-					decoder.a = a
+					decoder.saveRegs(a, c, ct, cLimit)
 					return JBig2SegmentError
 				}
 				context := baseCtx | getPixelFromRow(at0Row, w+ax0, width)<<atShift
 				cx := &gbContexts[context]
-				a -= arithQeShifted[cx.state]
+				st := cx.state
+				a -= arithQeShifted[st]
 				if a <= cLimit {
-					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+					bVal, a, c = arithStep(cx, st, a, c)
+					shift := uint32(bits.LeadingZeros32(a)) & 31
+					a <<= shift
+					if shift <= ct {
+						c <<= shift
+						ct -= shift
+					} else {
+						c, ct = decoder.renormBytes(c, ct, shift)
+					}
+					cLimit = max(uint32(c>>32), defaultAShifted-1)
 				} else {
-					bVal = int(cx.state & 1)
+					bVal = int(st & 1)
 				}
 			}
 			if bVal != 0 {
@@ -2432,7 +2861,7 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 				continue
 			}
 			if complete {
-				decoder.a = a
+				decoder.saveRegs(a, c, ct, cLimit)
 				return JBig2SegmentError
 			}
 			var atW0 uint16
@@ -2445,12 +2874,22 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 					for range 8 {
 						context := baseCtx | uint32((curHist>>dist0)&1)<<atShift
 						cx := &gbContexts[context]
-						a -= arithQeShifted[cx.state]
+						st := cx.state
+						a -= arithQeShifted[st]
 						var bVal int
 						if a <= cLimit {
-							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							bVal, a, c = arithStep(cx, st, a, c)
+							shift := uint32(bits.LeadingZeros32(a)) & 31
+							a <<= shift
+							if shift <= ct {
+								c <<= shift
+								ct -= shift
+							} else {
+								c, ct = decoder.renormBytes(c, ct, shift)
+							}
+							cLimit = max(uint32(c>>32), defaultAShifted-1)
 						} else {
-							bVal = int(cx.state & 1)
+							bVal = int(st & 1)
 						}
 						outByte = (outByte << 1) | byte(bVal)
 						curHist = (curHist << 1) | uint16(bVal)
@@ -2462,12 +2901,22 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 					for range 8 {
 						context := baseCtx | uint32(atW0>>15)<<atShift
 						cx := &gbContexts[context]
-						a -= arithQeShifted[cx.state]
+						st := cx.state
+						a -= arithQeShifted[st]
 						var bVal int
 						if a <= cLimit {
-							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							bVal, a, c = arithStep(cx, st, a, c)
+							shift := uint32(bits.LeadingZeros32(a)) & 31
+							a <<= shift
+							if shift <= ct {
+								c <<= shift
+								ct -= shift
+							} else {
+								c, ct = decoder.renormBytes(c, ct, shift)
+							}
+							cLimit = max(uint32(c>>32), defaultAShifted-1)
 						} else {
-							bVal = int(cx.state & 1)
+							bVal = int(st & 1)
 						}
 						outByte = (outByte << 1) | byte(bVal)
 						curHist = (curHist << 1) | uint16(bVal)
@@ -2489,11 +2938,21 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 						}
 						context := baseCtx | atBit<<atShift
 						cx := &gbContexts[context]
-						a -= arithQeShifted[cx.state]
+						st := cx.state
+						a -= arithQeShifted[st]
 						if a <= cLimit {
-							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							bVal, a, c = arithStep(cx, st, a, c)
+							shift := uint32(bits.LeadingZeros32(a)) & 31
+							a <<= shift
+							if shift <= ct {
+								c <<= shift
+								ct -= shift
+							} else {
+								c, ct = decoder.renormBytes(c, ct, shift)
+							}
+							cLimit = max(uint32(c>>32), defaultAShifted-1)
 						} else {
-							bVal = int(cx.state & 1)
+							bVal = int(st & 1)
 						}
 					}
 					outByte = (outByte << 1) | byte(bVal)
@@ -2512,16 +2971,26 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 			bVal := 0
 			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
 				if complete {
-					decoder.a = a
+					decoder.saveRegs(a, c, ct, cLimit)
 					return JBig2SegmentError
 				}
 				context := baseCtx | getPixelFromRow(at0Row, w+ax0, width)<<atShift
 				cx := &gbContexts[context]
-				a -= arithQeShifted[cx.state]
+				st := cx.state
+				a -= arithQeShifted[st]
 				if a <= cLimit {
-					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+					bVal, a, c = arithStep(cx, st, a, c)
+					shift := uint32(bits.LeadingZeros32(a)) & 31
+					a <<= shift
+					if shift <= ct {
+						c <<= shift
+						ct -= shift
+					} else {
+						c, ct = decoder.renormBytes(c, ct, shift)
+					}
+					cLimit = max(uint32(c>>32), defaultAShifted-1)
 				} else {
-					bVal = int(cx.state & 1)
+					bVal = int(st & 1)
 				}
 			}
 			if bVal != 0 {
@@ -2530,7 +2999,7 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 			baseCtx = (baseCtx<<1)&ctxMask | getPixelFromRow(row2, w+rowNextDx, width)<<r2Shift | getPixelFromRow(row1, w+rowNextDx, width)<<r1Shift | uint32(bVal)
 		}
 	}
-	decoder.a = a
+	decoder.saveRegs(a, c, ct, cLimit)
 	return JBig2SegmentParseComplete
 }
 
@@ -2550,14 +3019,14 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 	canWindow := !(ay0 > 0 || (ay0 == 0 && ax0 >= 0))
 	same0 := ay0 == 0 && ax0 >= -7 && ax0 <= -1
 	dist0 := uint(-ax0 - 1)
-	a, cLimit := decoder.a, decoder.cLimit
+	a, c, ct, cLimit := decoder.a, decoder.c, decoder.ct, decoder.cLimit
 	gbw := int32(g.GBW)
 	width := img.width
 	stride := img.stride
 	for ; g.loopIndex < g.GBH; g.loopIndex++ {
 		if g.loopIndex&63 == 0 {
 			if err := checkContext(g.ctx); err != nil {
-				decoder.a = a
+				decoder.saveRegs(a, c, ct, cLimit)
 				g.err = err
 				return JBig2SegmentError
 			}
@@ -2565,12 +3034,22 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 		h := int32(g.loopIndex)
 		if g.TPGDON {
 			cx := &gbContexts[0x0195]
-			a -= arithQeShifted[cx.state]
+			st := cx.state
+			a -= arithQeShifted[st]
 			var bit int
 			if a <= cLimit {
-				bit, a, cLimit = decoder.decodeSlowReg(cx, a)
+				bit, a, c = arithStep(cx, st, a, c)
+				shift := uint32(bits.LeadingZeros32(a)) & 31
+				a <<= shift
+				if shift <= ct {
+					c <<= shift
+					ct -= shift
+				} else {
+					c, ct = decoder.renormBytes(c, ct, shift)
+				}
+				cLimit = max(uint32(c>>32), defaultAShifted-1)
 			} else {
-				bit = int(cx.state & 1)
+				bit = int(st & 1)
 			}
 			if bit != 0 {
 				g.ltp ^= 1
@@ -2617,16 +3096,26 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 			bVal := 0
 			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
 				if complete {
-					decoder.a = a
+					decoder.saveRegs(a, c, ct, cLimit)
 					return JBig2SegmentError
 				}
 				context := baseCtx | getPixelFromRow(at0Row, w+ax0, width)<<4
 				cx := &gbContexts[context]
-				a -= arithQeShifted[cx.state]
+				st := cx.state
+				a -= arithQeShifted[st]
 				if a <= cLimit {
-					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+					bVal, a, c = arithStep(cx, st, a, c)
+					shift := uint32(bits.LeadingZeros32(a)) & 31
+					a <<= shift
+					if shift <= ct {
+						c <<= shift
+						ct -= shift
+					} else {
+						c, ct = decoder.renormBytes(c, ct, shift)
+					}
+					cLimit = max(uint32(c>>32), defaultAShifted-1)
 				} else {
-					bVal = int(cx.state & 1)
+					bVal = int(st & 1)
 				}
 			}
 			if bVal != 0 {
@@ -2652,7 +3141,7 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 				continue
 			}
 			if complete {
-				decoder.a = a
+				decoder.saveRegs(a, c, ct, cLimit)
 				return JBig2SegmentError
 			}
 			var atW0 uint16
@@ -2665,12 +3154,22 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 					for range 8 {
 						context := baseCtx | uint32((curHist>>dist0)&1)<<4
 						cx := &gbContexts[context]
-						a -= arithQeShifted[cx.state]
+						st := cx.state
+						a -= arithQeShifted[st]
 						var bVal int
 						if a <= cLimit {
-							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							bVal, a, c = arithStep(cx, st, a, c)
+							shift := uint32(bits.LeadingZeros32(a)) & 31
+							a <<= shift
+							if shift <= ct {
+								c <<= shift
+								ct -= shift
+							} else {
+								c, ct = decoder.renormBytes(c, ct, shift)
+							}
+							cLimit = max(uint32(c>>32), defaultAShifted-1)
 						} else {
-							bVal = int(cx.state & 1)
+							bVal = int(st & 1)
 						}
 						outByte = (outByte << 1) | byte(bVal)
 						curHist = (curHist << 1) | uint16(bVal)
@@ -2681,12 +3180,22 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 					for range 8 {
 						context := baseCtx | uint32(atW0>>15)<<4
 						cx := &gbContexts[context]
-						a -= arithQeShifted[cx.state]
+						st := cx.state
+						a -= arithQeShifted[st]
 						var bVal int
 						if a <= cLimit {
-							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							bVal, a, c = arithStep(cx, st, a, c)
+							shift := uint32(bits.LeadingZeros32(a)) & 31
+							a <<= shift
+							if shift <= ct {
+								c <<= shift
+								ct -= shift
+							} else {
+								c, ct = decoder.renormBytes(c, ct, shift)
+							}
+							cLimit = max(uint32(c>>32), defaultAShifted-1)
 						} else {
-							bVal = int(cx.state & 1)
+							bVal = int(st & 1)
 						}
 						outByte = (outByte << 1) | byte(bVal)
 						curHist = (curHist << 1) | uint16(bVal)
@@ -2707,11 +3216,21 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 						}
 						context := baseCtx | atBit<<4
 						cx := &gbContexts[context]
-						a -= arithQeShifted[cx.state]
+						st := cx.state
+						a -= arithQeShifted[st]
 						if a <= cLimit {
-							bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+							bVal, a, c = arithStep(cx, st, a, c)
+							shift := uint32(bits.LeadingZeros32(a)) & 31
+							a <<= shift
+							if shift <= ct {
+								c <<= shift
+								ct -= shift
+							} else {
+								c, ct = decoder.renormBytes(c, ct, shift)
+							}
+							cLimit = max(uint32(c>>32), defaultAShifted-1)
 						} else {
-							bVal = int(cx.state & 1)
+							bVal = int(st & 1)
 						}
 					}
 					outByte = (outByte << 1) | byte(bVal)
@@ -2729,16 +3248,26 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 			bVal := 0
 			if skipRow == nil || getPixelFromRow(skipRow, w, skipWidth) == 0 {
 				if complete {
-					decoder.a = a
+					decoder.saveRegs(a, c, ct, cLimit)
 					return JBig2SegmentError
 				}
 				context := baseCtx | getPixelFromRow(at0Row, w+ax0, width)<<4
 				cx := &gbContexts[context]
-				a -= arithQeShifted[cx.state]
+				st := cx.state
+				a -= arithQeShifted[st]
 				if a <= cLimit {
-					bVal, a, cLimit = decoder.decodeSlowReg(cx, a)
+					bVal, a, c = arithStep(cx, st, a, c)
+					shift := uint32(bits.LeadingZeros32(a)) & 31
+					a <<= shift
+					if shift <= ct {
+						c <<= shift
+						ct -= shift
+					} else {
+						c, ct = decoder.renormBytes(c, ct, shift)
+					}
+					cLimit = max(uint32(c>>32), defaultAShifted-1)
 				} else {
-					bVal = int(cx.state & 1)
+					bVal = int(st & 1)
 				}
 			}
 			if bVal != 0 {
@@ -2747,6 +3276,6 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 			baseCtx = (baseCtx<<1)&0x03ce | getPixelFromRow(row1, w+2, width)<<5 | uint32(bVal)
 		}
 	}
-	decoder.a = a
+	decoder.saveRegs(a, c, ct, cLimit)
 	return JBig2SegmentParseComplete
 }

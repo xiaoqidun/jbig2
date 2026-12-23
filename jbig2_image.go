@@ -24,12 +24,14 @@ import (
 
 // 图像尾部安全填充字节数、符号字典块尺寸与临时位图对象池分桶参数
 const (
-	imageTailPadding     = 7
-	symbolDataSlabSize   = 65536
-	symbolHeaderSlabSize = 256
-	imagePoolMinShift    = 8
-	imagePoolMaxShift    = 22
-	imagePoolBuckets     = imagePoolMaxShift - imagePoolMinShift + 1
+	imageTailPadding        = 7
+	symbolDataSlabMinSize   = 4096
+	symbolDataSlabMaxSize   = 65536
+	symbolHeaderSlabMinSize = 32
+	symbolHeaderSlabMaxSize = 256
+	imagePoolMinShift       = 8
+	imagePoolMaxShift       = 23
+	imagePoolBuckets        = imagePoolMaxShift - imagePoolMinShift + 1
 )
 
 // imagePools 按2的幂次容量分桶复用短命中间位图的对象池数组
@@ -70,12 +72,14 @@ type PackedBitmap struct {
 	Inverted bool
 }
 
-// imageArena 符号字典批量分配Image头与64KB连续像素块的内存池
+// imageArena 符号字典按需倍增分配Image头与连续像素块的内存池
 type imageArena struct {
 	headers    []Image
 	headerIdx  int
+	headerCap  int
 	slab       []byte
 	slabOffset int
+	slabCap    int
 }
 
 // NewImage 创建新图像
@@ -98,6 +102,170 @@ func NewImage(width, height int32) *Image {
 		stride: stride,
 		data:   data,
 	}
+}
+
+// fillOnes 使用64位字批处理将字节切片全部填充为0xFF
+// 入参: data 目标字节切片
+func fillOnes(data []byte) {
+	n := len(data)
+	idx := 0
+	for ; idx+8 <= n; idx += 8 {
+		binary.LittleEndian.PutUint64(data[idx:], ^uint64(0))
+	}
+	for ; idx < n; idx++ {
+		data[idx] = 0xFF
+	}
+}
+
+// imagePoolBucket 计算所需缓冲区容量对应的对象池分桶索引与2的幂次容量
+// 入参: needCap 所需最小容量
+// 返回: int 桶索引，超限时返回-1, int 桶容量
+func imagePoolBucket(needCap int) (int, int) {
+	if needCap <= 1<<imagePoolMinShift {
+		return 0, 1 << imagePoolMinShift
+	}
+	if needCap > 1<<imagePoolMaxShift {
+		return -1, 0
+	}
+	shift := bits.Len(uint(needCap - 1))
+	return shift - imagePoolMinShift, 1 << shift
+}
+
+// acquirePooledImage 从分桶对象池获取已清零且含尾部安全填充的临时位图
+// 入参: width 宽度, height 高度
+// 返回: *Image 图像
+func acquirePooledImage(width, height int32) *Image {
+	if width <= 0 || height <= 0 {
+		return nil
+	}
+	stride := (width + 7) / 8
+	if stride <= 0 || height > (2147483647-imageTailPadding)/stride {
+		return nil
+	}
+	size := int(stride * height)
+	needCap := size + imageTailPadding
+	bucket, capSize := imagePoolBucket(needCap)
+	if bucket >= 0 {
+		if v := imagePools[bucket].Get(); v != nil {
+			img := v.(*Image)
+			if cap(img.data) >= needCap {
+				clear(img.data[:needCap])
+				img.width = width
+				img.height = height
+				img.stride = stride
+				img.data = img.data[:size]
+				return img
+			}
+		}
+		return &Image{
+			width:  width,
+			height: height,
+			stride: stride,
+			data:   make([]byte, size, capSize),
+		}
+	}
+	return &Image{
+		width:  width,
+		height: height,
+		stride: stride,
+		data:   make([]byte, size, needCap),
+	}
+}
+
+// reusePooledImage 按尺寸复用已持有的池化位图，容量不足时安全归还并重新获取
+// 入参: img 旧池化位图, width 宽度, height 高度
+// 返回: *Image 图像
+func reusePooledImage(img *Image, width, height int32) *Image {
+	if width <= 0 || height <= 0 {
+		return nil
+	}
+	stride := (width + 7) / 8
+	if stride <= 0 || height > (2147483647-imageTailPadding)/stride {
+		return nil
+	}
+	size := int(stride * height)
+	needCap := size + imageTailPadding
+	if img != nil && cap(img.data) >= needCap {
+		clear(img.data[:needCap])
+		img.width = width
+		img.height = height
+		img.stride = stride
+		img.data = img.data[:size]
+		return img
+	}
+	releasePooledImage(img)
+	return acquirePooledImage(width, height)
+}
+
+// releasePooledImage 将临时位图归还至对应的分桶对象池
+// 入参: img 池化位图
+func releasePooledImage(img *Image) {
+	if img == nil {
+		return
+	}
+	c := cap(img.data)
+	if c < 1<<imagePoolMinShift || c > 1<<imagePoolMaxShift || c&(c-1) != 0 {
+		return
+	}
+	bucket := bits.TrailingZeros(uint(c)) - imagePoolMinShift
+	img.width = 0
+	img.height = 0
+	img.stride = 0
+	img.data = img.data[:0]
+	imagePools[bucket].Put(img)
+}
+
+// getPixelFromRow 获取行内像素
+// 入参: row 行数据, x 横坐标, width 行宽度
+// 返回: uint32 像素值
+func getPixelFromRow(row []byte, x, width int32) uint32 {
+	if row == nil || uint32(x) >= uint32(width) {
+		return 0
+	}
+	return uint32((row[x>>3] >> uint(7-(x&7))) & 1)
+}
+
+// getPixelFromRowUnchecked 获取有效坐标的行内像素
+// 入参: row 行数据, x 横坐标
+// 返回: uint32 像素值
+func getPixelFromRowUnchecked(row []byte, x int32) uint32 {
+	return uint32((row[x>>3] >> uint(7-(x&7))) & 1)
+}
+
+// setPixelInRow 设置行内前景像素
+// 入参: row 行数据, x 横坐标
+func setPixelInRow(row []byte, x int32) {
+	row[x>>3] |= 1 << uint(7-(x&7))
+}
+
+// composeBytes 组合连续字节
+// 入参: dst 目标数据, src 源数据, op 组合操作
+func composeBytes(dst, src []byte, op ComposeOp) {
+	n := len(src)
+	if n == 0 {
+		return
+	}
+	composeAlignedRows(dst, src, n, n, n, 1, op)
+}
+
+// composeByte 组合一个字节中的有效位
+// 入参: dst 目标数据, src 源数据, mask 有效位, op 组合操作
+// 返回: byte 组合结果
+func composeByte(dst, src, mask byte, op ComposeOp) byte {
+	var result byte
+	switch op {
+	case ComposeOr:
+		result = dst | src
+	case ComposeAnd:
+		result = dst & src
+	case ComposeXor:
+		result = dst ^ src
+	case ComposeXnor:
+		result = ^(dst ^ src)
+	case ComposeReplace:
+		result = src
+	}
+	return (dst &^ mask) | (result & mask)
 }
 
 // ColorModel 获取标准库颜色模型
@@ -275,15 +443,7 @@ func (i *Image) Fill(v bool) {
 
 // Invert 反转图像像素
 func (i *Image) Invert() {
-	data := i.data
-	n := len(data)
-	idx := 0
-	for ; idx+8 <= n; idx += 8 {
-		binary.LittleEndian.PutUint64(data[idx:], ^binary.LittleEndian.Uint64(data[idx:]))
-	}
-	for ; idx < n; idx++ {
-		data[idx] = ^data[idx]
-	}
+	invertBytes(i.data)
 }
 
 // ComposeTo 将当前图像组合到目标图像
@@ -437,267 +597,6 @@ func (i *Image) CopyLine(h, srcH int32) {
 	copy(i.data[start:end], i.data[srcStart:srcEnd])
 }
 
-// ColorModel 获取标准库颜色模型
-// 返回: color.Model 灰度颜色模型
-func (b PackedBitmap) ColorModel() color.Model {
-	return color.GrayModel
-}
-
-// Bounds 获取标准库图像边界
-// 图像原点为0，尺寸非正时返回空边界
-// 返回: image.Rectangle 图像边界
-func (b PackedBitmap) Bounds() image.Rectangle {
-	if b.Width <= 0 || b.Height <= 0 {
-		return image.Rectangle{}
-	}
-	return image.Rect(0, 0, b.Width, b.Height)
-}
-
-// At 获取标准库像素颜色
-// 依据Inverted解释位值黑白极性，坐标越界或数据不足时返回零值灰度颜色
-// 入参: x 横坐标, y 纵坐标
-// 返回: color.Color 像素颜色
-func (b PackedBitmap) At(x, y int) color.Color {
-	return b.GrayAt(x, y)
-}
-
-// GrayAt 获取标准库灰度像素颜色
-// Inverted为false时位值0为黑色、1为白色，Inverted为true时位值0为白色、1为黑色
-// 坐标越界或数据不足时返回零值灰度颜色
-// 入参: x 横坐标, y 纵坐标
-// 返回: color.Gray 灰度像素颜色
-func (b PackedBitmap) GrayAt(x, y int) color.Gray {
-	if x < 0 || y < 0 || x >= b.Width || y >= b.Height || b.Stride <= 0 {
-		return color.Gray{}
-	}
-	idx := y*b.Stride + (x >> 3)
-	if idx >= len(b.Pix) {
-		return color.Gray{}
-	}
-	bit := (b.Pix[idx] >> uint(7-(x&7))) & 1
-	if b.Inverted {
-		return color.Gray{Y: bit - 1}
-	}
-	return color.Gray{Y: -bit}
-}
-
-// RGBA64At 获取标准库16位RGBA像素颜色
-// Inverted为false时位值0为黑色、1为白色，Inverted为true时位值0为白色、1为黑色
-// 坐标越界或数据不足时返回零值颜色
-// 入参: x 横坐标, y 纵坐标
-// 返回: color.RGBA64 像素颜色
-func (b PackedBitmap) RGBA64At(x, y int) color.RGBA64 {
-	if x < 0 || y < 0 || x >= b.Width || y >= b.Height || b.Stride <= 0 {
-		return color.RGBA64{}
-	}
-	idx := y*b.Stride + (x >> 3)
-	if idx >= len(b.Pix) {
-		return color.RGBA64{}
-	}
-	bit := uint16((b.Pix[idx] >> uint(7-(x&7))) & 1)
-	var v uint16
-	if b.Inverted {
-		v = bit - 1
-	} else {
-		v = -bit
-	}
-	return color.RGBA64{R: v, G: v, B: v, A: 0xffff}
-}
-
-// Opaque 返回图像是否完全不透明
-// 返回: bool 恒返回true
-func (b PackedBitmap) Opaque() bool {
-	return true
-}
-
-// Row 获取指定行的1位打包只读切片
-// 返回长度和容量均为Stride的内部切片，不复制数据，行号越界或存储无效时返回nil
-// 入参: y 纵坐标
-// 返回: []byte 行数据切片
-func (b PackedBitmap) Row(y int) []byte {
-	if y < 0 || y >= b.Height || b.Stride <= 0 {
-		return nil
-	}
-	start := y * b.Stride
-	end := start + b.Stride
-	if end > len(b.Pix) {
-		return nil
-	}
-	return b.Pix[start:end:end]
-}
-
-// ToGoImage 展开为独立的Go标准库8位灰度图像
-// 依据Inverted解释位值黑白极性，尺寸或存储无效时返回nil
-// 返回: *image.Gray 灰度图像
-func (b PackedBitmap) ToGoImage() *image.Gray {
-	if b.Width <= 0 || b.Height <= 0 || b.Stride < (b.Width+7)/8 || int64(b.Stride)*int64(b.Height) > int64(len(b.Pix)) {
-		return nil
-	}
-	img := image.NewGray(image.Rect(0, 0, b.Width, b.Height))
-	expandPackedToGray(img, b.Pix, b.Width, b.Height, b.Stride, b.Inverted)
-	return img
-}
-
-// Packed1Bit 返回1位打包位图的只读底层像素切片、行步长与反相极性标志
-// 尺寸或存储无效时返回nil、0和false；调用方不得修改返回切片
-// 返回: []byte 像素字节切片, int 行字节步长, bool 是否为JBIG2反相极性
-func (b PackedBitmap) Packed1Bit() ([]byte, int, bool) {
-	if b.Width <= 0 || b.Height <= 0 || b.Stride < (b.Width-1)/8+1 || b.Height > len(b.Pix)/b.Stride {
-		return nil, 0, false
-	}
-	size := b.Stride * b.Height
-	return b.Pix[:size:size], b.Stride, b.Inverted
-}
-
-// alloc 从连续块分配已清零且含尾部安全填充的图像
-// 入参: width 宽度, height 高度
-// 返回: *Image 图像
-func (a *imageArena) alloc(width, height int32) *Image {
-	if width <= 0 || height <= 0 {
-		return nil
-	}
-	stride := (width + 7) / 8
-	if stride <= 0 || height > (2147483647-imageTailPadding)/stride {
-		return nil
-	}
-	size := int(stride * height)
-	need := size + imageTailPadding
-	var data []byte
-	if need > symbolDataSlabSize {
-		data = make([]byte, size, need)
-	} else {
-		if len(a.slab)-a.slabOffset < need {
-			a.slab = make([]byte, symbolDataSlabSize)
-			a.slabOffset = 0
-		}
-		start := a.slabOffset
-		data = a.slab[start : start+size : start+need]
-		a.slabOffset = start + need
-	}
-	if a.headerIdx >= len(a.headers) {
-		a.headers = make([]Image, symbolHeaderSlabSize)
-		a.headerIdx = 0
-	}
-	img := &a.headers[a.headerIdx]
-	a.headerIdx++
-	img.width = width
-	img.height = height
-	img.stride = stride
-	img.data = data
-	return img
-}
-
-// fillOnes 使用64位字批处理将字节切片全部填充为0xFF
-// 入参: data 目标字节切片
-func fillOnes(data []byte) {
-	n := len(data)
-	idx := 0
-	for ; idx+8 <= n; idx += 8 {
-		binary.LittleEndian.PutUint64(data[idx:], ^uint64(0))
-	}
-	for ; idx < n; idx++ {
-		data[idx] = 0xFF
-	}
-}
-
-// imagePoolBucket 计算所需缓冲区容量对应的对象池分桶索引与2的幂次容量
-// 入参: needCap 所需最小容量
-// 返回: int 桶索引，超限时返回-1, int 桶容量
-func imagePoolBucket(needCap int) (int, int) {
-	if needCap <= 1<<imagePoolMinShift {
-		return 0, 1 << imagePoolMinShift
-	}
-	if needCap > 1<<imagePoolMaxShift {
-		return -1, 0
-	}
-	shift := bits.Len(uint(needCap - 1))
-	return shift - imagePoolMinShift, 1 << shift
-}
-
-// acquirePooledImage 从分桶对象池获取已清零且含尾部安全填充的短命位图
-// 入参: width 宽度, height 高度
-// 返回: *Image 图像
-func acquirePooledImage(width, height int32) *Image {
-	if width <= 0 || height <= 0 {
-		return nil
-	}
-	stride := (width + 7) / 8
-	if stride <= 0 || height > (2147483647-imageTailPadding)/stride {
-		return nil
-	}
-	size := int(stride * height)
-	needCap := size + imageTailPadding
-	bucket, capSize := imagePoolBucket(needCap)
-	if bucket >= 0 {
-		if v := imagePools[bucket].Get(); v != nil {
-			img := v.(*Image)
-			if cap(img.data) >= needCap {
-				clear(img.data[:needCap])
-				img.width = width
-				img.height = height
-				img.stride = stride
-				img.data = img.data[:size]
-				return img
-			}
-		}
-		return &Image{
-			width:  width,
-			height: height,
-			stride: stride,
-			data:   make([]byte, size, capSize),
-		}
-	}
-	return &Image{
-		width:  width,
-		height: height,
-		stride: stride,
-		data:   make([]byte, size, needCap),
-	}
-}
-
-// reusePooledImage 按尺寸复用已持有的池化位图，容量不足时安全归还并重新获取
-// 入参: img 旧池化位图, width 宽度, height 高度
-// 返回: *Image 图像
-func reusePooledImage(img *Image, width, height int32) *Image {
-	if width <= 0 || height <= 0 {
-		return nil
-	}
-	stride := (width + 7) / 8
-	if stride <= 0 || height > (2147483647-imageTailPadding)/stride {
-		return nil
-	}
-	size := int(stride * height)
-	needCap := size + imageTailPadding
-	if img != nil && cap(img.data) >= needCap {
-		clear(img.data[:needCap])
-		img.width = width
-		img.height = height
-		img.stride = stride
-		img.data = img.data[:size]
-		return img
-	}
-	releasePooledImage(img)
-	return acquirePooledImage(width, height)
-}
-
-// releasePooledImage 将短命位图归还至对应的分桶对象池
-// 入参: img 池化位图
-func releasePooledImage(img *Image) {
-	if img == nil {
-		return
-	}
-	c := cap(img.data)
-	if c < 1<<imagePoolMinShift || c > 1<<imagePoolMaxShift || c&(c-1) != 0 {
-		return
-	}
-	bucket := bits.TrailingZeros(uint(c)) - imagePoolMinShift
-	img.width = 0
-	img.height = 0
-	img.stride = 0
-	img.data = img.data[:0]
-	imagePools[bucket].Put(img)
-}
-
 // row 获取图像行数据
 // 入参: y 纵坐标
 // 返回: []byte 行数据
@@ -707,58 +606,6 @@ func (i *Image) row(y int32) []byte {
 	}
 	start := y * i.stride
 	return i.data[start : start+i.stride]
-}
-
-// getPixelFromRow 获取行内像素
-// 入参: row 行数据, x 横坐标, width 行宽度
-// 返回: uint32 像素值
-func getPixelFromRow(row []byte, x, width int32) uint32 {
-	if row == nil || uint32(x) >= uint32(width) {
-		return 0
-	}
-	return uint32((row[x>>3] >> uint(7-(x&7))) & 1)
-}
-
-// getPixelFromRowUnchecked 获取有效坐标的行内像素
-// 入参: row 行数据, x 横坐标
-// 返回: uint32 像素值
-func getPixelFromRowUnchecked(row []byte, x int32) uint32 {
-	return uint32((row[x>>3] >> uint(7-(x&7))) & 1)
-}
-
-// setPixelInRow 设置行内前景像素
-// 入参: row 行数据, x 横坐标
-func setPixelInRow(row []byte, x int32) {
-	row[x>>3] |= 1 << uint(7-(x&7))
-}
-
-// expandPackedToGray 将1位打包位图按极性展开到目标8位灰度图像
-// 入参: dst 目标灰度图像, pix 打包像素切片, width 宽度, height 高度, stride 行字节数, inverted 是否为0白1黑反相极性
-func expandPackedToGray(dst *image.Gray, pix []byte, width, height, stride int, inverted bool) {
-	fullBytes := width >> 3
-	var xorMask byte
-	if !inverted {
-		xorMask = 0xFF
-	}
-	for y := 0; y < height; y++ {
-		src := pix[y*stride:]
-		out := dst.Pix[y*dst.Stride:]
-		byteIndex := 0
-		for ; byteIndex+4 <= fullBytes; byteIndex += 4 {
-			srcBlock := src[byteIndex : byteIndex+4]
-			dstBlock := out[byteIndex<<3 : (byteIndex+4)<<3]
-			binary.BigEndian.PutUint64(dstBlock, grayByteTable[srcBlock[0]^xorMask])
-			binary.BigEndian.PutUint64(dstBlock[8:], grayByteTable[srcBlock[1]^xorMask])
-			binary.BigEndian.PutUint64(dstBlock[16:], grayByteTable[srcBlock[2]^xorMask])
-			binary.BigEndian.PutUint64(dstBlock[24:], grayByteTable[srcBlock[3]^xorMask])
-		}
-		for ; byteIndex < fullBytes; byteIndex++ {
-			binary.BigEndian.PutUint64(out[byteIndex<<3:], grayByteTable[src[byteIndex]^xorMask])
-		}
-		for x := fullBytes << 3; x < width; x++ {
-			out[x] = (((src[x>>3] ^ xorMask) >> uint(7-(x&7))) & 1) - 1
-		}
-	}
 }
 
 // composeFastTo 使用64位字快路径将完全落在目标范围内的图像合成到目标位置
@@ -777,87 +624,41 @@ func (i *Image) composeFastTo(dst *Image, x, y int32, op ComposeOp) {
 	i.composeWideTo(dst, xByte, y, shift, op)
 }
 
-// composeAlignedTo 将字节对齐的源图像按64位字批量合成到目标图像
+// composeAlignedTo 将字节对齐的源图像按SIMD或64位字批量合成到目标图像
 // 入参: dst 目标图像, xByte 目标字节横偏移, y 目标纵坐标, op 组合操作
 func (i *Image) composeAlignedTo(dst *Image, xByte, y int32, op ComposeOp) {
 	fullBytes := i.width >> 3
 	tailBits := i.width & 7
+	if fullBytes > 0 {
+		composeAlignedRows(dst.data[y*dst.stride+xByte:], i.data, int(dst.stride), int(i.stride), int(fullBytes), int(i.height), op)
+	}
+	if tailBits == 0 {
+		return
+	}
 	tailMask := byte(0xff << uint(8-tailBits))
 	switch op {
 	case ComposeOr:
 		for srcY := int32(0); srcY < i.height; srcY++ {
-			src := i.data[srcY*i.stride:]
-			dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
-			byteIndex := int32(0)
-			for ; byteIndex+8 <= fullBytes; byteIndex += 8 {
-				word := binary.LittleEndian.Uint64(dstRow[byteIndex:]) | binary.LittleEndian.Uint64(src[byteIndex:])
-				binary.LittleEndian.PutUint64(dstRow[byteIndex:], word)
-			}
-			for ; byteIndex < fullBytes; byteIndex++ {
-				dstRow[byteIndex] |= src[byteIndex]
-			}
-			if tailBits != 0 {
-				dstRow[fullBytes] |= src[fullBytes] & tailMask
-			}
+			dst.data[(y+srcY)*dst.stride+xByte+fullBytes] |= i.data[srcY*i.stride+fullBytes] & tailMask
 		}
 	case ComposeAnd:
+		invMask := ^tailMask
 		for srcY := int32(0); srcY < i.height; srcY++ {
-			src := i.data[srcY*i.stride:]
-			dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
-			byteIndex := int32(0)
-			for ; byteIndex+8 <= fullBytes; byteIndex += 8 {
-				word := binary.LittleEndian.Uint64(dstRow[byteIndex:]) & binary.LittleEndian.Uint64(src[byteIndex:])
-				binary.LittleEndian.PutUint64(dstRow[byteIndex:], word)
-			}
-			for ; byteIndex < fullBytes; byteIndex++ {
-				dstRow[byteIndex] &= src[byteIndex]
-			}
-			if tailBits != 0 {
-				dstRow[fullBytes] &= (src[fullBytes] & tailMask) | ^tailMask
-			}
+			dst.data[(y+srcY)*dst.stride+xByte+fullBytes] &= (i.data[srcY*i.stride+fullBytes] & tailMask) | invMask
 		}
 	case ComposeXor:
 		for srcY := int32(0); srcY < i.height; srcY++ {
-			src := i.data[srcY*i.stride:]
-			dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
-			byteIndex := int32(0)
-			for ; byteIndex+8 <= fullBytes; byteIndex += 8 {
-				word := binary.LittleEndian.Uint64(dstRow[byteIndex:]) ^ binary.LittleEndian.Uint64(src[byteIndex:])
-				binary.LittleEndian.PutUint64(dstRow[byteIndex:], word)
-			}
-			for ; byteIndex < fullBytes; byteIndex++ {
-				dstRow[byteIndex] ^= src[byteIndex]
-			}
-			if tailBits != 0 {
-				dstRow[fullBytes] ^= src[fullBytes] & tailMask
-			}
+			dst.data[(y+srcY)*dst.stride+xByte+fullBytes] ^= i.data[srcY*i.stride+fullBytes] & tailMask
 		}
 	case ComposeXnor:
 		for srcY := int32(0); srcY < i.height; srcY++ {
-			src := i.data[srcY*i.stride:]
-			dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
-			byteIndex := int32(0)
-			for ; byteIndex+8 <= fullBytes; byteIndex += 8 {
-				word := ^(binary.LittleEndian.Uint64(dstRow[byteIndex:]) ^ binary.LittleEndian.Uint64(src[byteIndex:]))
-				binary.LittleEndian.PutUint64(dstRow[byteIndex:], word)
-			}
-			for ; byteIndex < fullBytes; byteIndex++ {
-				dstRow[byteIndex] = ^(dstRow[byteIndex] ^ src[byteIndex])
-			}
-			if tailBits != 0 {
-				dstRow[fullBytes] ^= tailMask &^ src[fullBytes]
-			}
+			dst.data[(y+srcY)*dst.stride+xByte+fullBytes] ^= tailMask &^ i.data[srcY*i.stride+fullBytes]
 		}
 	case ComposeReplace:
+		invMask := ^tailMask
 		for srcY := int32(0); srcY < i.height; srcY++ {
-			src := i.data[srcY*i.stride:]
-			dstRow := dst.data[(y+srcY)*dst.stride+xByte:]
-			if fullBytes > 0 {
-				copy(dstRow[:fullBytes], src[:fullBytes])
-			}
-			if tailBits != 0 {
-				dstRow[fullBytes] = (dstRow[fullBytes] &^ tailMask) | (src[fullBytes] & tailMask)
-			}
+			dstIdx := (y+srcY)*dst.stride + xByte + fullBytes
+			dst.data[dstIdx] = (dst.data[dstIdx] & invMask) | (i.data[srcY*i.stride+fullBytes] & tailMask)
 		}
 	}
 }
@@ -1406,48 +1207,6 @@ func (i *Image) composeUnalignedFallbackTo(dst *Image, xByte, y int32, shift uin
 	}
 }
 
-// composeBytes 组合连续字节
-// 入参: dst 目标数据, src 源数据, op 组合操作
-func composeBytes(dst, src []byte, op ComposeOp) {
-	n := len(src)
-	switch op {
-	case ComposeOr:
-		idx := 0
-		for ; idx+8 <= n; idx += 8 {
-			binary.LittleEndian.PutUint64(dst[idx:], binary.LittleEndian.Uint64(dst[idx:])|binary.LittleEndian.Uint64(src[idx:]))
-		}
-		for ; idx < n; idx++ {
-			dst[idx] |= src[idx]
-		}
-	case ComposeAnd:
-		idx := 0
-		for ; idx+8 <= n; idx += 8 {
-			binary.LittleEndian.PutUint64(dst[idx:], binary.LittleEndian.Uint64(dst[idx:])&binary.LittleEndian.Uint64(src[idx:]))
-		}
-		for ; idx < n; idx++ {
-			dst[idx] &= src[idx]
-		}
-	case ComposeXor:
-		idx := 0
-		for ; idx+8 <= n; idx += 8 {
-			binary.LittleEndian.PutUint64(dst[idx:], binary.LittleEndian.Uint64(dst[idx:])^binary.LittleEndian.Uint64(src[idx:]))
-		}
-		for ; idx < n; idx++ {
-			dst[idx] ^= src[idx]
-		}
-	case ComposeXnor:
-		idx := 0
-		for ; idx+8 <= n; idx += 8 {
-			binary.LittleEndian.PutUint64(dst[idx:], ^(binary.LittleEndian.Uint64(dst[idx:]) ^ binary.LittleEndian.Uint64(src[idx:])))
-		}
-		for ; idx < n; idx++ {
-			dst[idx] = ^(dst[idx] ^ src[idx])
-		}
-	case ComposeReplace:
-		copy(dst, src)
-	}
-}
-
 // readBits 读取同一行内最多8位
 // 入参: x 横坐标, y 纵坐标, count 位数
 // 返回: byte 位数据
@@ -1461,22 +1220,181 @@ func (i *Image) readBits(x, y, count int32) byte {
 	return byte(bits >> uint(16-shift-count))
 }
 
-// composeByte 组合一个字节中的有效位
-// 入参: dst 目标数据, src 源数据, mask 有效位, op 组合操作
-// 返回: byte 组合结果
-func composeByte(dst, src, mask byte, op ComposeOp) byte {
-	var result byte
-	switch op {
-	case ComposeOr:
-		result = dst | src
-	case ComposeAnd:
-		result = dst & src
-	case ComposeXor:
-		result = dst ^ src
-	case ComposeXnor:
-		result = ^(dst ^ src)
-	case ComposeReplace:
-		result = src
+// ColorModel 获取标准库颜色模型
+// 返回: color.Model 灰度颜色模型
+func (b PackedBitmap) ColorModel() color.Model {
+	return color.GrayModel
+}
+
+// Bounds 获取标准库图像边界
+// 图像原点为0，尺寸非正时返回空边界
+// 返回: image.Rectangle 图像边界
+func (b PackedBitmap) Bounds() image.Rectangle {
+	if b.Width <= 0 || b.Height <= 0 {
+		return image.Rectangle{}
 	}
-	return (dst &^ mask) | (result & mask)
+	return image.Rect(0, 0, b.Width, b.Height)
+}
+
+// At 获取标准库像素颜色
+// 依据Inverted解释位值黑白极性，坐标越界或数据不足时返回零值灰度颜色
+// 入参: x 横坐标, y 纵坐标
+// 返回: color.Color 像素颜色
+func (b PackedBitmap) At(x, y int) color.Color {
+	return b.GrayAt(x, y)
+}
+
+// GrayAt 获取标准库灰度像素颜色
+// Inverted为false时位值0为黑色、1为白色，Inverted为true时位值0为白色、1为黑色
+// 坐标越界或数据不足时返回零值灰度颜色
+// 入参: x 横坐标, y 纵坐标
+// 返回: color.Gray 灰度像素颜色
+func (b PackedBitmap) GrayAt(x, y int) color.Gray {
+	if x < 0 || y < 0 || x >= b.Width || y >= b.Height || b.Stride <= 0 {
+		return color.Gray{}
+	}
+	idx := y*b.Stride + (x >> 3)
+	if idx >= len(b.Pix) {
+		return color.Gray{}
+	}
+	bit := (b.Pix[idx] >> uint(7-(x&7))) & 1
+	if b.Inverted {
+		return color.Gray{Y: bit - 1}
+	}
+	return color.Gray{Y: -bit}
+}
+
+// RGBA64At 获取标准库16位RGBA像素颜色
+// Inverted为false时位值0为黑色、1为白色，Inverted为true时位值0为白色、1为黑色
+// 坐标越界或数据不足时返回零值颜色
+// 入参: x 横坐标, y 纵坐标
+// 返回: color.RGBA64 像素颜色
+func (b PackedBitmap) RGBA64At(x, y int) color.RGBA64 {
+	if x < 0 || y < 0 || x >= b.Width || y >= b.Height || b.Stride <= 0 {
+		return color.RGBA64{}
+	}
+	idx := y*b.Stride + (x >> 3)
+	if idx >= len(b.Pix) {
+		return color.RGBA64{}
+	}
+	bit := uint16((b.Pix[idx] >> uint(7-(x&7))) & 1)
+	var v uint16
+	if b.Inverted {
+		v = bit - 1
+	} else {
+		v = -bit
+	}
+	return color.RGBA64{R: v, G: v, B: v, A: 0xffff}
+}
+
+// Opaque 返回图像是否完全不透明
+// 返回: bool 恒返回true
+func (b PackedBitmap) Opaque() bool {
+	return true
+}
+
+// Row 获取指定行的1位打包只读切片
+// 返回长度和容量均为Stride的内部切片，不复制数据，行号越界或存储无效时返回nil
+// 入参: y 纵坐标
+// 返回: []byte 行数据切片
+func (b PackedBitmap) Row(y int) []byte {
+	if y < 0 || y >= b.Height || b.Stride <= 0 {
+		return nil
+	}
+	start := y * b.Stride
+	end := start + b.Stride
+	if end > len(b.Pix) {
+		return nil
+	}
+	return b.Pix[start:end:end]
+}
+
+// ToGoImage 展开为独立的Go标准库8位灰度图像
+// 依据Inverted解释位值黑白极性，尺寸或存储无效时返回nil
+// 返回: *image.Gray 灰度图像
+func (b PackedBitmap) ToGoImage() *image.Gray {
+	if b.Width <= 0 || b.Height <= 0 || b.Stride < (b.Width+7)/8 || int64(b.Stride)*int64(b.Height) > int64(len(b.Pix)) {
+		return nil
+	}
+	img := image.NewGray(image.Rect(0, 0, b.Width, b.Height))
+	expandPackedToGray(img, b.Pix, b.Width, b.Height, b.Stride, b.Inverted)
+	return img
+}
+
+// Packed1Bit 返回1位打包位图的只读底层像素切片、行步长与反相极性标志
+// 尺寸或存储无效时返回nil、0和false；调用方不得修改返回切片
+// 返回: []byte 像素字节切片, int 行字节步长, bool 是否为JBIG2反相极性
+func (b PackedBitmap) Packed1Bit() ([]byte, int, bool) {
+	if b.Width <= 0 || b.Height <= 0 || b.Stride < (b.Width-1)/8+1 || b.Height > len(b.Pix)/b.Stride {
+		return nil, 0, false
+	}
+	size := b.Stride * b.Height
+	return b.Pix[:size:size], b.Stride, b.Inverted
+}
+
+// hint 按预期符号数量设置首批Image头切片容量，避免小字典过度预分配
+// 入参: expectedSyms 预期新符号数量
+func (a *imageArena) hint(expectedSyms uint32) {
+	if expectedSyms > 0 && expectedSyms < symbolHeaderSlabMinSize && a.headers == nil {
+		a.headerCap = int(expectedSyms)
+	}
+}
+
+// alloc 从按需倍增的连续块分配已清零且含尾部安全填充的图像
+// 入参: width 宽度, height 高度
+// 返回: *Image 图像
+func (a *imageArena) alloc(width, height int32) *Image {
+	if width <= 0 || height <= 0 {
+		return nil
+	}
+	stride := (width + 7) / 8
+	if stride <= 0 || height > (2147483647-imageTailPadding)/stride {
+		return nil
+	}
+	size := int(stride * height)
+	need := size + imageTailPadding
+	var data []byte
+	if need > symbolDataSlabMaxSize {
+		data = make([]byte, size, need)
+	} else {
+		if len(a.slab)-a.slabOffset < need {
+			nextCap := a.slabCap << 1
+			if nextCap == 0 {
+				nextCap = symbolDataSlabMinSize
+			}
+			if nextCap < need {
+				nextCap = 1 << bits.Len(uint(need-1))
+			}
+			if nextCap > symbolDataSlabMaxSize {
+				nextCap = symbolDataSlabMaxSize
+			}
+			a.slab = make([]byte, nextCap)
+			a.slabCap = nextCap
+			a.slabOffset = 0
+		}
+		start := a.slabOffset
+		data = a.slab[start : start+size : start+need]
+		a.slabOffset = start + need
+	}
+	if a.headerIdx >= len(a.headers) {
+		nextHeaders := a.headerCap << 1
+		if a.headers == nil && a.headerCap > 0 {
+			nextHeaders = a.headerCap
+		} else if nextHeaders == 0 {
+			nextHeaders = symbolHeaderSlabMinSize
+		}
+		if nextHeaders > symbolHeaderSlabMaxSize {
+			nextHeaders = symbolHeaderSlabMaxSize
+		}
+		a.headers = make([]Image, nextHeaders)
+		a.headerCap = nextHeaders
+		a.headerIdx = 0
+	}
+	img := &a.headers[a.headerIdx]
+	a.headerIdx++
+	img.width = width
+	img.height = height
+	img.stride = stride
+	img.data = data
+	return img
 }

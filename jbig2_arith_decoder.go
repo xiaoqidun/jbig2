@@ -165,6 +165,142 @@ type trdArithIntDecoders struct {
 	iaid  ArithIaidDecoder
 }
 
+// NewArithDecoder 创建算术解码器
+// 入参: stream 位流
+// 返回: *ArithDecoder 解码器
+func NewArithDecoder(stream *BitStream) *ArithDecoder {
+	ad := &ArithDecoder{}
+	ad.reset(stream)
+	return ad
+}
+
+// NewArithIntDecoder 创建算术整数解码器
+// 返回: *ArithIntDecoder 解码器
+func NewArithIntDecoder() *ArithIntDecoder {
+	return &ArithIntDecoder{}
+}
+
+// NewArithIaidDecoder 创建符号标识的算术解码器
+// 入参: sbsymCodeLen 符号编码长度
+// 返回: *ArithIaidDecoder 解码器, error 错误信息
+func NewArithIaidDecoder(sbsymCodeLen uint8) (*ArithIaidDecoder, error) {
+	if sbsymCodeLen > maxIaidCodeLen {
+		return nil, errors.New("iaid code length exceeds limit")
+	}
+	return &ArithIaidDecoder{iaid: make([]ArithCtx, 1<<sbsymCodeLen), sbsymCodeLen: sbsymCodeLen}, nil
+}
+
+// arithStep 在区间低于快速阈值时更新概率状态并返回归一化前的区间A与码字C
+// 入参: cx 上下文, st 上下文原状态, a 预减后的区间寄存器值, c 码字寄存器值
+// 返回: int 解码位值, uint32 区间寄存器A, uint64 扣除后的码字寄存器C
+func arithStep(cx *ArithCtx, st uint8, a uint32, c uint64) (int, uint32, uint64) {
+	packed := arithDecodeStates[st]
+	qe := uint32(packed >> 32)
+	a64 := uint64(a) << 32
+	cGeA := c >= a64
+	var diff uint32
+	if cGeA != (a < qe) {
+		diff = 1
+	}
+	if cGeA {
+		c -= a64
+		a = qe
+	}
+	cx.state = uint8(packed >> (diff << 3))
+	return int(st&1) ^ int(diff), a, c
+}
+
+// advancePastArithTerminator 将位流定位到算术编码终止标记之后
+// 入参: stream 位流
+func advancePastArithTerminator(stream *BitStream) {
+	stream.AlignByte()
+	rem := stream.GetPointer()
+	for i := 0; i+1 < len(rem); i++ {
+		if rem[i] == 0xff && rem[i+1] > 0x8f {
+			stream.AddOffset(uint32(i + 2))
+			return
+		}
+	}
+	stream.AddOffset(2)
+}
+
+// acquireArithCtx 按模板上下文上限从分桶对象池获取已清零的算术上下文切片
+// 入参: size 上下文长度
+// 返回: []ArithCtx 上下文切片, any 归还凭证
+func acquireArithCtx(size int) ([]ArithCtx, any) {
+	switch {
+	case size <= 0:
+		return nil, nil
+	case size <= 1024:
+		p := arithCtx1KPool.Get().(*[1024]ArithCtx)
+		return p[:size], p
+	case size <= 8192:
+		p := arithCtx8KPool.Get().(*[8192]ArithCtx)
+		return p[:size], p
+	case size <= 65536:
+		p := arithCtx64KPool.Get().(*[65536]ArithCtx)
+		return p[:size], p
+	default:
+		return make([]ArithCtx, size), nil
+	}
+}
+
+// releaseArithCtx 清空算术上下文并归还对象池
+// 入参: pooled 归还凭证
+func releaseArithCtx(pooled any) {
+	switch p := pooled.(type) {
+	case *[65536]ArithCtx:
+		clear(p[:])
+		arithCtx64KPool.Put(p)
+	case *[8192]ArithCtx:
+		clear(p[:])
+		arithCtx8KPool.Put(p)
+	case *[1024]ArithCtx:
+		clear(p[:])
+		arithCtx1KPool.Put(p)
+	}
+}
+
+// acquireSDDArithIntDecoders 从对象池获取已清零的符号字典算术整数解码器组
+// 返回: *sddArithIntDecoders 整数解码器组
+func acquireSDDArithIntDecoders() *sddArithIntDecoders {
+	return sddArithIntPool.Get().(*sddArithIntDecoders)
+}
+
+// releaseSDDArithIntDecoders 清空符号字典算术整数解码器组并归还对象池
+// 入参: dec 整数解码器组
+func releaseSDDArithIntDecoders(dec *sddArithIntDecoders) {
+	iaid := dec.iaid.iaid
+	if cap(iaid) <= maxPooledIaidSize {
+		clear(iaid)
+	} else {
+		iaid = nil
+	}
+	*dec = sddArithIntDecoders{}
+	dec.iaid.iaid = iaid
+	sddArithIntPool.Put(dec)
+}
+
+// acquireTRDArithIntDecoders 从对象池获取已清零的文本区域算术整数解码器组
+// 返回: *trdArithIntDecoders 整数解码器组
+func acquireTRDArithIntDecoders() *trdArithIntDecoders {
+	return trdArithIntPool.Get().(*trdArithIntDecoders)
+}
+
+// releaseTRDArithIntDecoders 清空文本区域算术整数解码器组并归还对象池
+// 入参: dec 整数解码器组
+func releaseTRDArithIntDecoders(dec *trdArithIntDecoders) {
+	iaid := dec.iaid.iaid
+	if cap(iaid) <= maxPooledIaidSize {
+		clear(iaid)
+	} else {
+		iaid = nil
+	}
+	*dec = trdArithIntDecoders{}
+	dec.iaid.iaid = iaid
+	trdArithIntPool.Put(dec)
+}
+
 // DecodeNLPS 返回当前低概率符号并转移到对应的后继状态
 // 入参: qe 概率估计及状态转移参数
 // 返回: int 解码值
@@ -199,15 +335,6 @@ func (c *ArithCtx) I() uint8 {
 	return c.state >> 1
 }
 
-// NewArithDecoder 创建算术解码器
-// 入参: stream 位流
-// 返回: *ArithDecoder 解码器
-func NewArithDecoder(stream *BitStream) *ArithDecoder {
-	ad := &ArithDecoder{}
-	ad.reset(stream)
-	return ad
-}
-
 // Decode 解码一个二进制符号并更新上下文
 // 入参: cx 上下文
 // 返回: int 解码后的位值
@@ -215,7 +342,17 @@ func (ad *ArithDecoder) Decode(cx *ArithCtx) int {
 	st := cx.state
 	a := ad.a - arithQeShifted[st]
 	if a <= ad.cLimit {
-		bVal, _, _ := ad.decodeSlowReg(cx, a)
+		bVal, na, c := arithStep(cx, st, a, ad.c)
+		shift := uint32(bits.LeadingZeros32(na)) & 31
+		na <<= shift
+		ct := ad.ct
+		if shift <= ct {
+			c <<= shift
+			ct -= shift
+		} else {
+			c, ct = ad.renormBytes(c, ct, shift)
+		}
+		ad.saveRegs(na, c, ct, max(uint32(c>>32), defaultAShifted-1))
 		return bVal
 	}
 	ad.a = a
@@ -229,124 +366,13 @@ func (ad *ArithDecoder) IsComplete() bool {
 	return ad.complete
 }
 
-// NewArithIntDecoder 创建算术整数解码器
-// 返回: *ArithIntDecoder 解码器
-func NewArithIntDecoder() *ArithIntDecoder {
-	return &ArithIntDecoder{}
-}
-
-// Decode 解码算术整数
-// 入参: decoder 算术解码器
-// 返回: int32 整数值, bool 是否为有效数值，遇到OOB标志时返回0和false
-func (aid *ArithIntDecoder) Decode(decoder *ArithDecoder) (int32, bool) {
-	a, cLimit := decoder.a, decoder.cLimit
-	prev := 1
-	cx := &aid.iax[prev]
-	st := cx.state
-	a -= arithQeShifted[st]
-	var s int
-	if a <= cLimit {
-		s, a, cLimit = decoder.decodeSlowReg(cx, a)
-	} else {
-		s = int(st & 1)
-	}
-	prev = (prev << 1) | s
-	idx := len(kArithIntDecodeData) - 1
-	for depth := 0; depth < idx; depth++ {
-		cx = &aid.iax[prev&511]
-		st = cx.state
-		a -= arithQeShifted[st]
-		var d int
-		if a <= cLimit {
-			d, a, cLimit = decoder.decodeSlowReg(cx, a)
-		} else {
-			d = int(st & 1)
-		}
-		prev = (prev << 1) | d
-		if d == 0 {
-			idx = depth
-			break
-		}
-	}
-	nTemp := 0
-	for i := 0; i < kArithIntDecodeData[idx].nNeedBits; i++ {
-		cx = &aid.iax[prev&511]
-		st = cx.state
-		a -= arithQeShifted[st]
-		var d int
-		if a <= cLimit {
-			d, a, cLimit = decoder.decodeSlowReg(cx, a)
-		} else {
-			d = int(st & 1)
-		}
-		prev = (prev << 1) | d
-		if prev >= 256 {
-			prev = (prev & 511) | 256
-		}
-		nTemp = (nTemp << 1) | d
-	}
-	decoder.a = a
-	val := kArithIntDecodeData[idx].nValue + int32(nTemp)
-	if s == 1 && val > 0 {
-		val = -val
-	}
-	if s == 1 && val == 0 {
-		return 0, false
-	}
-	return val, true
-}
-
-// NewArithIaidDecoder 创建符号标识的算术解码器
-// 入参: sbsymCodeLen 符号编码长度
-// 返回: *ArithIaidDecoder 解码器, error 错误信息
-func NewArithIaidDecoder(sbsymCodeLen uint8) (*ArithIaidDecoder, error) {
-	if sbsymCodeLen > maxIaidCodeLen {
-		return nil, errors.New("iaid code length exceeds limit")
-	}
-	return &ArithIaidDecoder{iaid: make([]ArithCtx, 1<<sbsymCodeLen), sbsymCodeLen: sbsymCodeLen}, nil
-}
-
-// Decode 解码符号标识
-// 入参: decoder 算术解码器
-// 返回: uint32 解码值, error 错误信息
-func (aid *ArithIaidDecoder) Decode(decoder *ArithDecoder) (uint32, error) {
-	if aid == nil || aid.sbsymCodeLen > maxIaidCodeLen || len(aid.iaid) < 1<<aid.sbsymCodeLen {
-		return 0, errors.New("invalid iaid decoder")
-	}
-	iaid := aid.iaid[:1<<aid.sbsymCodeLen]
-	a, cLimit := decoder.a, decoder.cLimit
-	prev := 1
-	for i := uint8(0); i < aid.sbsymCodeLen; i++ {
-		cx := &iaid[prev]
-		st := cx.state
-		a -= arithQeShifted[st]
-		var d int
-		if a <= cLimit {
-			d, a, cLimit = decoder.decodeSlowReg(cx, a)
-		} else {
-			d = int(st & 1)
-		}
-		prev = (prev << 1) | d
-	}
-	decoder.a = a
-	return uint32(prev - (1 << aid.sbsymCodeLen)), nil
-}
-
-// prepare 按编码位宽调整并复用符号标识解码器上下文切片
-// 入参: codeLen 符号编码位宽
-// 返回: error 错误信息
-func (aid *ArithIaidDecoder) prepare(codeLen uint8) error {
-	if codeLen > maxIaidCodeLen {
-		return errors.New("iaid code length exceeds limit")
-	}
-	size := 1 << codeLen
-	if cap(aid.iaid) < size {
-		aid.iaid = make([]ArithCtx, size)
-	} else {
-		aid.iaid = aid.iaid[:size]
-	}
-	aid.sbsymCodeLen = codeLen
-	return nil
+// saveRegs 将循环内寄存器化的算术解码状态写回解码器结构体
+// 入参: a 区间寄存器, c 码字寄存器, ct 剩余可用位数, cLimit 快速路径阈值
+func (ad *ArithDecoder) saveRegs(a uint32, c uint64, ct, cLimit uint32) {
+	ad.a = a
+	ad.c = c
+	ad.ct = ct
+	ad.cLimit = cLimit
 }
 
 // streamPos 计算与逐字节规范等价的当前位流字节偏移
@@ -392,45 +418,6 @@ func (ad *ArithDecoder) reset(stream *BitStream) {
 		}
 	}
 	ad.cLimit = max(uint32(ad.c>>32), defaultAShifted-1)
-}
-
-// decodeSlowReg 使用寄存器化的A值执行慢路径解码并返回更新后的寄存器状态
-// 入参: cx 上下文, a 预减后的区间寄存器值
-// 返回: int 解码位值, uint32 区间寄存器A, uint32 快速路径阈值
-func (ad *ArithDecoder) decodeSlowReg(cx *ArithCtx, a uint32) (int, uint32, uint32) {
-	c := ad.c
-	ct := ad.ct
-	st := cx.state
-	packed := arithDecodeStates[st]
-	qeValue := uint32(packed >> 32)
-	mps := int(st & 1)
-	aLtQe := a < qeValue
-	a64 := uint64(a) << 32
-	cGeA := c >= a64
-	if cGeA {
-		c -= a64
-		a = qeValue
-	}
-	var diff uint32
-	if cGeA != aLtQe {
-		diff = 1
-	}
-	mps ^= int(diff)
-	cx.state = uint8(packed >> (diff << 3))
-	shift := uint32(bits.LeadingZeros32(a)) & 31
-	a <<= shift
-	if shift <= ct {
-		c <<= shift
-		ct -= shift
-	} else {
-		c, ct = ad.renormBytes(c, ct, shift)
-	}
-	cLimit := max(uint32(c>>32), defaultAShifted-1)
-	ad.a = a
-	ad.c = c
-	ad.ct = ct
-	ad.cLimit = cLimit
-	return mps, a, cLimit
 }
 
 // renormBytes 在64位码字寄存器内批量补充字节完成算术解码归一化
@@ -544,93 +531,142 @@ func (ad *ArithDecoder) byteIn() {
 	ad.ct = 8
 }
 
-// advancePastArithTerminator 将位流定位到算术编码终止标记之后
-// 入参: stream 位流
-func advancePastArithTerminator(stream *BitStream) {
-	stream.AlignByte()
-	rem := stream.GetPointer()
-	for i := 0; i+1 < len(rem); i++ {
-		if rem[i] == 0xff && rem[i+1] > 0x8f {
-			stream.AddOffset(uint32(i + 2))
-			return
+// Decode 解码算术整数
+// 入参: decoder 算术解码器
+// 返回: int32 整数值, bool 是否为有效数值，遇到OOB标志时返回0和false
+func (aid *ArithIntDecoder) Decode(decoder *ArithDecoder) (int32, bool) {
+	a, c, ct, cLimit := decoder.a, decoder.c, decoder.ct, decoder.cLimit
+	prev := 1
+	cx := &aid.iax[prev]
+	st := cx.state
+	a -= arithQeShifted[st]
+	var s int
+	if a <= cLimit {
+		s, a, c = arithStep(cx, st, a, c)
+		shift := uint32(bits.LeadingZeros32(a)) & 31
+		a <<= shift
+		if shift <= ct {
+			c <<= shift
+			ct -= shift
+		} else {
+			c, ct = decoder.renormBytes(c, ct, shift)
+		}
+		cLimit = max(uint32(c>>32), defaultAShifted-1)
+	} else {
+		s = int(st & 1)
+	}
+	prev = (prev << 1) | s
+	idx := len(kArithIntDecodeData) - 1
+	for depth := 0; depth < idx; depth++ {
+		cx = &aid.iax[prev&511]
+		st = cx.state
+		a -= arithQeShifted[st]
+		var d int
+		if a <= cLimit {
+			d, a, c = arithStep(cx, st, a, c)
+			shift := uint32(bits.LeadingZeros32(a)) & 31
+			a <<= shift
+			if shift <= ct {
+				c <<= shift
+				ct -= shift
+			} else {
+				c, ct = decoder.renormBytes(c, ct, shift)
+			}
+			cLimit = max(uint32(c>>32), defaultAShifted-1)
+		} else {
+			d = int(st & 1)
+		}
+		prev = (prev << 1) | d
+		if d == 0 {
+			idx = depth
+			break
 		}
 	}
-	stream.AddOffset(2)
-}
-
-// acquireArithCtx 从对象池获取已清零的算术上下文切片
-// 入参: size 上下文长度
-// 返回: []ArithCtx 上下文切片, any 归还凭证
-func acquireArithCtx(size int) ([]ArithCtx, any) {
-	switch size {
-	case 65536:
-		p := arithCtx64KPool.Get().(*[65536]ArithCtx)
-		return p[:], p
-	case 8192:
-		p := arithCtx8KPool.Get().(*[8192]ArithCtx)
-		return p[:], p
-	case 1024:
-		p := arithCtx1KPool.Get().(*[1024]ArithCtx)
-		return p[:], p
-	case 0:
-		return nil, nil
-	default:
-		return make([]ArithCtx, size), nil
+	nTemp := 0
+	for i := 0; i < kArithIntDecodeData[idx].nNeedBits; i++ {
+		cx = &aid.iax[prev&511]
+		st = cx.state
+		a -= arithQeShifted[st]
+		var d int
+		if a <= cLimit {
+			d, a, c = arithStep(cx, st, a, c)
+			shift := uint32(bits.LeadingZeros32(a)) & 31
+			a <<= shift
+			if shift <= ct {
+				c <<= shift
+				ct -= shift
+			} else {
+				c, ct = decoder.renormBytes(c, ct, shift)
+			}
+			cLimit = max(uint32(c>>32), defaultAShifted-1)
+		} else {
+			d = int(st & 1)
+		}
+		prev = (prev << 1) | d
+		if prev >= 256 {
+			prev = (prev & 511) | 256
+		}
+		nTemp = (nTemp << 1) | d
 	}
-}
-
-// releaseArithCtx 清空算术上下文并归还对象池
-// 入参: pooled 归还凭证
-func releaseArithCtx(pooled any) {
-	switch p := pooled.(type) {
-	case *[65536]ArithCtx:
-		clear(p[:])
-		arithCtx64KPool.Put(p)
-	case *[8192]ArithCtx:
-		clear(p[:])
-		arithCtx8KPool.Put(p)
-	case *[1024]ArithCtx:
-		clear(p[:])
-		arithCtx1KPool.Put(p)
+	decoder.saveRegs(a, c, ct, cLimit)
+	val := kArithIntDecodeData[idx].nValue + int32(nTemp)
+	if s == 1 && val > 0 {
+		val = -val
 	}
+	if s == 1 && val == 0 {
+		return 0, false
+	}
+	return val, true
 }
 
-// acquireSDDArithIntDecoders 从对象池获取已清零的符号字典算术整数解码器组
-// 返回: *sddArithIntDecoders 整数解码器组
-func acquireSDDArithIntDecoders() *sddArithIntDecoders {
-	return sddArithIntPool.Get().(*sddArithIntDecoders)
+// Decode 解码符号标识
+// 入参: decoder 算术解码器
+// 返回: uint32 解码值, error 错误信息
+func (aid *ArithIaidDecoder) Decode(decoder *ArithDecoder) (uint32, error) {
+	if aid == nil || aid.sbsymCodeLen > maxIaidCodeLen || len(aid.iaid) < 1<<aid.sbsymCodeLen {
+		return 0, errors.New("invalid iaid decoder")
+	}
+	iaid := aid.iaid[:1<<aid.sbsymCodeLen]
+	a, c, ct, cLimit := decoder.a, decoder.c, decoder.ct, decoder.cLimit
+	prev := 1
+	for i := uint8(0); i < aid.sbsymCodeLen; i++ {
+		cx := &iaid[prev]
+		st := cx.state
+		a -= arithQeShifted[st]
+		var d int
+		if a <= cLimit {
+			d, a, c = arithStep(cx, st, a, c)
+			shift := uint32(bits.LeadingZeros32(a)) & 31
+			a <<= shift
+			if shift <= ct {
+				c <<= shift
+				ct -= shift
+			} else {
+				c, ct = decoder.renormBytes(c, ct, shift)
+			}
+			cLimit = max(uint32(c>>32), defaultAShifted-1)
+		} else {
+			d = int(st & 1)
+		}
+		prev = (prev << 1) | d
+	}
+	decoder.saveRegs(a, c, ct, cLimit)
+	return uint32(prev - (1 << aid.sbsymCodeLen)), nil
 }
 
-// releaseSDDArithIntDecoders 清空符号字典算术整数解码器组并归还对象池
-// 入参: dec 整数解码器组
-func releaseSDDArithIntDecoders(dec *sddArithIntDecoders) {
-	iaid := dec.iaid.iaid
-	if cap(iaid) <= maxPooledIaidSize {
-		clear(iaid)
+// prepare 按编码位宽调整并复用符号标识解码器上下文切片
+// 入参: codeLen 符号编码位宽
+// 返回: error 错误信息
+func (aid *ArithIaidDecoder) prepare(codeLen uint8) error {
+	if codeLen > maxIaidCodeLen {
+		return errors.New("iaid code length exceeds limit")
+	}
+	size := 1 << codeLen
+	if cap(aid.iaid) < size {
+		aid.iaid = make([]ArithCtx, size)
 	} else {
-		iaid = nil
+		aid.iaid = aid.iaid[:size]
 	}
-	*dec = sddArithIntDecoders{}
-	dec.iaid.iaid = iaid
-	sddArithIntPool.Put(dec)
-}
-
-// acquireTRDArithIntDecoders 从对象池获取已清零的文本区域算术整数解码器组
-// 返回: *trdArithIntDecoders 整数解码器组
-func acquireTRDArithIntDecoders() *trdArithIntDecoders {
-	return trdArithIntPool.Get().(*trdArithIntDecoders)
-}
-
-// releaseTRDArithIntDecoders 清空文本区域算术整数解码器组并归还对象池
-// 入参: dec 整数解码器组
-func releaseTRDArithIntDecoders(dec *trdArithIntDecoders) {
-	iaid := dec.iaid.iaid
-	if cap(iaid) <= maxPooledIaidSize {
-		clear(iaid)
-	} else {
-		iaid = nil
-	}
-	*dec = trdArithIntDecoders{}
-	dec.iaid.iaid = iaid
-	trdArithIntPool.Put(dec)
+	aid.sbsymCodeLen = codeLen
+	return nil
 }

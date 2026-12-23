@@ -42,7 +42,6 @@ const (
 // MMR两级查找表的索引位数、掩码及扁平条目编码常量
 const (
 	firstLevelTableSize  = 8
-	firstLevelTableMask  = (1 << firstLevelTableSize) - 1
 	secondLevelTableSize = 5
 	secondLevelTableMask = (1 << secondLevelTableSize) - 1
 	mmrSubTableFlag      = uint32(1) << 31
@@ -559,21 +558,35 @@ func (m *MMRDecompressor) fillBitmap(img *Image, y int, offsets []int32, count i
 	for i := 1; i < count; i += 2 {
 		start := int(offsets[i-1])
 		end := int(offsets[i])
-		for start < end && start&7 != 0 {
-			rowData[start>>3] |= 1 << uint(7-(start&7))
-			start++
+		if start >= end {
+			continue
 		}
-		for start+64 <= end {
-			binary.LittleEndian.PutUint64(rowData[start>>3:], ^uint64(0))
-			start += 64
+		startByte := start >> 3
+		endByte := end >> 3
+		startBit := uint(start & 7)
+		endBit := uint(end & 7)
+		if startByte == endByte {
+			headMask := byte(0xFF >> startBit)
+			tailMask := byte(0xFF << (8 - endBit))
+			rowData[startByte] |= headMask & tailMask
+			continue
 		}
-		for start+8 <= end {
-			rowData[start>>3] = 0xFF
-			start += 8
+		if startBit != 0 {
+			headMask := byte(0xFF >> startBit)
+			rowData[startByte] |= headMask
+			startByte++
 		}
-		for start < end {
-			rowData[start>>3] |= 1 << uint(7-(start&7))
-			start++
+		for startByte+8 <= endByte {
+			binary.LittleEndian.PutUint64(rowData[startByte:], ^uint64(0))
+			startByte += 8
+		}
+		for startByte < endByte {
+			rowData[startByte] = 0xFF
+			startByte++
+		}
+		if endBit != 0 {
+			tailMask := byte(0xFF << (8 - endBit))
+			rowData[endByte] |= tailMask
 		}
 	}
 }

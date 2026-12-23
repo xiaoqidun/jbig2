@@ -188,105 +188,6 @@ func NewDecoderBytesWithParsedGlobalsAndOptions(data []byte, globals *Globals, o
 	return newDecoderBytes(data, nil, globals, true, opts)
 }
 
-// Decode 解码下一页
-// 黑白页面返回*image.Gray，彩色页面返回*image.NRGBA64
-// 页面耗尽时返回io.EOF，后续解码不会修改已返回的图像
-// 返回: image.Image 图像, error 错误信息
-func (d *Decoder) Decode() (image.Image, error) {
-	return d.decodeNext(false)
-}
-
-// DecodeNative 解码下一页为原生格式
-// 黑白页面直接返回1位打包*Image，彩色页面返回*image.NRGBA64
-// 页面耗尽时返回io.EOF，后续解码不会修改已返回的图像
-// 返回: image.Image 图像, error 错误信息
-func (d *Decoder) DecodeNative() (image.Image, error) {
-	return d.decodeNext(true)
-}
-
-// DecodePacked 解码下一页并直接返回只读1位打包黑白位图视图
-// 黑白页面零拷贝返回1位打包视图（Inverted为true，0为白色、1为黑色），避免展开8位灰度
-// 彩色页面返回ErrColorPage，页面耗尽时返回io.EOF，后续解码不会修改已返回的位图
-// 返回: PackedBitmap 只读打包位图视图, error 错误信息
-func (d *Decoder) DecodePacked() (PackedBitmap, error) {
-	if d.doc == nil {
-		return PackedBitmap{}, errors.New("decoder not initialized")
-	}
-	bm, err := d.doc.DecodePacked()
-	d.pageIndex = d.doc.pageIndex
-	return bm, err
-}
-
-// DecodeAll 解码所有剩余页面
-// 正常结束时错误为nil，解码失败时同时返回已完成的页面和错误
-// 返回: []image.Image 图像列表, error 错误信息
-func (d *Decoder) DecodeAll() ([]image.Image, error) {
-	var images []image.Image
-	for {
-		if d.doc != nil {
-			if err := checkContext(d.doc.ctx); err != nil {
-				return images, err
-			}
-		}
-		img, err := d.Decode()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return images, err
-		}
-		if d.doc != nil && d.doc.budget != nil {
-			var pageBytes uint64
-			switch im := img.(type) {
-			case *image.Gray:
-				pageBytes = uint64(len(im.Pix))
-			case *image.NRGBA64:
-				pageBytes = uint64(len(im.Pix))
-			}
-			if err := d.doc.budget.reserveMemory(pageBytes); err != nil {
-				return images, err
-			}
-		}
-		images = append(images, img)
-	}
-	return images, nil
-}
-
-// DecodeAllPacked 将所有剩余黑白页面解码为只读1位打包位图视图列表
-// 正常结束时错误为nil，遇彩色页面或解码失败时同时返回已完成的页面与错误
-// 返回: []PackedBitmap 打包位图列表, error 错误信息
-func (d *Decoder) DecodeAllPacked() ([]PackedBitmap, error) {
-	var bitmaps []PackedBitmap
-	for {
-		if d.doc != nil {
-			if err := checkContext(d.doc.ctx); err != nil {
-				return bitmaps, err
-			}
-		}
-		bm, err := d.DecodePacked()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return bitmaps, err
-		}
-		if d.doc != nil && d.doc.budget != nil {
-			if err := d.doc.budget.reserveMemory(uint64(len(bm.Pix))); err != nil {
-				return bitmaps, err
-			}
-		}
-		bitmaps = append(bitmaps, bm)
-	}
-	return bitmaps, nil
-}
-
-// GetDocument 获取文档对象
-// 返回解码器使用的内部对象而非副本，其状态随解码推进而变化
-// 返回: *Document 文档对象
-func (d *Decoder) GetDocument() *Document {
-	return d.doc
-}
-
 // Decode 解码JBIG2数据包含的第一页
 // 黑白页面返回*image.Gray，彩色页面返回*image.NRGBA64，无页面时返回io.EOF
 // 传入*bytes.Reader或*bytes.Buffer时采用零拷贝直读，读取r的全部数据且不关闭r
@@ -604,33 +505,6 @@ func validEmbeddedHeader(data []byte) bool {
 	return segment.DataLength <= doc.stream.GetByteLeft()
 }
 
-// parseGlobalSegments 解析全局段
-// 返回: error 错误信息
-func (d *Document) parseGlobalSegments() error {
-	if d == nil || d.globalContext == nil {
-		return nil
-	}
-	return d.globalContext.decodeGlobalSegments()
-}
-
-// Write 捕获写入切片，单次写入零拷贝保留，多次写入自动合并
-// 入参: p 写入切片
-// 返回: int 写入字节数, error 错误信息
-func (w *bytesSliceCapture) Write(p []byte) (int, error) {
-	w.calls++
-	if w.calls == 1 {
-		w.data = p
-	} else {
-		if w.calls == 2 {
-			copied := make([]byte, len(w.data), len(w.data)+len(p))
-			copy(copied, w.data)
-			w.data = copied
-		}
-		w.data = append(w.data, p...)
-	}
-	return len(p), nil
-}
-
 // readDecoderData 读取解码数据并按读取器类型启用零拷贝或精确单次分配优化
 // 入参: ctx Context, r 读取器, limits 资源限制, borrow 是否允许零拷贝借用底层只读切片
 // 返回: []byte 数据, error 错误信息
@@ -792,37 +666,6 @@ func skipSWFHeader(data []byte) []byte {
 	return data
 }
 
-// decodeNext 解码下一页并按需返回标准图像或原生1位打包图像
-// 入参: native 是否返回原生图像
-// 返回: image.Image 图像, error 错误信息
-func (d *Decoder) decodeNext(native bool) (image.Image, error) {
-	if d.doc == nil {
-		return nil, errors.New("decoder not initialized")
-	}
-	if err := d.doc.stepToNextPage(); err != nil {
-		return nil, err
-	}
-	d.doc.pageIndex++
-	d.pageIndex = d.doc.pageIndex
-	if !native && d.doc.colorPage == nil && d.doc.budget != nil {
-		outBytes, err := checkProduct("memory", uint64(d.doc.page.Width()), uint64(d.doc.page.Height()), d.doc.budget.limits.MaxMemoryBytes)
-		if err != nil {
-			return nil, err
-		}
-		if err := d.doc.budget.checkAddMemory(outBytes); err != nil {
-			return nil, err
-		}
-	}
-	var img image.Image
-	if native {
-		img = d.doc.pageNativeImage()
-	} else {
-		img = d.doc.pageImage()
-	}
-	d.doc.releaseCurrentPage()
-	return img, nil
-}
-
 // decodeConfig 从解码器中提取首页图像配置
 // 入参: dec 解码器
 // 返回: image.Config 图像配置, error 错误信息
@@ -889,4 +732,167 @@ func probeConfigs(data []byte) (probed []byte, randomAccess bool, littleEndian b
 	}
 	randomAccess = (data[8] & 0x01) == 0
 	return data[offset:], randomAccess, false, 0, randomAccess
+}
+
+// Decode 解码下一页
+// 黑白页面返回*image.Gray，彩色页面返回*image.NRGBA64
+// 页面耗尽时返回io.EOF，后续解码不会修改已返回的图像
+// 返回: image.Image 图像, error 错误信息
+func (d *Decoder) Decode() (image.Image, error) {
+	return d.decodeNext(false)
+}
+
+// DecodeNative 解码下一页为原生格式
+// 黑白页面直接返回1位打包*Image，彩色页面返回*image.NRGBA64
+// 页面耗尽时返回io.EOF，后续解码不会修改已返回的图像
+// 返回: image.Image 图像, error 错误信息
+func (d *Decoder) DecodeNative() (image.Image, error) {
+	return d.decodeNext(true)
+}
+
+// DecodePacked 解码下一页并直接返回只读1位打包黑白位图视图
+// 黑白页面零拷贝返回1位打包视图（Inverted为true，0为白色、1为黑色），避免展开8位灰度
+// 彩色页面返回ErrColorPage，页面耗尽时返回io.EOF，后续解码不会修改已返回的位图
+// 返回: PackedBitmap 只读打包位图视图, error 错误信息
+func (d *Decoder) DecodePacked() (PackedBitmap, error) {
+	if d.doc == nil {
+		return PackedBitmap{}, errors.New("decoder not initialized")
+	}
+	bm, err := d.doc.DecodePacked()
+	d.pageIndex = d.doc.pageIndex
+	return bm, err
+}
+
+// DecodeAll 解码所有剩余页面
+// 正常结束时错误为nil，解码失败时同时返回已完成的页面和错误
+// 返回: []image.Image 图像列表, error 错误信息
+func (d *Decoder) DecodeAll() ([]image.Image, error) {
+	var images []image.Image
+	for {
+		if d.doc != nil {
+			if err := checkContext(d.doc.ctx); err != nil {
+				return images, err
+			}
+		}
+		img, err := d.Decode()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return images, err
+		}
+		if d.doc != nil && d.doc.budget != nil {
+			var pageBytes uint64
+			switch im := img.(type) {
+			case *image.Gray:
+				pageBytes = uint64(len(im.Pix))
+			case *image.NRGBA64:
+				pageBytes = uint64(len(im.Pix))
+			}
+			if err := d.doc.budget.reserveMemory(pageBytes); err != nil {
+				return images, err
+			}
+		}
+		images = append(images, img)
+	}
+	return images, nil
+}
+
+// DecodeAllPacked 将所有剩余黑白页面解码为只读1位打包位图视图列表
+// 正常结束时错误为nil，遇彩色页面或解码失败时同时返回已完成的页面与错误
+// 返回: []PackedBitmap 打包位图列表, error 错误信息
+func (d *Decoder) DecodeAllPacked() ([]PackedBitmap, error) {
+	var bitmaps []PackedBitmap
+	for {
+		if d.doc != nil {
+			if err := checkContext(d.doc.ctx); err != nil {
+				return bitmaps, err
+			}
+		}
+		bm, err := d.DecodePacked()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return bitmaps, err
+		}
+		if d.doc != nil && d.doc.budget != nil {
+			if err := d.doc.budget.reserveMemory(uint64(len(bm.Pix))); err != nil {
+				return bitmaps, err
+			}
+		}
+		bitmaps = append(bitmaps, bm)
+	}
+	return bitmaps, nil
+}
+
+// GetDocument 获取文档对象
+// 返回解码器使用的内部对象而非副本，其状态随解码推进而变化
+// 返回: *Document 文档对象
+func (d *Decoder) GetDocument() *Document {
+	return d.doc
+}
+
+// decodeNext 解码下一页并按需返回标准图像或原生1位打包图像
+// 入参: native 是否返回原生图像
+// 返回: image.Image 图像, error 错误信息
+func (d *Decoder) decodeNext(native bool) (image.Image, error) {
+	if d.doc == nil {
+		return nil, errors.New("decoder not initialized")
+	}
+	prevRetain := d.doc.retainPage
+	d.doc.retainPage = native
+	defer func() { d.doc.retainPage = prevRetain }()
+	if err := d.doc.stepToNextPage(); err != nil {
+		return nil, err
+	}
+	d.doc.pageIndex++
+	d.pageIndex = d.doc.pageIndex
+	if !native && d.doc.colorPage == nil && d.doc.budget != nil {
+		outBytes, err := checkProduct("memory", uint64(d.doc.page.Width()), uint64(d.doc.page.Height()), d.doc.budget.limits.MaxMemoryBytes)
+		if err != nil {
+			return nil, err
+		}
+		if err := d.doc.budget.checkAddMemory(outBytes); err != nil {
+			return nil, err
+		}
+	}
+	var img image.Image
+	if native {
+		if d.doc.colorPage == nil {
+			d.doc.pagePooled = false
+		}
+		img = d.doc.pageNativeImage()
+	} else {
+		img = d.doc.pageImage()
+	}
+	d.doc.releaseCurrentPage()
+	return img, nil
+}
+
+// parseGlobalSegments 解析全局段
+// 返回: error 错误信息
+func (d *Document) parseGlobalSegments() error {
+	if d == nil || d.globalContext == nil {
+		return nil
+	}
+	return d.globalContext.decodeGlobalSegments()
+}
+
+// Write 捕获写入切片，单次写入零拷贝保留，多次写入自动合并
+// 入参: p 写入切片
+// 返回: int 写入字节数, error 错误信息
+func (w *bytesSliceCapture) Write(p []byte) (int, error) {
+	w.calls++
+	if w.calls == 1 {
+		w.data = p
+	} else {
+		if w.calls == 2 {
+			copied := make([]byte, len(w.data), len(w.data)+len(p))
+			copy(copied, w.data)
+			w.data = copied
+		}
+		w.data = append(w.data, p...)
+	}
+	return len(p), nil
 }

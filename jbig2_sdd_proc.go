@@ -81,6 +81,7 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 	}
 	copy(allSyms, s.SDINSYMS)
 	var arena imageArena
+	arena.hint(s.SDNUMNEWSYMS)
 	grd := GRDProc{
 		GBTEMPLATE: s.SDTEMPLATE,
 		ctx:        s.ctx,
@@ -325,6 +326,7 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 	var subStream BitStream
 	var arithDecoder ArithDecoder
 	var arena imageArena
+	arena.hint(s.SDNUMNEWSYMS)
 	SBSYMCODELEN := max(uint32(ceilLog2(s.SDNUMINSYMS+s.SDNUMNEWSYMS)), 1)
 	individualMMR := false
 	var SDNEWSYMS []*Image
