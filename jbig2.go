@@ -24,6 +24,7 @@ import (
 	"image/color"
 	"io"
 	"strings"
+	"sync"
 )
 
 // ErrColorPage 页面包含彩色数据，无法表示为1位打包黑白位图
@@ -36,6 +37,13 @@ var jbig2Signature = []byte{0x97, 0x4A, 0x42, 0x32, 0x0D, 0x0A, 0x1A, 0x0A}
 type Decoder struct {
 	doc       *Document
 	pageIndex uint32
+	workers   int
+}
+
+// pageDecodeJob 多页并发解码工作项
+type pageDecodeJob struct {
+	index int
+	slot  chan pageDecodeResult
 }
 
 // bytesSliceCapture 捕获bytes.Reader.WriteTo直出的底层切片
@@ -400,7 +408,7 @@ func newDecoder(r io.Reader, globals []byte, parsedGlobals *Globals, embedded bo
 	if err != nil {
 		return nil, err
 	}
-	return buildDecoder(ctx, budget, data, globals, parsedGlobals, embedded)
+	return buildDecoder(ctx, budget, data, globals, parsedGlobals, embedded, resolveDecodeWorkers(opts))
 }
 
 // newDecoderBytes 从字节切片零拷贝创建解码器并按需识别嵌入数据
@@ -431,14 +439,18 @@ func newDecoderBytes(data, globals []byte, parsedGlobals *Globals, embedded bool
 	if err != nil {
 		return nil, err
 	}
-	return buildDecoder(ctx, budget, normalized, globals, parsedGlobals, embedded)
+	return buildDecoder(ctx, budget, normalized, globals, parsedGlobals, embedded, resolveDecodeWorkers(opts))
 }
 
 // buildDecoder 探测配置并初始化解码器与文档状态
-// 入参: ctx Context, budget 内存预算, data 规范化数据, globals 全局段数据, parsedGlobals 预解析全局段, embedded 是否允许嵌入数据
+// 入参: ctx Context, budget 内存预算, data 规范化数据, globals 全局段数据, parsedGlobals 预解析全局段, embedded 是否允许嵌入数据, workers 并发核数配置
 // 返回: *Decoder 解码器, error 错误信息
-func buildDecoder(ctx context.Context, budget *decodeBudget, data, globals []byte, parsedGlobals *Globals, embedded bool) (*Decoder, error) {
+func buildDecoder(ctx context.Context, budget *decodeBudget, data, globals []byte, parsedGlobals *Globals, embedded bool, workers int) (*Decoder, error) {
 	hasGlobals := len(globals) > 0 || (parsedGlobals != nil && parsedGlobals.hasData)
+	var knownPages uint32
+	if len(data) >= 13 && bytes.HasPrefix(data, jbig2Signature) && (data[8]&0x02) == 0 {
+		knownPages = readUint32(data[9:13], false)
+	}
 	probedData, randomAccess, littleEndian, orgMode, grouped := probeConfigs(data)
 	if probedData == nil {
 		if embedded && (hasGlobals || validEmbeddedHeader(data)) {
@@ -462,14 +474,16 @@ func buildDecoder(ctx context.Context, budget *decodeBudget, data, globals []byt
 		doc = NewDocument(data, nil, randomAccess, littleEndian)
 		doc.OrgMode = orgMode
 		doc.Grouped = grouped
+		doc.knownPageCount = knownPages
 		doc.ctx = ctx
 		doc.budget = budget
 		doc.globalContext = parsedGlobals.attachDocument(ctx, budget)
-		return &Decoder{doc: doc, pageIndex: 0}, nil
+		return &Decoder{doc: doc, pageIndex: 0, workers: workers}, nil
 	}
 	doc = NewDocument(data, globals, randomAccess, littleEndian)
 	doc.OrgMode = orgMode
 	doc.Grouped = grouped
+	doc.knownPageCount = knownPages
 	doc.ctx = ctx
 	doc.budget = budget
 	if doc.globalContext != nil {
@@ -479,7 +493,7 @@ func buildDecoder(ctx context.Context, budget *decodeBudget, data, globals []byt
 	if err := doc.parseGlobalSegments(); err != nil {
 		return nil, err
 	}
-	return &Decoder{doc: doc, pageIndex: 0}, nil
+	return &Decoder{doc: doc, pageIndex: 0, workers: workers}, nil
 }
 
 // validEmbeddedHeader 检查无全局段嵌入数据的首个大端段头
@@ -764,9 +778,19 @@ func (d *Decoder) DecodePacked() (PackedBitmap, error) {
 }
 
 // DecodeAll 解码所有剩余页面
+// 多页且无跨页非全局段依赖时自动启用多核并发解码并严格保持页序
 // 正常结束时错误为nil，解码失败时同时返回已完成的页面和错误
 // 返回: []image.Image 图像列表, error 错误信息
 func (d *Decoder) DecodeAll() ([]image.Image, error) {
+	if d.doc != nil && resolveWorkers(d.workers) > 1 && d.doc.canParallelDecodeAll() {
+		images, _, ok, err := d.decodeAllParallel(false)
+		if ok {
+			return images, err
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 	var images []image.Image
 	for {
 		if d.doc != nil {
@@ -799,9 +823,19 @@ func (d *Decoder) DecodeAll() ([]image.Image, error) {
 }
 
 // DecodeAllPacked 将所有剩余黑白页面解码为只读1位打包位图视图列表
+// 多页且无跨页非全局段依赖时自动启用多核并发解码并严格保持页序
 // 正常结束时错误为nil，遇彩色页面或解码失败时同时返回已完成的页面与错误
 // 返回: []PackedBitmap 打包位图列表, error 错误信息
 func (d *Decoder) DecodeAllPacked() ([]PackedBitmap, error) {
+	if d.doc != nil && resolveWorkers(d.workers) > 1 && d.doc.canParallelDecodeAll() {
+		_, bitmaps, ok, err := d.decodeAllParallel(true)
+		if ok {
+			return bitmaps, err
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 	var bitmaps []PackedBitmap
 	for {
 		if d.doc != nil {
@@ -831,6 +865,201 @@ func (d *Decoder) DecodeAllPacked() ([]PackedBitmap, error) {
 // 返回: *Document 文档对象
 func (d *Decoder) GetDocument() *Document {
 	return d.doc
+}
+
+// decodeAllParallel 按可配置并发核数多核并行解码全部页面并严格保序提交
+// 入参: packed 是否解码为1位打包位图视图
+// 返回: []image.Image 标准图像列表, []PackedBitmap 打包位图列表, bool 是否由并行路径接管, error 错误信息
+func (d *Decoder) decodeAllParallel(packed bool) ([]image.Image, []PackedBitmap, bool, error) {
+	plan, err := d.doc.scanMultiPagePlan(packed)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if plan == nil {
+		return nil, nil, false, nil
+	}
+	sharedGlobals, globalList, globalMem, ok, err := d.doc.predecodePlanGlobals(plan)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if !ok {
+		return nil, nil, false, nil
+	}
+	workers := min(resolveWorkers(d.workers), len(plan.pages))
+	var limits Limits
+	var baseUsed uint64
+	if d.doc.budget != nil {
+		limits = d.doc.budget.limits
+		baseUsed = d.doc.budget.usedMemory
+	} else {
+		limits = (Limits{}).normalized()
+	}
+	if globalMem > limits.MaxMemoryBytes || baseUsed > limits.MaxMemoryBytes-globalMem {
+		return nil, nil, false, nil
+	}
+	avail := limits.MaxMemoryBytes - baseUsed - globalMem
+	if plan.pagePeakEst > 0 {
+		byMem := avail / plan.pagePeakEst
+		if byMem < uint64(workers) {
+			workers = int(byMem)
+		}
+	}
+	if workers < 2 {
+		return nil, nil, false, nil
+	}
+	if d.doc.budget != nil && globalMem > 0 {
+		if err := d.doc.budget.reserveMemory(globalMem); err != nil {
+			return nil, nil, false, nil
+		}
+	}
+	perWorkerLimits := limits
+	perWorkerLimits.MaxMemoryBytes = max(uint64(1), avail/uint64(workers))
+	workCtx, cancel := context.WithCancel(d.doc.ctx)
+	jobs := make(chan pageDecodeJob, workers)
+	slots := make([]chan pageDecodeResult, workers)
+	for i := range slots {
+		slots[i] = make(chan pageDecodeResult, 1)
+	}
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for job := range jobs {
+				job.slot <- d.doc.decodePlanPage(workCtx, sharedGlobals, plan.pages[job.index], packed, newDecodeBudget(perWorkerLimits))
+			}
+		}()
+	}
+	workersStopped := false
+	stopWorkers := func() {
+		if workersStopped {
+			return
+		}
+		workersStopped = true
+		cancel()
+		close(jobs)
+		wg.Wait()
+		for i := range slots {
+			select {
+			case <-slots[i]:
+			default:
+			}
+		}
+	}
+	nextSubmit := 0
+	for ; nextSubmit < workers; nextSubmit++ {
+		jobs <- pageDecodeJob{index: nextSubmit, slot: slots[nextSubmit]}
+	}
+	var images []image.Image
+	var bitmaps []PackedBitmap
+	if packed {
+		bitmaps = make([]PackedBitmap, 0, len(plan.pages))
+	} else {
+		images = make([]image.Image, 0, len(plan.pages))
+	}
+	committedInfos := make([]*PageInfo, 0, len(plan.pages))
+	var reservedOut uint64
+	var retErr error
+	for p := 0; p < len(plan.pages); p++ {
+		var res pageDecodeResult
+		if !workersStopped {
+			slot := slots[p%workers]
+			res = <-slot
+			if ctxErr := checkContext(d.doc.ctx); ctxErr != nil {
+				retErr = ctxErr
+				break
+			}
+			if res.err != nil && errors.Is(res.err, ErrLimitExceeded) && d.doc.budget != nil {
+				rem := uint64(0)
+				if d.doc.budget.limits.MaxMemoryBytes > d.doc.budget.usedMemory {
+					rem = d.doc.budget.limits.MaxMemoryBytes - d.doc.budget.usedMemory
+				}
+				if rem > perWorkerLimits.MaxMemoryBytes {
+					stopWorkers()
+					if ctxErr := checkContext(d.doc.ctx); ctxErr != nil {
+						retErr = ctxErr
+						break
+					}
+					retryLimits := limits
+					retryLimits.MaxMemoryBytes = rem
+					res = d.doc.decodePlanPage(d.doc.ctx, sharedGlobals, plan.pages[p], packed, newDecodeBudget(retryLimits))
+				}
+			}
+		} else {
+			if ctxErr := checkContext(d.doc.ctx); ctxErr != nil {
+				retErr = ctxErr
+				break
+			}
+			rem := limits.MaxMemoryBytes
+			if d.doc.budget != nil {
+				if d.doc.budget.limits.MaxMemoryBytes > d.doc.budget.usedMemory {
+					rem = d.doc.budget.limits.MaxMemoryBytes - d.doc.budget.usedMemory
+				} else {
+					rem = 0
+				}
+			}
+			if rem == 0 {
+				retErr = &LimitError{Resource: "memory", Limit: limits.MaxMemoryBytes, Required: limits.MaxMemoryBytes + 1}
+				break
+			}
+			retryLimits := limits
+			retryLimits.MaxMemoryBytes = rem
+			res = d.doc.decodePlanPage(d.doc.ctx, sharedGlobals, plan.pages[p], packed, newDecodeBudget(retryLimits))
+		}
+		if ctxErr := checkContext(d.doc.ctx); ctxErr != nil {
+			retErr = ctxErr
+			break
+		}
+		if res.err != nil {
+			retErr = res.err
+			break
+		}
+		if d.doc.budget != nil {
+			if err := d.doc.budget.checkAddMemory(res.peakBytes); err != nil {
+				retErr = err
+				break
+			}
+			if err := d.doc.budget.reserveMemory(res.outBytes); err != nil {
+				retErr = err
+				break
+			}
+			reservedOut += res.outBytes
+		}
+		if res.pageInfo != nil {
+			committedInfos = append(committedInfos, res.pageInfo)
+		}
+		if packed {
+			bitmaps = append(bitmaps, res.packed)
+		} else {
+			images = append(images, res.img)
+		}
+		if !workersStopped && nextSubmit < len(plan.pages) {
+			jobs <- pageDecodeJob{index: nextSubmit, slot: slots[p%workers]}
+			nextSubmit++
+		}
+	}
+	stopWorkers()
+	if retErr == nil {
+		d.doc.pageInfoList = append(d.doc.pageInfoList, committedInfos...)
+		d.doc.pageIndex += uint32(len(plan.pages))
+		d.pageIndex = d.doc.pageIndex
+		for _, seg := range globalList {
+			d.doc.addSegment(seg)
+		}
+		if d.doc.Grouped {
+			d.doc.groupedParsed = true
+			d.doc.groupedIndex = len(d.doc.segmentList)
+		}
+		d.doc.stream.SetOffset(uint32(len(d.doc.stream.data)))
+	} else if d.doc.budget != nil {
+		if reservedOut > 0 {
+			d.doc.budget.releaseMemory(reservedOut)
+		}
+		if globalMem > 0 {
+			d.doc.budget.releaseMemory(globalMem)
+		}
+	}
+	return images, bitmaps, true, retErr
 }
 
 // decodeNext 解码下一页并按需返回标准图像或原生1位打包图像

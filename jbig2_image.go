@@ -728,9 +728,18 @@ func (i *Image) composeNarrowTo(dst *Image, xByte, y int32, shift uint, op Compo
 	}
 }
 
-// composeWideTo 使用64位滚动移位合成宽于56像素的非对齐位图
+// composeWideTo 优先通过SIMD跨字节移位合成宽于56像素的非对齐位图，不支持时回退64位滚动移位
 // 入参: dst 目标图像, xByte 目标字节横偏移, y 目标纵坐标, shift 位右移量, op 组合操作
 func (i *Image) composeWideTo(dst *Image, xByte, y int32, shift uint, op ComposeOp) {
+	if composeWideSIMD(dst.data[y*dst.stride+xByte:], i.data, int(dst.stride), int(i.stride), int(i.width), int(i.height), shift, op) {
+		return
+	}
+	i.composeWideGoTo(dst, xByte, y, shift, op)
+}
+
+// composeWideGoTo 使用纯Go 64位滚动移位合成宽于56像素的非对齐位图
+// 入参: dst 目标图像, xByte 目标字节横偏移, y 目标纵坐标, shift 位右移量, op 组合操作
+func (i *Image) composeWideGoTo(dst *Image, xByte, y int32, shift uint, op ComposeOp) {
 	if cap(i.data) < len(i.data)+imageTailPadding || cap(dst.data) < len(dst.data)+imageTailPadding {
 		i.composeUnalignedFallbackTo(dst, xByte, y, shift, op)
 		return

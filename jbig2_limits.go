@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"runtime"
 )
 
 // 默认资源限制常量
@@ -47,16 +48,19 @@ type Limits struct {
 	MaxMemoryBytes       uint64
 }
 
-// DecodeOptions 解码选项，零值使用默认资源限制与背景上下文
+// DecodeOptions 解码选项，零值使用默认资源限制、背景Context与自动并发核数
+// Workers限制DecodeAll和DecodeAllPacked的多页并发数，零值自动选择，1表示单线程顺序解码
 type DecodeOptions struct {
 	Context context.Context
 	Limits  Limits
+	Workers int
 }
 
 // decodeBudget 追踪解码过程中的内存与像素预算
 type decodeBudget struct {
 	limits     Limits
 	usedMemory uint64
+	peakMemory uint64
 }
 
 // normalizeDecodeOptions 归一化解码选项
@@ -71,6 +75,29 @@ func normalizeDecodeOptions(opts *DecodeOptions) (context.Context, Limits) {
 		ctx = context.Background()
 	}
 	return ctx, opts.Limits.normalized()
+}
+
+// resolveDecodeWorkers 从解码选项读取并发核数配置
+// 入参: opts 解码选项
+// 返回: int 并发核数配置，0表示自动选择
+func resolveDecodeWorkers(opts *DecodeOptions) int {
+	if opts == nil {
+		return 0
+	}
+	return opts.Workers
+}
+
+// resolveWorkers 归一化多页并发解码工作核数
+// 入参: workers 请求并发核数，不大于0时自动使用GOMAXPROCS
+// 返回: int 实际并发核数，至少为1
+func resolveWorkers(workers int) int {
+	if workers > 0 {
+		return workers
+	}
+	if n := runtime.GOMAXPROCS(0); n > 1 {
+		return n
+	}
+	return 1
 }
 
 // newDecodeBudget 创建资源预算控制器
@@ -236,6 +263,9 @@ func (b *decodeBudget) checkAddMemory(added uint64) error {
 	total := b.usedMemory + added
 	if total > b.limits.MaxMemoryBytes {
 		return &LimitError{Resource: "memory", Limit: b.limits.MaxMemoryBytes, Required: total}
+	}
+	if total > b.peakMemory {
+		b.peakMemory = total
 	}
 	return nil
 }

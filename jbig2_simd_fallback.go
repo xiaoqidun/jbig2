@@ -41,3 +41,10 @@ func composeAlignedRows(dst, src []byte, dstStride, srcStride, fullBytes, height
 	}
 	composeAlignedRowsGo(dst, src, dstStride, srcStride, fullBytes, height, op)
 }
+
+// composeWideSIMD 在非SIMD或purego构建下返回false以回退纯Go合成路径
+// 入参: dst 目标数据, src 源数据, dstStride 目标行步长, srcStride 源行步长, width 像素宽度, height 行数, shift 位右移量, op 组合操作
+// 返回: bool 始终返回false
+func composeWideSIMD(dst, src []byte, dstStride, srcStride, width, height int, shift uint, op ComposeOp) bool {
+	return false
+}

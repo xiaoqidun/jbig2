@@ -69,6 +69,7 @@ type Document struct {
 	pageMemBytes     uint64
 	currentPageAssoc uint32
 	pageIndex        uint32
+	knownPageCount   uint32
 }
 
 // PageInfo 页面信息段中的元数据
@@ -93,6 +94,29 @@ type Globals struct {
 	memBytes     uint64
 	inputBytes   uint64
 	hasData      bool
+}
+
+// scannedSegment 轻扫段头后记录的段元数据与数据区起始偏移
+type scannedSegment struct {
+	seg        Segment
+	dataOffset uint32
+}
+
+// multiPagePlan 轻扫分析得到的多页可并行解码计划
+type multiPagePlan struct {
+	globalSegs  []scannedSegment
+	pages       [][]scannedSegment
+	pagePeakEst uint64
+}
+
+// pageDecodeResult 并发单页解码产出结果
+type pageDecodeResult struct {
+	img       image.Image
+	packed    PackedBitmap
+	pageInfo  *PageInfo
+	outBytes  uint64
+	peakBytes uint64
+	err       error
 }
 
 // NewDocument 创建文档对象
@@ -2428,4 +2452,471 @@ func (d *Document) ReleasePageSegments(pageNumber uint32) {
 		d.segmentList[i] = nil
 	}
 	d.segmentList = d.segmentList[:n]
+}
+
+// isPageRegionSegmentType 判断段类型是否依赖当前页面绘制上下文
+// 入参: segType 段类型编号
+// 返回: bool 是否为页面区域或条带控制段
+func isPageRegionSegmentType(segType uint8) bool {
+	switch segType {
+	case 4, 6, 7, 20, 22, 23, 36, 38, 39, 40, 42, 43, 50:
+		return true
+	default:
+		return false
+	}
+}
+
+// cloneSegmentHeader 复制段头只读元数据用于单页独立解码
+// 入参: src 源段头
+// 返回: *Segment 干净的段副本
+func cloneSegmentHeader(src *Segment) *Segment {
+	return &Segment{
+		retainBits:               src.retainBits,
+		Number:                   src.Number,
+		Flags:                    src.Flags,
+		ReferredToSegmentCount:   src.ReferredToSegmentCount,
+		ReferredToSegmentNumbers: src.ReferredToSegmentNumbers,
+		PageAssociation:          src.PageAssociation,
+		DataLength:               src.DataLength,
+		HeaderLength:             src.HeaderLength,
+		DataOffset:               src.DataOffset,
+		Key:                      src.Key,
+		State:                    JBig2SegmentDataUnparsed,
+		ResultType:               JBig2VoidPointer,
+	}
+}
+
+// canParallelDecodeAll 检查文档是否处于可安全轻扫并并行解码全部页面的初始状态
+// 返回: bool 是否满足并发前置条件
+func (d *Document) canParallelDecodeAll() bool {
+	return d != nil && d.stream != nil && d.knownPageCount != 1 && !d.inPage && d.pageIndex == 0 &&
+		d.stream.GetOffset() == 0 && d.groupedIndex == 0 &&
+		len(d.segmentList) == 0 && d.segment == nil
+}
+
+// estimatePageInfoPeak 从页面信息段原始数据估算单页工作峰值字节数
+// 入参: dataOffset 页面信息段数据偏移, dataLen 段数据长度, packed 是否为1位打包模式
+// 返回: uint64 估算峰值字节数
+func (d *Document) estimatePageInfoPeak(dataOffset, dataLen uint32, packed bool) uint64 {
+	if dataLen < 19 || uint64(dataOffset)+19 > uint64(len(d.stream.data)) {
+		return 0
+	}
+	raw := d.stream.data[dataOffset : dataOffset+19]
+	w := readUint32(raw[0:4], d.stream.littleEndian)
+	h := readUint32(raw[4:8], d.stream.littleEndian)
+	flags := raw[16]
+	if w == 0 || w > 0x7FFFFFFF || h == 0 || h == 0xFFFFFFFF || h > 0x7FFFFFFF {
+		return 0
+	}
+	isColor := (flags & 0x80) != 0
+	pageBytes, err := d.budget.pageBytes(int32(w), int32(h), isColor)
+	if err != nil {
+		return 0
+	}
+	if !packed && !isColor {
+		grayBytes := uint64(w) * uint64(h)
+		if grayBytes <= d.budget.limits.MaxMemoryBytes {
+			return pageBytes + grayBytes
+		}
+	}
+	return pageBytes
+}
+
+// scanMultiPagePlan 轻扫段头并切分无跨页非全局依赖的多页并发计划
+// 遇到单页、未定长段、结构异常或跨页非全局依赖时返回nil以回退单线程顺序解码
+// 入参: packed 是否为1位打包模式
+// 返回: *multiPagePlan 多页计划, error Context取消或全局段解析错误
+func (d *Document) scanMultiPagePlan(packed bool) (*multiPagePlan, error) {
+	if err := checkContext(d.ctx); err != nil {
+		return nil, err
+	}
+	if !d.canParallelDecodeAll() {
+		return nil, nil
+	}
+	if d.globalContext != nil && d.globalContext.stream != nil &&
+		d.globalContext.stream.GetOffset() == 0 && d.globalContext.stream.GetByteLeft() > 0 &&
+		len(d.globalContext.segmentList) == 0 {
+		if err := d.parseGlobalSegments(); err != nil {
+			return nil, err
+		}
+	}
+	if d.stream.GetByteLeft() == 0 {
+		return nil, nil
+	}
+	scanStream := NewBitStream(d.stream.data, 0)
+	scanStream.SetLittleEndian(d.stream.littleEndian)
+	scanDoc := &Document{
+		stream:       scanStream,
+		randomAccess: d.randomAccess,
+	}
+	totalLen := uint32(len(d.stream.data))
+	var entries []scannedSegment
+	pageInfoCount := 0
+	if d.Grouped {
+		for scanStream.GetByteLeft() > 0 {
+			if len(entries)&63 == 0 {
+				if err := checkContext(d.ctx); err != nil {
+					return nil, err
+				}
+			}
+			var seg Segment
+			seg.State = JBig2SegmentHeaderUnparsed
+			if scanDoc.ParseSegmentHeader(&seg) != ResultSuccess {
+				return nil, nil
+			}
+			if seg.Flags.Type == 51 {
+				break
+			}
+			if seg.Flags.Type == 48 {
+				pageInfoCount++
+			}
+			entries = append(entries, scannedSegment{seg: seg})
+		}
+		if pageInfoCount < 2 {
+			return nil, nil
+		}
+		dataPos := scanStream.GetOffset()
+		for i := range entries {
+			dl := entries[i].seg.DataLength
+			if dl == 0xFFFFFFFF || d.budget.checkSegmentLength(dl) != nil || dl > totalLen-dataPos {
+				return nil, nil
+			}
+			entries[i].dataOffset = dataPos
+			dataPos += dl
+		}
+	} else {
+		for scanStream.GetByteLeft() > 0 {
+			if len(entries)&63 == 0 {
+				if err := checkContext(d.ctx); err != nil {
+					return nil, err
+				}
+			}
+			var seg Segment
+			seg.State = JBig2SegmentHeaderUnparsed
+			if scanDoc.ParseSegmentHeader(&seg) != ResultSuccess {
+				return nil, nil
+			}
+			if seg.Flags.Type == 51 {
+				break
+			}
+			dl := seg.DataLength
+			dataOff := scanStream.GetOffset()
+			if dl == 0xFFFFFFFF || d.budget.checkSegmentLength(dl) != nil || dl > totalLen-dataOff {
+				return nil, nil
+			}
+			if seg.Flags.Type == 48 {
+				pageInfoCount++
+			}
+			entries = append(entries, scannedSegment{seg: seg, dataOffset: dataOff})
+			scanStream.SetOffset(dataOff + dl)
+		}
+		if pageInfoCount < 2 {
+			return nil, nil
+		}
+	}
+	segOrder := make(map[uint32]int, len(entries))
+	assocToPage := make(map[uint32]int, pageInfoCount)
+	inPage := false
+	curAssoc := uint32(0)
+	pageCount := 0
+	var maxPageEst uint64
+	for i := range entries {
+		seg := &entries[i].seg
+		if d.globalContext != nil && d.globalContext.FindSegmentByNumber(seg.Number) != nil {
+			return nil, nil
+		}
+		if _, dup := segOrder[seg.Number]; dup {
+			return nil, nil
+		}
+		segOrder[seg.Number] = i
+		segType := seg.Flags.Type
+		assoc := seg.PageAssociation
+		if segType == 48 {
+			if inPage || assoc == 0 {
+				return nil, nil
+			}
+			if _, dup := assocToPage[assoc]; dup {
+				return nil, nil
+			}
+			assocToPage[assoc] = pageCount
+			pageCount++
+			inPage = true
+			curAssoc = assoc
+			if est := d.estimatePageInfoPeak(entries[i].dataOffset, seg.DataLength, packed); est > maxPageEst {
+				maxPageEst = est
+			}
+		} else if segType == 49 {
+			if !inPage || seg.DataLength != 0 || (assoc != 0 && assoc != curAssoc) {
+				return nil, nil
+			}
+			inPage = false
+			curAssoc = 0
+		} else if isPageRegionSegmentType(segType) {
+			if !inPage || assoc == 0 || assoc != curAssoc {
+				return nil, nil
+			}
+		}
+	}
+	if pageCount < 2 {
+		return nil, nil
+	}
+	pages := make([][]scannedSegment, pageCount)
+	pageEnded := make([]bool, pageCount)
+	var globalSegs []scannedSegment
+	segOwner := make(map[uint32]int, len(entries))
+	deferredGlobal := make(map[uint32]bool)
+	curPage := -1
+	for i := range entries {
+		entry := entries[i]
+		seg := &entry.seg
+		segType := seg.Flags.Type
+		assoc := seg.PageAssociation
+		if segType == 48 {
+			curPage = assocToPage[assoc]
+			segOwner[seg.Number] = curPage + 1
+			pages[curPage] = append(pages[curPage], entry)
+		} else if segType == 49 {
+			segOwner[seg.Number] = curPage + 1
+			pages[curPage] = append(pages[curPage], entry)
+			pageEnded[curPage] = true
+			curPage = -1
+		} else if assoc == 0 {
+			segOwner[seg.Number] = 0
+			if seg.Flags.DeferredNonRetain {
+				deferredGlobal[seg.Number] = true
+			}
+			globalSegs = append(globalSegs, entry)
+		} else {
+			p, ok := assocToPage[assoc]
+			if !ok || pageEnded[p] {
+				return nil, nil
+			}
+			segOwner[seg.Number] = p + 1
+			pages[p] = append(pages[p], entry)
+		}
+	}
+	for i := range entries {
+		seg := &entries[i].seg
+		owner := segOwner[seg.Number]
+		for refIdx, refNum := range seg.ReferredToSegmentNumbers {
+			if d.globalContext != nil && d.globalContext.FindSegmentByNumber(refNum) != nil {
+				continue
+			}
+			refOwner, ok := segOwner[refNum]
+			if !ok || segOrder[refNum] >= i {
+				return nil, nil
+			}
+			if owner == 0 {
+				if refOwner != 0 {
+					return nil, nil
+				}
+			} else if refOwner != 0 && refOwner != owner {
+				return nil, nil
+			}
+			if refOwner == 0 && deferredGlobal[refNum] && refIdx < len(seg.retainBits) && !seg.retainBits[refIdx] {
+				return nil, nil
+			}
+		}
+	}
+	return &multiPagePlan{
+		globalSegs:  globalSegs,
+		pages:       pages,
+		pagePeakEst: maxPageEst,
+	}, nil
+}
+
+// predecodePlanGlobals 预解析文件内全局段并与已有外置全局段合并为并发只读集合
+// 若文件内全局段解析失败或超限则返回ok为false以便回退单线程精确报错并保留前序页面
+// 入参: plan 多页计划
+// 返回: *Globals 共享只读全局段, []*Segment 文件内全局段列表, uint64 新增内存占用, bool 是否成功, error Context取消错误
+func (d *Document) predecodePlanGlobals(plan *multiPagePlan) (*Globals, []*Segment, uint64, bool, error) {
+	if len(plan.globalSegs) == 0 {
+		if d.globalContext == nil {
+			return nil, nil, 0, true, nil
+		}
+		return &Globals{
+			segmentList:  d.globalContext.segmentList,
+			segmentIndex: d.globalContext.segmentIndex,
+			hasData:      len(d.globalContext.segmentIndex) > 0,
+		}, nil, 0, true, nil
+	}
+	var baseUsed uint64
+	var limits Limits
+	if d.budget != nil {
+		baseUsed = d.budget.usedMemory
+		limits = d.budget.limits
+	} else {
+		limits = (Limits{}).normalized()
+	}
+	gBudget := newDecodeBudget(limits)
+	if baseUsed > 0 {
+		if err := gBudget.reserveMemory(baseUsed); err != nil {
+			return nil, nil, 0, false, nil
+		}
+	}
+	gStream := NewBitStream(d.stream.data, 0)
+	gStream.SetLittleEndian(d.stream.littleEndian)
+	gdoc := &Document{
+		stream:        gStream,
+		globalContext: d.globalContext,
+		segmentIndex:  make(map[uint32]*Segment, len(plan.globalSegs)),
+		randomAccess:  d.randomAccess,
+		Grouped:       d.Grouped,
+		ctx:           d.ctx,
+		budget:        gBudget,
+	}
+	if d.Grouped {
+		gdoc.groupedLastRef = make(map[uint32]int)
+		for idx, entry := range plan.globalSegs {
+			for _, refNum := range entry.seg.ReferredToSegmentNumbers {
+				gdoc.groupedLastRef[refNum] = idx
+			}
+		}
+	}
+	for idx := range plan.globalSegs {
+		if err := checkContext(d.ctx); err != nil {
+			return nil, nil, 0, false, err
+		}
+		entry := &plan.globalSegs[idx]
+		seg := cloneSegmentHeader(&entry.seg)
+		if d.Grouped && seg.DataLength == 0 {
+			gdoc.addSegment(seg)
+			continue
+		}
+		gdoc.stream.SetOffset(entry.dataOffset)
+		gdoc.offset = entry.dataOffset
+		gdoc.segment = seg
+		ret := gdoc.ParseSegmentData(seg)
+		if ret != ResultSuccess {
+			if err := checkContext(d.ctx); err != nil {
+				return nil, nil, 0, false, err
+			}
+			return nil, nil, 0, false, nil
+		}
+		gdoc.addSegment(seg)
+		if d.Grouped {
+			gdoc.releaseDeferredNonRetained(seg, idx)
+		} else {
+			gdoc.releaseDeferredNonRetained(seg, -1)
+		}
+	}
+	extCount := 0
+	if d.globalContext != nil {
+		extCount = len(d.globalContext.segmentIndex)
+	}
+	mergedIndex := make(map[uint32]*Segment, extCount+len(gdoc.segmentIndex))
+	mergedList := make([]*Segment, 0, extCount+len(gdoc.segmentList))
+	if d.globalContext != nil {
+		for k, v := range d.globalContext.segmentIndex {
+			mergedIndex[k] = v
+		}
+		mergedList = append(mergedList, d.globalContext.segmentList...)
+	}
+	for k, v := range gdoc.segmentIndex {
+		mergedIndex[k] = v
+	}
+	mergedList = append(mergedList, gdoc.segmentList...)
+	var addedMem uint64
+	if gBudget.usedMemory > baseUsed {
+		addedMem = gBudget.usedMemory - baseUsed
+	}
+	return &Globals{
+		segmentList:  mergedList,
+		segmentIndex: mergedIndex,
+		hasData:      len(mergedIndex) > 0,
+	}, gdoc.segmentList, addedMem, true, nil
+}
+
+// decodePlanPage 在隔离文档上下文中解码单个页面的段集合并产出结果图像或打包位图
+// 入参: ctx Context, sharedGlobals 共享只读全局段, pageSegs 本页段集合, packed 是否返回1位打包位图, budget 单页内存预算
+// 返回: pageDecodeResult 页面解码结果
+func (d *Document) decodePlanPage(ctx context.Context, sharedGlobals *Globals, pageSegs []scannedSegment, packed bool, budget *decodeBudget) pageDecodeResult {
+	pStream := NewBitStream(d.stream.data, 0)
+	pStream.SetLittleEndian(d.stream.littleEndian)
+	pdoc := &Document{
+		stream:        pStream,
+		globalContext: sharedGlobals.attachDocument(ctx, budget),
+		segmentIndex:  make(map[uint32]*Segment, len(pageSegs)),
+		randomAccess:  d.randomAccess,
+		Grouped:       d.Grouped,
+		retainPage:    packed,
+		ctx:           ctx,
+		budget:        budget,
+	}
+	if d.Grouped {
+		pdoc.groupedLastRef = make(map[uint32]int)
+		for idx, entry := range pageSegs {
+			for _, refNum := range entry.seg.ReferredToSegmentNumbers {
+				pdoc.groupedLastRef[refNum] = idx
+			}
+		}
+	}
+	defer pdoc.releaseCurrentPage()
+	for idx := range pageSegs {
+		if err := checkContext(ctx); err != nil {
+			return pageDecodeResult{err: err}
+		}
+		entry := &pageSegs[idx]
+		seg := cloneSegmentHeader(&entry.seg)
+		if d.Grouped && seg.DataLength == 0 && seg.Flags.Type != 49 {
+			pdoc.addSegment(seg)
+			continue
+		}
+		pdoc.stream.SetOffset(entry.dataOffset)
+		pdoc.offset = entry.dataOffset
+		pdoc.segment = seg
+		ret := pdoc.ParseSegmentData(seg)
+		if ret == ResultFailure {
+			if pdoc.err != nil {
+				return pageDecodeResult{err: pdoc.err}
+			}
+			return pageDecodeResult{err: errors.New("decoding failed")}
+		}
+		pdoc.addSegment(seg)
+		if ret == ResultPageCompleted {
+			break
+		}
+		if d.Grouped {
+			pdoc.releaseDeferredNonRetained(seg, idx)
+		} else {
+			pdoc.releaseDeferredNonRetained(seg, -1)
+		}
+	}
+	if pdoc.page == nil {
+		return pageDecodeResult{err: errors.New("page completed but no image found")}
+	}
+	var pi *PageInfo
+	if len(pdoc.pageInfoList) > 0 {
+		copied := *pdoc.pageInfoList[len(pdoc.pageInfoList)-1]
+		pi = &copied
+	}
+	if packed {
+		if pdoc.colorPage != nil {
+			return pageDecodeResult{err: ErrColorPage}
+		}
+		bm := pdoc.page.PackedBitmap()
+		pdoc.pagePooled = false
+		outBytes := uint64(len(bm.Pix))
+		peak := max(budget.peakMemory, outBytes)
+		pdoc.releaseCurrentPage()
+		return pageDecodeResult{packed: bm, pageInfo: pi, outBytes: outBytes, peakBytes: peak}
+	}
+	if pdoc.colorPage == nil {
+		outBytes, err := checkProduct("memory", uint64(pdoc.page.Width()), uint64(pdoc.page.Height()), budget.limits.MaxMemoryBytes)
+		if err != nil {
+			return pageDecodeResult{err: err}
+		}
+		if err := budget.checkAddMemory(outBytes); err != nil {
+			return pageDecodeResult{err: err}
+		}
+		img := pdoc.pageImage()
+		peak := max(budget.peakMemory, outBytes)
+		pdoc.releaseCurrentPage()
+		return pageDecodeResult{img: img, pageInfo: pi, outBytes: outBytes, peakBytes: peak}
+	}
+	img := pdoc.pageImage()
+	outBytes := uint64(len(pdoc.colorPage.Pix))
+	peak := max(budget.peakMemory, outBytes)
+	pdoc.releaseCurrentPage()
+	return pageDecodeResult{img: img, pageInfo: pi, outBytes: outBytes, peakBytes: peak}
 }

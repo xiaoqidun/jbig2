@@ -528,3 +528,684 @@ comp_rep_next:
 	VZEROUPPER
 comp_ret:
 	RET
+
+TEXT ·composeWideAVX2(SB), NOSPLIT, $0-72
+	MOVQ dst+0(FP), DI
+	MOVQ dstStride+8(FP), R8
+	MOVQ src+16(FP), SI
+	MOVQ srcStride+24(FP), R9
+	MOVQ midBytes+32(FP), R12
+	MOVQ height+40(FP), DX
+	MOVQ shift+48(FP), CX
+	MOVQ tailBits+56(FP), BX
+	TESTQ DX, DX
+	JLE wide_ret
+	TESTQ R12, R12
+	JL wide_ret
+	MOVQ $8, AX
+	SUBQ CX, AX
+	VMOVQ AX, X12
+	VMOVQ CX, X13
+	MOVL $0xFF, AX
+	SHRL CL, AX
+	MOVQ AX, R15
+	VMOVD AX, X15
+	VPBROADCASTB X15, Y15
+	NOTB AL
+	MOVBLZX AL, AX
+	VMOVD AX, X14
+	VPBROADCASTB X14, Y14
+	XORQ R13, R13
+	TESTQ BX, BX
+	JLE wide_dispatch
+	MOVQ CX, R10
+	MOVQ $8, CX
+	SUBQ BX, CX
+	MOVL $0xFF, AX
+	SHLB CL, AL
+	MOVBLZX AL, R13
+	MOVQ R10, CX
+	CMPQ BX, CX
+	JLE wide_dispatch
+	ORQ $0x100, R13
+wide_dispatch:
+	MOVQ op+64(FP), AX
+	CMPQ AX, $0
+	JE wide_or_row
+	CMPQ AX, $1
+	JE wide_and_init
+	CMPQ AX, $2
+	JE wide_xor_row
+	CMPQ AX, $3
+	JE wide_xnor_init
+	CMPQ AX, $4
+	JE wide_rep_init
+	VZEROUPPER
+	RET
+
+wide_or_row:
+	MOVBLZX (SI), AX
+	SHRB CL, AL
+	ORB AL, (DI)
+	LEAQ 1(SI), R10
+	LEAQ 1(DI), R11
+	MOVQ R12, BX
+	CMPQ BX, $64
+	JL wide_or_32_chk
+wide_or_64:
+	VMOVDQU -1(R10), Y1
+	VMOVDQU (R10), Y2
+	VMOVDQU 31(R10), Y3
+	VMOVDQU 32(R10), Y4
+	VPSLLW X12, Y1, Y1
+	VPSRLW X13, Y2, Y2
+	VPSLLW X12, Y3, Y3
+	VPSRLW X13, Y4, Y4
+	VPAND Y14, Y1, Y1
+	VPAND Y15, Y2, Y2
+	VPAND Y14, Y3, Y3
+	VPAND Y15, Y4, Y4
+	VPOR Y2, Y1, Y1
+	VPOR Y4, Y3, Y3
+	VPOR (R11), Y1, Y1
+	VPOR 32(R11), Y3, Y3
+	VMOVDQU Y1, (R11)
+	VMOVDQU Y3, 32(R11)
+	ADDQ $64, R10
+	ADDQ $64, R11
+	SUBQ $64, BX
+	CMPQ BX, $64
+	JGE wide_or_64
+wide_or_32_chk:
+	CMPQ BX, $32
+	JL wide_or_16_chk
+wide_or_32:
+	VMOVDQU -1(R10), Y1
+	VMOVDQU (R10), Y2
+	VPSLLW X12, Y1, Y1
+	VPSRLW X13, Y2, Y2
+	VPAND Y14, Y1, Y1
+	VPAND Y15, Y2, Y2
+	VPOR Y2, Y1, Y1
+	VPOR (R11), Y1, Y1
+	VMOVDQU Y1, (R11)
+	ADDQ $32, R10
+	ADDQ $32, R11
+	SUBQ $32, BX
+	CMPQ BX, $32
+	JGE wide_or_32
+wide_or_16_chk:
+	CMPQ BX, $16
+	JL wide_or_8_chk
+wide_or_16:
+	VMOVDQU -1(R10), X1
+	VMOVDQU (R10), X2
+	VPSLLW X12, X1, X1
+	VPSRLW X13, X2, X2
+	VPAND X14, X1, X1
+	VPAND X15, X2, X2
+	VPOR X2, X1, X1
+	VPOR (R11), X1, X1
+	VMOVDQU X1, (R11)
+	ADDQ $16, R10
+	ADDQ $16, R11
+	SUBQ $16, BX
+wide_or_8_chk:
+	CMPQ BX, $8
+	JL wide_or_1_chk
+wide_or_8:
+	VMOVQ -1(R10), X1
+	VMOVQ (R10), X2
+	VPSLLW X12, X1, X1
+	VPSRLW X13, X2, X2
+	VPAND X14, X1, X1
+	VPAND X15, X2, X2
+	VPOR X2, X1, X1
+	VMOVQ (R11), X2
+	VPOR X2, X1, X1
+	VMOVQ X1, (R11)
+	ADDQ $8, R10
+	ADDQ $8, R11
+	SUBQ $8, BX
+wide_or_1_chk:
+	TESTQ BX, BX
+	JLE wide_or_tail
+wide_or_1:
+	MOVWLZX -1(R10), AX
+	ROLW $8, AX
+	SHRW CL, AX
+	ORB AL, (R11)
+	INCQ R10
+	INCQ R11
+	DECQ BX
+	JNZ wide_or_1
+wide_or_tail:
+	TESTQ R13, R13
+	JZ wide_or_next
+	TESTQ $0x100, R13
+	JZ wide_or_tail_prev
+	MOVWLZX -1(R10), AX
+	ROLW $8, AX
+	SHRW CL, AX
+	JMP wide_or_tail_apply
+wide_or_tail_prev:
+	MOVBLZX -1(R10), AX
+	SHLW $8, AX
+	SHRW CL, AX
+wide_or_tail_apply:
+	MOVQ R13, BX
+	ANDB BL, AL
+	ORB AL, (R11)
+wide_or_next:
+	ADDQ R9, SI
+	ADDQ R8, DI
+	DECQ DX
+	JNZ wide_or_row
+	VZEROUPPER
+	RET
+
+wide_and_init:
+	XORQ $0xFF, R15
+wide_and_row:
+	MOVBLZX (SI), AX
+	SHRB CL, AL
+	MOVQ R15, BX
+	ORB BL, AL
+	ANDB AL, (DI)
+	LEAQ 1(SI), R10
+	LEAQ 1(DI), R11
+	MOVQ R12, BX
+	CMPQ BX, $64
+	JL wide_and_32_chk
+wide_and_64:
+	VMOVDQU -1(R10), Y1
+	VMOVDQU (R10), Y2
+	VMOVDQU 31(R10), Y3
+	VMOVDQU 32(R10), Y4
+	VPSLLW X12, Y1, Y1
+	VPSRLW X13, Y2, Y2
+	VPSLLW X12, Y3, Y3
+	VPSRLW X13, Y4, Y4
+	VPAND Y14, Y1, Y1
+	VPAND Y15, Y2, Y2
+	VPAND Y14, Y3, Y3
+	VPAND Y15, Y4, Y4
+	VPOR Y2, Y1, Y1
+	VPOR Y4, Y3, Y3
+	VPAND (R11), Y1, Y1
+	VPAND 32(R11), Y3, Y3
+	VMOVDQU Y1, (R11)
+	VMOVDQU Y3, 32(R11)
+	ADDQ $64, R10
+	ADDQ $64, R11
+	SUBQ $64, BX
+	CMPQ BX, $64
+	JGE wide_and_64
+wide_and_32_chk:
+	CMPQ BX, $32
+	JL wide_and_16_chk
+wide_and_32:
+	VMOVDQU -1(R10), Y1
+	VMOVDQU (R10), Y2
+	VPSLLW X12, Y1, Y1
+	VPSRLW X13, Y2, Y2
+	VPAND Y14, Y1, Y1
+	VPAND Y15, Y2, Y2
+	VPOR Y2, Y1, Y1
+	VPAND (R11), Y1, Y1
+	VMOVDQU Y1, (R11)
+	ADDQ $32, R10
+	ADDQ $32, R11
+	SUBQ $32, BX
+	CMPQ BX, $32
+	JGE wide_and_32
+wide_and_16_chk:
+	CMPQ BX, $16
+	JL wide_and_8_chk
+wide_and_16:
+	VMOVDQU -1(R10), X1
+	VMOVDQU (R10), X2
+	VPSLLW X12, X1, X1
+	VPSRLW X13, X2, X2
+	VPAND X14, X1, X1
+	VPAND X15, X2, X2
+	VPOR X2, X1, X1
+	VPAND (R11), X1, X1
+	VMOVDQU X1, (R11)
+	ADDQ $16, R10
+	ADDQ $16, R11
+	SUBQ $16, BX
+wide_and_8_chk:
+	CMPQ BX, $8
+	JL wide_and_1_chk
+wide_and_8:
+	VMOVQ -1(R10), X1
+	VMOVQ (R10), X2
+	VPSLLW X12, X1, X1
+	VPSRLW X13, X2, X2
+	VPAND X14, X1, X1
+	VPAND X15, X2, X2
+	VPOR X2, X1, X1
+	VMOVQ (R11), X2
+	VPAND X2, X1, X1
+	VMOVQ X1, (R11)
+	ADDQ $8, R10
+	ADDQ $8, R11
+	SUBQ $8, BX
+wide_and_1_chk:
+	TESTQ BX, BX
+	JLE wide_and_tail
+wide_and_1:
+	MOVWLZX -1(R10), AX
+	ROLW $8, AX
+	SHRW CL, AX
+	ANDB AL, (R11)
+	INCQ R10
+	INCQ R11
+	DECQ BX
+	JNZ wide_and_1
+wide_and_tail:
+	TESTQ R13, R13
+	JZ wide_and_next
+	TESTQ $0x100, R13
+	JZ wide_and_tail_prev
+	MOVWLZX -1(R10), AX
+	ROLW $8, AX
+	SHRW CL, AX
+	JMP wide_and_tail_apply
+wide_and_tail_prev:
+	MOVBLZX -1(R10), AX
+	SHLW $8, AX
+	SHRW CL, AX
+wide_and_tail_apply:
+	MOVQ R13, BX
+	ANDB BL, AL
+	NOTB BL
+	ORB BL, AL
+	ANDB AL, (R11)
+wide_and_next:
+	ADDQ R9, SI
+	ADDQ R8, DI
+	DECQ DX
+	JNZ wide_and_row
+	VZEROUPPER
+	RET
+
+wide_xor_row:
+	MOVBLZX (SI), AX
+	SHRB CL, AL
+	XORB AL, (DI)
+	LEAQ 1(SI), R10
+	LEAQ 1(DI), R11
+	MOVQ R12, BX
+	CMPQ BX, $64
+	JL wide_xor_32_chk
+wide_xor_64:
+	VMOVDQU -1(R10), Y1
+	VMOVDQU (R10), Y2
+	VMOVDQU 31(R10), Y3
+	VMOVDQU 32(R10), Y4
+	VPSLLW X12, Y1, Y1
+	VPSRLW X13, Y2, Y2
+	VPSLLW X12, Y3, Y3
+	VPSRLW X13, Y4, Y4
+	VPAND Y14, Y1, Y1
+	VPAND Y15, Y2, Y2
+	VPAND Y14, Y3, Y3
+	VPAND Y15, Y4, Y4
+	VPOR Y2, Y1, Y1
+	VPOR Y4, Y3, Y3
+	VPXOR (R11), Y1, Y1
+	VPXOR 32(R11), Y3, Y3
+	VMOVDQU Y1, (R11)
+	VMOVDQU Y3, 32(R11)
+	ADDQ $64, R10
+	ADDQ $64, R11
+	SUBQ $64, BX
+	CMPQ BX, $64
+	JGE wide_xor_64
+wide_xor_32_chk:
+	CMPQ BX, $32
+	JL wide_xor_16_chk
+wide_xor_32:
+	VMOVDQU -1(R10), Y1
+	VMOVDQU (R10), Y2
+	VPSLLW X12, Y1, Y1
+	VPSRLW X13, Y2, Y2
+	VPAND Y14, Y1, Y1
+	VPAND Y15, Y2, Y2
+	VPOR Y2, Y1, Y1
+	VPXOR (R11), Y1, Y1
+	VMOVDQU Y1, (R11)
+	ADDQ $32, R10
+	ADDQ $32, R11
+	SUBQ $32, BX
+	CMPQ BX, $32
+	JGE wide_xor_32
+wide_xor_16_chk:
+	CMPQ BX, $16
+	JL wide_xor_8_chk
+wide_xor_16:
+	VMOVDQU -1(R10), X1
+	VMOVDQU (R10), X2
+	VPSLLW X12, X1, X1
+	VPSRLW X13, X2, X2
+	VPAND X14, X1, X1
+	VPAND X15, X2, X2
+	VPOR X2, X1, X1
+	VPXOR (R11), X1, X1
+	VMOVDQU X1, (R11)
+	ADDQ $16, R10
+	ADDQ $16, R11
+	SUBQ $16, BX
+wide_xor_8_chk:
+	CMPQ BX, $8
+	JL wide_xor_1_chk
+wide_xor_8:
+	VMOVQ -1(R10), X1
+	VMOVQ (R10), X2
+	VPSLLW X12, X1, X1
+	VPSRLW X13, X2, X2
+	VPAND X14, X1, X1
+	VPAND X15, X2, X2
+	VPOR X2, X1, X1
+	VMOVQ (R11), X2
+	VPXOR X2, X1, X1
+	VMOVQ X1, (R11)
+	ADDQ $8, R10
+	ADDQ $8, R11
+	SUBQ $8, BX
+wide_xor_1_chk:
+	TESTQ BX, BX
+	JLE wide_xor_tail
+wide_xor_1:
+	MOVWLZX -1(R10), AX
+	ROLW $8, AX
+	SHRW CL, AX
+	XORB AL, (R11)
+	INCQ R10
+	INCQ R11
+	DECQ BX
+	JNZ wide_xor_1
+wide_xor_tail:
+	TESTQ R13, R13
+	JZ wide_xor_next
+	TESTQ $0x100, R13
+	JZ wide_xor_tail_prev
+	MOVWLZX -1(R10), AX
+	ROLW $8, AX
+	SHRW CL, AX
+	JMP wide_xor_tail_apply
+wide_xor_tail_prev:
+	MOVBLZX -1(R10), AX
+	SHLW $8, AX
+	SHRW CL, AX
+wide_xor_tail_apply:
+	MOVQ R13, BX
+	ANDB BL, AL
+	XORB AL, (R11)
+wide_xor_next:
+	ADDQ R9, SI
+	ADDQ R8, DI
+	DECQ DX
+	JNZ wide_xor_row
+	VZEROUPPER
+	RET
+
+wide_xnor_init:
+	VPCMPEQD Y0, Y0, Y0
+wide_xnor_row:
+	MOVBLZX (SI), AX
+	SHRB CL, AL
+	MOVQ R15, BX
+	NOTB AL
+	ANDB BL, AL
+	XORB AL, (DI)
+	LEAQ 1(SI), R10
+	LEAQ 1(DI), R11
+	MOVQ R12, BX
+	CMPQ BX, $64
+	JL wide_xnor_32_chk
+wide_xnor_64:
+	VMOVDQU -1(R10), Y1
+	VMOVDQU (R10), Y2
+	VMOVDQU 31(R10), Y3
+	VMOVDQU 32(R10), Y4
+	VPSLLW X12, Y1, Y1
+	VPSRLW X13, Y2, Y2
+	VPSLLW X12, Y3, Y3
+	VPSRLW X13, Y4, Y4
+	VPAND Y14, Y1, Y1
+	VPAND Y15, Y2, Y2
+	VPAND Y14, Y3, Y3
+	VPAND Y15, Y4, Y4
+	VPOR Y2, Y1, Y1
+	VPOR Y4, Y3, Y3
+	VPXOR (R11), Y1, Y1
+	VPXOR 32(R11), Y3, Y3
+	VPXOR Y0, Y1, Y1
+	VPXOR Y0, Y3, Y3
+	VMOVDQU Y1, (R11)
+	VMOVDQU Y3, 32(R11)
+	ADDQ $64, R10
+	ADDQ $64, R11
+	SUBQ $64, BX
+	CMPQ BX, $64
+	JGE wide_xnor_64
+wide_xnor_32_chk:
+	CMPQ BX, $32
+	JL wide_xnor_16_chk
+wide_xnor_32:
+	VMOVDQU -1(R10), Y1
+	VMOVDQU (R10), Y2
+	VPSLLW X12, Y1, Y1
+	VPSRLW X13, Y2, Y2
+	VPAND Y14, Y1, Y1
+	VPAND Y15, Y2, Y2
+	VPOR Y2, Y1, Y1
+	VPXOR (R11), Y1, Y1
+	VPXOR Y0, Y1, Y1
+	VMOVDQU Y1, (R11)
+	ADDQ $32, R10
+	ADDQ $32, R11
+	SUBQ $32, BX
+	CMPQ BX, $32
+	JGE wide_xnor_32
+wide_xnor_16_chk:
+	CMPQ BX, $16
+	JL wide_xnor_8_chk
+wide_xnor_16:
+	VMOVDQU -1(R10), X1
+	VMOVDQU (R10), X2
+	VPSLLW X12, X1, X1
+	VPSRLW X13, X2, X2
+	VPAND X14, X1, X1
+	VPAND X15, X2, X2
+	VPOR X2, X1, X1
+	VPXOR (R11), X1, X1
+	VPXOR X0, X1, X1
+	VMOVDQU X1, (R11)
+	ADDQ $16, R10
+	ADDQ $16, R11
+	SUBQ $16, BX
+wide_xnor_8_chk:
+	CMPQ BX, $8
+	JL wide_xnor_1_chk
+wide_xnor_8:
+	VMOVQ -1(R10), X1
+	VMOVQ (R10), X2
+	VPSLLW X12, X1, X1
+	VPSRLW X13, X2, X2
+	VPAND X14, X1, X1
+	VPAND X15, X2, X2
+	VPOR X2, X1, X1
+	VMOVQ (R11), X2
+	VPXOR X2, X1, X1
+	VPXOR X0, X1, X1
+	VMOVQ X1, (R11)
+	ADDQ $8, R10
+	ADDQ $8, R11
+	SUBQ $8, BX
+wide_xnor_1_chk:
+	TESTQ BX, BX
+	JLE wide_xnor_tail
+wide_xnor_1:
+	MOVWLZX -1(R10), AX
+	ROLW $8, AX
+	SHRW CL, AX
+	XORB (R11), AL
+	NOTB AL
+	MOVB AL, (R11)
+	INCQ R10
+	INCQ R11
+	DECQ BX
+	JNZ wide_xnor_1
+wide_xnor_tail:
+	TESTQ R13, R13
+	JZ wide_xnor_next
+	TESTQ $0x100, R13
+	JZ wide_xnor_tail_prev
+	MOVWLZX -1(R10), AX
+	ROLW $8, AX
+	SHRW CL, AX
+	JMP wide_xnor_tail_apply
+wide_xnor_tail_prev:
+	MOVBLZX -1(R10), AX
+	SHLW $8, AX
+	SHRW CL, AX
+wide_xnor_tail_apply:
+	MOVQ R13, BX
+	NOTB AL
+	ANDB BL, AL
+	XORB AL, (R11)
+wide_xnor_next:
+	ADDQ R9, SI
+	ADDQ R8, DI
+	DECQ DX
+	JNZ wide_xnor_row
+	VZEROUPPER
+	RET
+
+wide_rep_init:
+	XORQ $0xFF, R15
+wide_rep_row:
+	MOVBLZX (SI), AX
+	SHRB CL, AL
+	MOVQ R15, BX
+	ANDB (DI), BL
+	ORB AL, BL
+	MOVB BL, (DI)
+	LEAQ 1(SI), R10
+	LEAQ 1(DI), R11
+	MOVQ R12, BX
+	CMPQ BX, $64
+	JL wide_rep_32_chk
+wide_rep_64:
+	VMOVDQU -1(R10), Y1
+	VMOVDQU (R10), Y2
+	VMOVDQU 31(R10), Y3
+	VMOVDQU 32(R10), Y4
+	VPSLLW X12, Y1, Y1
+	VPSRLW X13, Y2, Y2
+	VPSLLW X12, Y3, Y3
+	VPSRLW X13, Y4, Y4
+	VPAND Y14, Y1, Y1
+	VPAND Y15, Y2, Y2
+	VPAND Y14, Y3, Y3
+	VPAND Y15, Y4, Y4
+	VPOR Y2, Y1, Y1
+	VPOR Y4, Y3, Y3
+	VMOVDQU Y1, (R11)
+	VMOVDQU Y3, 32(R11)
+	ADDQ $64, R10
+	ADDQ $64, R11
+	SUBQ $64, BX
+	CMPQ BX, $64
+	JGE wide_rep_64
+wide_rep_32_chk:
+	CMPQ BX, $32
+	JL wide_rep_16_chk
+wide_rep_32:
+	VMOVDQU -1(R10), Y1
+	VMOVDQU (R10), Y2
+	VPSLLW X12, Y1, Y1
+	VPSRLW X13, Y2, Y2
+	VPAND Y14, Y1, Y1
+	VPAND Y15, Y2, Y2
+	VPOR Y2, Y1, Y1
+	VMOVDQU Y1, (R11)
+	ADDQ $32, R10
+	ADDQ $32, R11
+	SUBQ $32, BX
+	CMPQ BX, $32
+	JGE wide_rep_32
+wide_rep_16_chk:
+	CMPQ BX, $16
+	JL wide_rep_8_chk
+wide_rep_16:
+	VMOVDQU -1(R10), X1
+	VMOVDQU (R10), X2
+	VPSLLW X12, X1, X1
+	VPSRLW X13, X2, X2
+	VPAND X14, X1, X1
+	VPAND X15, X2, X2
+	VPOR X2, X1, X1
+	VMOVDQU X1, (R11)
+	ADDQ $16, R10
+	ADDQ $16, R11
+	SUBQ $16, BX
+wide_rep_8_chk:
+	CMPQ BX, $8
+	JL wide_rep_1_chk
+wide_rep_8:
+	VMOVQ -1(R10), X1
+	VMOVQ (R10), X2
+	VPSLLW X12, X1, X1
+	VPSRLW X13, X2, X2
+	VPAND X14, X1, X1
+	VPAND X15, X2, X2
+	VPOR X2, X1, X1
+	VMOVQ X1, (R11)
+	ADDQ $8, R10
+	ADDQ $8, R11
+	SUBQ $8, BX
+wide_rep_1_chk:
+	TESTQ BX, BX
+	JLE wide_rep_tail
+wide_rep_1:
+	MOVWLZX -1(R10), AX
+	ROLW $8, AX
+	SHRW CL, AX
+	MOVB AL, (R11)
+	INCQ R10
+	INCQ R11
+	DECQ BX
+	JNZ wide_rep_1
+wide_rep_tail:
+	TESTQ R13, R13
+	JZ wide_rep_next
+	TESTQ $0x100, R13
+	JZ wide_rep_tail_prev
+	MOVWLZX -1(R10), AX
+	ROLW $8, AX
+	SHRW CL, AX
+	JMP wide_rep_tail_apply
+wide_rep_tail_prev:
+	MOVBLZX -1(R10), AX
+	SHLW $8, AX
+	SHRW CL, AX
+wide_rep_tail_apply:
+	MOVQ R13, BX
+	ANDB BL, AL
+	NOTB BL
+	ANDB (R11), BL
+	ORB AL, BL
+	MOVB BL, (R11)
+wide_rep_next:
+	ADDQ R9, SI
+	ADDQ R8, DI
+	DECQ DX
+	JNZ wide_rep_row
+	VZEROUPPER
+wide_ret:
+	RET

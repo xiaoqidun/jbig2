@@ -36,6 +36,12 @@ func invertBytesNEON(dst *byte, n int)
 //go:noescape
 func composeAlignedNEON(dst *byte, dstStride int, src *byte, srcStride int, fullBytes int, height int, op int)
 
+// composeWideNEON 使用NEON 128位向量跨字节移位按行执行非对齐宽位图区域合成
+// 入参: dst 目标首地址, dstStride 目标行步长, src 源首地址, srcStride 源行步长, midBytes 中间完整字节数, height 行数, shift 位右移量, tailBits 尾字节有效位数, op 组合操作编号
+//
+//go:noescape
+func composeWideNEON(dst *byte, dstStride int, src *byte, srcStride int, midBytes int, height int, shift int, tailBits int, op int)
+
 // expandPackedToGray 将1位打包位图按极性展开到目标8位灰度图像
 // 入参: dst 目标灰度图像, pix 打包像素切片, width 宽度, height 高度, stride 行字节数, inverted 是否为0白1黑反相极性
 func expandPackedToGray(dst *image.Gray, pix []byte, width, height, stride int, inverted bool) {
@@ -81,4 +87,28 @@ func composeAlignedRows(dst, src []byte, dstStride, srcStride, fullBytes, height
 		}
 	}
 	composeAlignedRowsGo(dst, src, dstStride, srcStride, fullBytes, height, op)
+}
+
+// composeWideSIMD 通过NEON按行合成宽于56像素的非对齐位图区域
+// 入参: dst 目标数据, src 源数据, dstStride 目标行步长, srcStride 源行步长, width 像素宽度, height 行数, shift 位右移量, op 组合操作
+// 返回: bool 是否已由SIMD路径完成合成
+func composeWideSIMD(dst, src []byte, dstStride, srcStride, width, height int, shift uint, op ComposeOp) bool {
+	if width <= 56 || height <= 0 || shift == 0 || shift >= 8 {
+		return false
+	}
+	srcRowBytes := (width + 7) >> 3
+	dstRowBytes := (int(shift) + width + 7) >> 3
+	if srcStride < srcRowBytes || dstStride < dstRowBytes {
+		return false
+	}
+	srcNeed := (height-1)*srcStride + srcRowBytes
+	dstNeed := (height-1)*dstStride + dstRowBytes
+	if len(src) < srcNeed || len(dst) < dstNeed || bytesOverlap(dst[:dstNeed], src[:srcNeed]) {
+		return false
+	}
+	totalEndBytes := (int(shift) + width) >> 3
+	midBytes := totalEndBytes - 1
+	tailBits := (int(shift) + width) & 7
+	composeWideNEON(&dst[0], dstStride, &src[0], srcStride, midBytes, height, int(shift), tailBits, int(op))
+	return true
 }

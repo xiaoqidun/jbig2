@@ -432,3 +432,517 @@ comp_rep_next:
 	BNE comp_rep_row
 comp_ret:
 	RET
+
+TEXT ·composeWideNEON(SB), NOSPLIT, $0-72
+	MOVD dst+0(FP), R0
+	MOVD dstStride+8(FP), R1
+	MOVD src+16(FP), R2
+	MOVD srcStride+24(FP), R3
+	MOVD midBytes+32(FP), R4
+	MOVD height+40(FP), R5
+	MOVD shift+48(FP), R6
+	MOVD tailBits+56(FP), R11
+	CMP $0, R5
+	BLE wide_ret
+	CMP $0, R4
+	BLT wide_ret
+	MOVD $8, R7
+	SUB R6, R7, R7
+	VDUP R7, V16.B16
+	NEG R6, R12
+	VDUP R12, V17.B16
+	MOVD $0xFF, R14
+	LSR R6, R14, R14
+	MOVD $0, R15
+	MOVD $0, R16
+	CMP $0, R11
+	BLE wide_dispatch
+	MOVD $8, R12
+	SUB R11, R12, R12
+	MOVD $0xFF, R15
+	LSL R12, R15, R15
+	AND $0xFF, R15, R15
+	CMP R6, R11
+	BLE wide_dispatch
+	MOVD $1, R16
+wide_dispatch:
+	MOVD op+64(FP), R12
+	CMP $0, R12
+	BEQ wide_or_row
+	CMP $1, R12
+	BEQ wide_and_init
+	CMP $2, R12
+	BEQ wide_xor_row
+	CMP $3, R12
+	BEQ wide_xnor_init
+	CMP $4, R12
+	BEQ wide_rep_init
+	RET
+
+wide_or_row:
+	MOVBU (R2), R11
+	LSR R6, R11, R11
+	MOVBU (R0), R12
+	ORR R11, R12, R12
+	MOVB R12, (R0)
+	ADD $1, R2, R8
+	ADD $1, R0, R9
+	MOVD R4, R10
+	CMP $32, R10
+	BLT wide_or_16_chk
+wide_or_32:
+	SUB $1, R8, R13
+	VLD1 (R13), [V1.B16, V2.B16]
+	VLD1.P 32(R8), [V3.B16, V4.B16]
+	VUSHL V16.B16, V1.B16, V1.B16
+	VUSHL V16.B16, V2.B16, V2.B16
+	VUSHL V17.B16, V3.B16, V3.B16
+	VUSHL V17.B16, V4.B16, V4.B16
+	VORR V3.B16, V1.B16, V1.B16
+	VORR V4.B16, V2.B16, V2.B16
+	VLD1 (R9), [V5.B16, V6.B16]
+	VORR V1.B16, V5.B16, V5.B16
+	VORR V2.B16, V6.B16, V6.B16
+	VST1.P [V5.B16, V6.B16], 32(R9)
+	SUB $32, R10
+	CMP $32, R10
+	BGE wide_or_32
+wide_or_16_chk:
+	CMP $16, R10
+	BLT wide_or_8_chk
+wide_or_16:
+	SUB $1, R8, R13
+	VLD1 (R13), [V1.B16]
+	VLD1.P 16(R8), [V3.B16]
+	VUSHL V16.B16, V1.B16, V1.B16
+	VUSHL V17.B16, V3.B16, V3.B16
+	VORR V3.B16, V1.B16, V1.B16
+	VLD1 (R9), [V5.B16]
+	VORR V1.B16, V5.B16, V5.B16
+	VST1.P [V5.B16], 16(R9)
+	SUB $16, R10
+wide_or_8_chk:
+	CMP $8, R10
+	BLT wide_or_1_chk
+wide_or_8:
+	MOVD -1(R8), R11
+	MOVD.P 8(R8), R12
+	VMOV R11, V1.D[0]
+	VMOV R12, V3.D[0]
+	VUSHL V16.B8, V1.B8, V1.B8
+	VUSHL V17.B8, V3.B8, V3.B8
+	VORR V3.B8, V1.B8, V1.B8
+	VMOV V1.D[0], R11
+	MOVD (R9), R12
+	ORR R11, R12, R12
+	MOVD.P R12, 8(R9)
+	SUB $8, R10
+wide_or_1_chk:
+	CMP $0, R10
+	BLE wide_or_tail
+wide_or_1:
+	MOVBU -1(R8), R11
+	MOVBU.P 1(R8), R12
+	LSL R7, R11, R11
+	LSR R6, R12, R12
+	ORR R12, R11, R11
+	MOVBU (R9), R12
+	ORR R11, R12, R12
+	MOVB.P R12, 1(R9)
+	SUBS $1, R10
+	BNE wide_or_1
+wide_or_tail:
+	CBZ R15, wide_or_next
+	MOVBU -1(R8), R11
+	LSL R7, R11, R11
+	CBZ R16, wide_or_tail_apply
+	MOVBU (R8), R12
+	LSR R6, R12, R12
+	ORR R12, R11, R11
+wide_or_tail_apply:
+	AND R15, R11, R11
+	MOVBU (R9), R12
+	ORR R11, R12, R12
+	MOVB R12, (R9)
+wide_or_next:
+	ADD R3, R2
+	ADD R1, R0
+	SUBS $1, R5
+	BNE wide_or_row
+	RET
+
+wide_and_init:
+	EOR $0xFF, R14, R14
+wide_and_row:
+	MOVBU (R2), R11
+	LSR R6, R11, R11
+	ORR R14, R11, R11
+	MOVBU (R0), R12
+	AND R11, R12, R12
+	MOVB R12, (R0)
+	ADD $1, R2, R8
+	ADD $1, R0, R9
+	MOVD R4, R10
+	CMP $32, R10
+	BLT wide_and_16_chk
+wide_and_32:
+	SUB $1, R8, R13
+	VLD1 (R13), [V1.B16, V2.B16]
+	VLD1.P 32(R8), [V3.B16, V4.B16]
+	VUSHL V16.B16, V1.B16, V1.B16
+	VUSHL V16.B16, V2.B16, V2.B16
+	VUSHL V17.B16, V3.B16, V3.B16
+	VUSHL V17.B16, V4.B16, V4.B16
+	VORR V3.B16, V1.B16, V1.B16
+	VORR V4.B16, V2.B16, V2.B16
+	VLD1 (R9), [V5.B16, V6.B16]
+	VAND V1.B16, V5.B16, V5.B16
+	VAND V2.B16, V6.B16, V6.B16
+	VST1.P [V5.B16, V6.B16], 32(R9)
+	SUB $32, R10
+	CMP $32, R10
+	BGE wide_and_32
+wide_and_16_chk:
+	CMP $16, R10
+	BLT wide_and_8_chk
+wide_and_16:
+	SUB $1, R8, R13
+	VLD1 (R13), [V1.B16]
+	VLD1.P 16(R8), [V3.B16]
+	VUSHL V16.B16, V1.B16, V1.B16
+	VUSHL V17.B16, V3.B16, V3.B16
+	VORR V3.B16, V1.B16, V1.B16
+	VLD1 (R9), [V5.B16]
+	VAND V1.B16, V5.B16, V5.B16
+	VST1.P [V5.B16], 16(R9)
+	SUB $16, R10
+wide_and_8_chk:
+	CMP $8, R10
+	BLT wide_and_1_chk
+wide_and_8:
+	MOVD -1(R8), R11
+	MOVD.P 8(R8), R12
+	VMOV R11, V1.D[0]
+	VMOV R12, V3.D[0]
+	VUSHL V16.B8, V1.B8, V1.B8
+	VUSHL V17.B8, V3.B8, V3.B8
+	VORR V3.B8, V1.B8, V1.B8
+	VMOV V1.D[0], R11
+	MOVD (R9), R12
+	AND R11, R12, R12
+	MOVD.P R12, 8(R9)
+	SUB $8, R10
+wide_and_1_chk:
+	CMP $0, R10
+	BLE wide_and_tail
+wide_and_1:
+	MOVBU -1(R8), R11
+	MOVBU.P 1(R8), R12
+	LSL R7, R11, R11
+	LSR R6, R12, R12
+	ORR R12, R11, R11
+	MOVBU (R9), R12
+	AND R11, R12, R12
+	MOVB.P R12, 1(R9)
+	SUBS $1, R10
+	BNE wide_and_1
+wide_and_tail:
+	CBZ R15, wide_and_next
+	MOVBU -1(R8), R11
+	LSL R7, R11, R11
+	CBZ R16, wide_and_tail_apply
+	MOVBU (R8), R12
+	LSR R6, R12, R12
+	ORR R12, R11, R11
+wide_and_tail_apply:
+	AND R15, R11, R11
+	EOR $0xFF, R15, R13
+	ORR R13, R11, R11
+	MOVBU (R9), R12
+	AND R11, R12, R12
+	MOVB R12, (R9)
+wide_and_next:
+	ADD R3, R2
+	ADD R1, R0
+	SUBS $1, R5
+	BNE wide_and_row
+	RET
+
+wide_xor_row:
+	MOVBU (R2), R11
+	LSR R6, R11, R11
+	MOVBU (R0), R12
+	EOR R11, R12, R12
+	MOVB R12, (R0)
+	ADD $1, R2, R8
+	ADD $1, R0, R9
+	MOVD R4, R10
+	CMP $32, R10
+	BLT wide_xor_16_chk
+wide_xor_32:
+	SUB $1, R8, R13
+	VLD1 (R13), [V1.B16, V2.B16]
+	VLD1.P 32(R8), [V3.B16, V4.B16]
+	VUSHL V16.B16, V1.B16, V1.B16
+	VUSHL V16.B16, V2.B16, V2.B16
+	VUSHL V17.B16, V3.B16, V3.B16
+	VUSHL V17.B16, V4.B16, V4.B16
+	VORR V3.B16, V1.B16, V1.B16
+	VORR V4.B16, V2.B16, V2.B16
+	VLD1 (R9), [V5.B16, V6.B16]
+	VEOR V1.B16, V5.B16, V5.B16
+	VEOR V2.B16, V6.B16, V6.B16
+	VST1.P [V5.B16, V6.B16], 32(R9)
+	SUB $32, R10
+	CMP $32, R10
+	BGE wide_xor_32
+wide_xor_16_chk:
+	CMP $16, R10
+	BLT wide_xor_8_chk
+wide_xor_16:
+	SUB $1, R8, R13
+	VLD1 (R13), [V1.B16]
+	VLD1.P 16(R8), [V3.B16]
+	VUSHL V16.B16, V1.B16, V1.B16
+	VUSHL V17.B16, V3.B16, V3.B16
+	VORR V3.B16, V1.B16, V1.B16
+	VLD1 (R9), [V5.B16]
+	VEOR V1.B16, V5.B16, V5.B16
+	VST1.P [V5.B16], 16(R9)
+	SUB $16, R10
+wide_xor_8_chk:
+	CMP $8, R10
+	BLT wide_xor_1_chk
+wide_xor_8:
+	MOVD -1(R8), R11
+	MOVD.P 8(R8), R12
+	VMOV R11, V1.D[0]
+	VMOV R12, V3.D[0]
+	VUSHL V16.B8, V1.B8, V1.B8
+	VUSHL V17.B8, V3.B8, V3.B8
+	VORR V3.B8, V1.B8, V1.B8
+	VMOV V1.D[0], R11
+	MOVD (R9), R12
+	EOR R11, R12, R12
+	MOVD.P R12, 8(R9)
+	SUB $8, R10
+wide_xor_1_chk:
+	CMP $0, R10
+	BLE wide_xor_tail
+wide_xor_1:
+	MOVBU -1(R8), R11
+	MOVBU.P 1(R8), R12
+	LSL R7, R11, R11
+	LSR R6, R12, R12
+	ORR R12, R11, R11
+	MOVBU (R9), R12
+	EOR R11, R12, R12
+	MOVB.P R12, 1(R9)
+	SUBS $1, R10
+	BNE wide_xor_1
+wide_xor_tail:
+	CBZ R15, wide_xor_next
+	MOVBU -1(R8), R11
+	LSL R7, R11, R11
+	CBZ R16, wide_xor_tail_apply
+	MOVBU (R8), R12
+	LSR R6, R12, R12
+	ORR R12, R11, R11
+wide_xor_tail_apply:
+	AND R15, R11, R11
+	MOVBU (R9), R12
+	EOR R11, R12, R12
+	MOVB R12, (R9)
+wide_xor_next:
+	ADD R3, R2
+	ADD R1, R0
+	SUBS $1, R5
+	BNE wide_xor_row
+	RET
+
+wide_xnor_init:
+	MOVD $neonAllOnes<>(SB), R12
+	VLD1 (R12), [V0.B16]
+wide_xnor_row:
+	MOVBU (R2), R11
+	LSR R6, R11, R11
+	BIC R11, R14, R11
+	MOVBU (R0), R12
+	EOR R11, R12, R12
+	MOVB R12, (R0)
+	ADD $1, R2, R8
+	ADD $1, R0, R9
+	MOVD R4, R10
+	CMP $32, R10
+	BLT wide_xnor_16_chk
+wide_xnor_32:
+	SUB $1, R8, R13
+	VLD1 (R13), [V1.B16, V2.B16]
+	VLD1.P 32(R8), [V3.B16, V4.B16]
+	VUSHL V16.B16, V1.B16, V1.B16
+	VUSHL V16.B16, V2.B16, V2.B16
+	VUSHL V17.B16, V3.B16, V3.B16
+	VUSHL V17.B16, V4.B16, V4.B16
+	VORR V3.B16, V1.B16, V1.B16
+	VORR V4.B16, V2.B16, V2.B16
+	VLD1 (R9), [V5.B16, V6.B16]
+	VEOR V1.B16, V5.B16, V5.B16
+	VEOR V2.B16, V6.B16, V6.B16
+	VEOR V0.B16, V5.B16, V5.B16
+	VEOR V0.B16, V6.B16, V6.B16
+	VST1.P [V5.B16, V6.B16], 32(R9)
+	SUB $32, R10
+	CMP $32, R10
+	BGE wide_xnor_32
+wide_xnor_16_chk:
+	CMP $16, R10
+	BLT wide_xnor_8_chk
+wide_xnor_16:
+	SUB $1, R8, R13
+	VLD1 (R13), [V1.B16]
+	VLD1.P 16(R8), [V3.B16]
+	VUSHL V16.B16, V1.B16, V1.B16
+	VUSHL V17.B16, V3.B16, V3.B16
+	VORR V3.B16, V1.B16, V1.B16
+	VLD1 (R9), [V5.B16]
+	VEOR V1.B16, V5.B16, V5.B16
+	VEOR V0.B16, V5.B16, V5.B16
+	VST1.P [V5.B16], 16(R9)
+	SUB $16, R10
+wide_xnor_8_chk:
+	CMP $8, R10
+	BLT wide_xnor_1_chk
+wide_xnor_8:
+	MOVD -1(R8), R11
+	MOVD.P 8(R8), R12
+	VMOV R11, V1.D[0]
+	VMOV R12, V3.D[0]
+	VUSHL V16.B8, V1.B8, V1.B8
+	VUSHL V17.B8, V3.B8, V3.B8
+	VORR V3.B8, V1.B8, V1.B8
+	VMOV V1.D[0], R11
+	MOVD (R9), R12
+	EON R11, R12, R12
+	MOVD.P R12, 8(R9)
+	SUB $8, R10
+wide_xnor_1_chk:
+	CMP $0, R10
+	BLE wide_xnor_tail
+wide_xnor_1:
+	MOVBU -1(R8), R11
+	MOVBU.P 1(R8), R12
+	LSL R7, R11, R11
+	LSR R6, R12, R12
+	ORR R12, R11, R11
+	MOVBU (R9), R12
+	EON R11, R12, R12
+	MOVB.P R12, 1(R9)
+	SUBS $1, R10
+	BNE wide_xnor_1
+wide_xnor_tail:
+	CBZ R15, wide_xnor_next
+	MOVBU -1(R8), R11
+	LSL R7, R11, R11
+	CBZ R16, wide_xnor_tail_apply
+	MOVBU (R8), R12
+	LSR R6, R12, R12
+	ORR R12, R11, R11
+wide_xnor_tail_apply:
+	BIC R11, R15, R11
+	MOVBU (R9), R12
+	EOR R11, R12, R12
+	MOVB R12, (R9)
+wide_xnor_next:
+	ADD R3, R2
+	ADD R1, R0
+	SUBS $1, R5
+	BNE wide_xnor_row
+	RET
+
+wide_rep_init:
+	EOR $0xFF, R14, R14
+wide_rep_row:
+	MOVBU (R2), R11
+	LSR R6, R11, R11
+	MOVBU (R0), R12
+	AND R14, R12, R12
+	ORR R11, R12, R12
+	MOVB R12, (R0)
+	ADD $1, R2, R8
+	ADD $1, R0, R9
+	MOVD R4, R10
+	CMP $32, R10
+	BLT wide_rep_16_chk
+wide_rep_32:
+	SUB $1, R8, R13
+	VLD1 (R13), [V1.B16, V2.B16]
+	VLD1.P 32(R8), [V3.B16, V4.B16]
+	VUSHL V16.B16, V1.B16, V1.B16
+	VUSHL V16.B16, V2.B16, V2.B16
+	VUSHL V17.B16, V3.B16, V3.B16
+	VUSHL V17.B16, V4.B16, V4.B16
+	VORR V3.B16, V1.B16, V1.B16
+	VORR V4.B16, V2.B16, V2.B16
+	VST1.P [V1.B16, V2.B16], 32(R9)
+	SUB $32, R10
+	CMP $32, R10
+	BGE wide_rep_32
+wide_rep_16_chk:
+	CMP $16, R10
+	BLT wide_rep_8_chk
+wide_rep_16:
+	SUB $1, R8, R13
+	VLD1 (R13), [V1.B16]
+	VLD1.P 16(R8), [V3.B16]
+	VUSHL V16.B16, V1.B16, V1.B16
+	VUSHL V17.B16, V3.B16, V3.B16
+	VORR V3.B16, V1.B16, V1.B16
+	VST1.P [V1.B16], 16(R9)
+	SUB $16, R10
+wide_rep_8_chk:
+	CMP $8, R10
+	BLT wide_rep_1_chk
+wide_rep_8:
+	MOVD -1(R8), R11
+	MOVD.P 8(R8), R12
+	VMOV R11, V1.D[0]
+	VMOV R12, V3.D[0]
+	VUSHL V16.B8, V1.B8, V1.B8
+	VUSHL V17.B8, V3.B8, V3.B8
+	VORR V3.B8, V1.B8, V1.B8
+	VMOV V1.D[0], R11
+	MOVD.P R11, 8(R9)
+	SUB $8, R10
+wide_rep_1_chk:
+	CMP $0, R10
+	BLE wide_rep_tail
+wide_rep_1:
+	MOVBU -1(R8), R11
+	MOVBU.P 1(R8), R12
+	LSL R7, R11, R11
+	LSR R6, R12, R12
+	ORR R12, R11, R11
+	MOVB.P R11, 1(R9)
+	SUBS $1, R10
+	BNE wide_rep_1
+wide_rep_tail:
+	CBZ R15, wide_rep_next
+	MOVBU -1(R8), R11
+	LSL R7, R11, R11
+	CBZ R16, wide_rep_tail_apply
+	MOVBU (R8), R12
+	LSR R6, R12, R12
+	ORR R12, R11, R11
+wide_rep_tail_apply:
+	AND R15, R11, R11
+	MOVBU (R9), R12
+	BIC R15, R12, R12
+	ORR R11, R12, R12
+	MOVB R12, (R9)
+wide_rep_next:
+	ADD R3, R2
+	ADD R1, R0
+	SUBS $1, R5
+	BNE wide_rep_row
+wide_ret:
+	RET
