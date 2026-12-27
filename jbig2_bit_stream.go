@@ -36,6 +36,26 @@ func NewBitStream(data []byte, key uint64) *BitStream {
 	return &BitStream{data: data, key: key}
 }
 
+// readUint32 读取4字节整数
+// 入参: data 数据, littleEndian 是否小端序
+// 返回: uint32 读取值
+func readUint32(data []byte, littleEndian bool) uint32 {
+	if littleEndian {
+		return uint32(data[0]) | uint32(data[1])<<8 | uint32(data[2])<<16 | uint32(data[3])<<24
+	}
+	return uint32(data[0])<<24 | uint32(data[1])<<16 | uint32(data[2])<<8 | uint32(data[3])
+}
+
+// readUint16 读取2字节整数
+// 入参: data 数据, littleEndian 是否小端序
+// 返回: uint16 读取值
+func readUint16(data []byte, littleEndian bool) uint16 {
+	if littleEndian {
+		return uint16(data[0]) | uint16(data[1])<<8
+	}
+	return uint16(data[0])<<8 | uint16(data[1])
+}
+
 // SetLittleEndian 设置小端序
 // 影响ReadInteger和ReadShortInteger，位读取顺序不变
 // 入参: le 是否小端序
@@ -312,24 +332,4 @@ func (b *BitStream) advanceBit() {
 	} else {
 		b.bitIdx++
 	}
-}
-
-// readUint32 读取4字节整数
-// 入参: data 数据, littleEndian 是否小端序
-// 返回: uint32 读取值
-func readUint32(data []byte, littleEndian bool) uint32 {
-	if littleEndian {
-		return uint32(data[0]) | uint32(data[1])<<8 | uint32(data[2])<<16 | uint32(data[3])<<24
-	}
-	return uint32(data[0])<<24 | uint32(data[1])<<16 | uint32(data[2])<<8 | uint32(data[3])
-}
-
-// readUint16 读取2字节整数
-// 入参: data 数据, littleEndian 是否小端序
-// 返回: uint16 读取值
-func readUint16(data []byte, littleEndian bool) uint16 {
-	if littleEndian {
-		return uint16(data[0]) | uint16(data[1])<<8
-	}
-	return uint16(data[0])<<8 | uint16(data[1])
 }

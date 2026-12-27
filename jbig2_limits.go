@@ -48,7 +48,7 @@ type Limits struct {
 	MaxMemoryBytes       uint64
 }
 
-// DecodeOptions 解码选项，零值使用默认资源限制、背景Context与自动并发核数
+// DecodeOptions 解码选项，零值使用默认资源限制、背景上下文与自动并发核数
 // Workers限制DecodeAll和DecodeAllPacked的多页并发数，零值自动选择，1表示单线程顺序解码
 type DecodeOptions struct {
 	Context context.Context
@@ -200,22 +200,22 @@ func (b *decodeBudget) imageBytes(width, height int32, colorImage bool) (uint64,
 	if width <= 0 || height < 0 {
 		return 0, nil
 	}
-	if b == nil {
-		if colorImage {
-			return uint64(width) * uint64(height) * 8, nil
-		}
-		return uint64((int64(width)+7)/8) * uint64(height), nil
-	}
-	if _, err := checkProduct("pixels", uint64(width), uint64(height), b.limits.MaxPixels); err != nil {
-		return 0, err
-	}
+	platformMax := uint64(math.MaxInt - imageTailPadding)
 	var stride uint64
 	if colorImage {
+		platformMax = uint64(math.MaxInt)
 		stride = uint64(width) * 8
 	} else {
 		stride = uint64((int64(width) + 7) / 8)
 	}
-	return checkProduct("memory", stride, uint64(height), b.limits.MaxMemoryBytes)
+	if b == nil {
+		return checkProduct("memory", stride, uint64(height), platformMax)
+	}
+	if _, err := checkProduct("pixels", uint64(width), uint64(height), b.limits.MaxPixels); err != nil {
+		return 0, err
+	}
+	memLimit := min(b.limits.MaxMemoryBytes, platformMax)
+	return checkProduct("memory", stride, uint64(height), memLimit)
 }
 
 // pageBytes 检查页面尺寸并计算单页所需总字节数

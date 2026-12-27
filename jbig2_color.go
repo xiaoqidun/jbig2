@@ -15,11 +15,16 @@
 package jbig2
 
 import (
+	"context"
 	"errors"
 	"image"
 	"image/color"
 	"image/draw"
+	"math"
 )
+
+// colorRunBytes 估算单个颜色游程条目占用的内存字节数
+const colorRunBytes uint64 = 16
 
 // defaultColorPalette 默认调色板
 var defaultColorPalette = func() []color.NRGBA64 {
@@ -50,7 +55,7 @@ type colorRun struct {
 // 入参: width 宽度, height 高度
 // 返回: *image.NRGBA64 图像
 func newColorImage(width, height int32) *image.NRGBA64 {
-	if width <= 0 || height <= 0 || uint64(width)*uint64(height) > 2147483647/8 {
+	if width <= 0 || height <= 0 || uint64(width)*uint64(height) > uint64(math.MaxInt)/8 {
 		return nil
 	}
 	return image.NewNRGBA64(image.Rect(0, 0, int(width), int(height)))
@@ -83,105 +88,57 @@ func readColorComponent(stream *BitStream, length byte) (uint16, error) {
 	return 0, errors.New("unsupported color component length")
 }
 
-// parseColorPalette 解析调色板段
-// 入参: segment 段
-// 返回: Result 解析结果
-func (d *Document) parseColorPalette(segment *Segment) Result {
-	flags, err := d.stream.Read1Byte()
-	if err != nil || (flags>>1)&15 > 1 {
-		return ResultFailure
+// decodeColorRuns 在上下文与内存预算约束内解码文本颜色游程
+// 入参: ctx 上下文, budget 内存预算, stream 位流, count 实例数, palette 调色板, directRGB 是否允许直接RGB
+// 返回: []colorRun 颜色游程, bool 是否直接RGB, uint64 已预留内存字节数, error 错误信息
+func decodeColorRuns(ctx context.Context, budget *decodeBudget, stream *BitStream, count uint32, palette []color.NRGBA64, directRGB bool) ([]colorRun, bool, uint64, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, false, 0, err
 	}
-	for flags&1 != 0 {
-		flags, err = d.stream.Read1Byte()
-		if err != nil || flags&0xfe != 0 {
-			return ResultFailure
-		}
-	}
-	components, err := d.stream.Read1Byte()
-	if err != nil || components != 3 {
-		return ResultFailure
-	}
-	length, err := d.stream.Read1Byte()
-	if err != nil || (length != 1 && length != 2 && length != 4) {
-		return ResultFailure
-	}
-	count, err := d.stream.ReadInteger()
-	if err != nil || uint64(count)*3*uint64(length) > uint64(d.stream.GetByteLeft()) {
-		return ResultFailure
-	}
-	if err := d.budget.checkAddMemory(uint64(count) * 8); err != nil {
-		return d.fail(err)
-	}
-	palette := make([]color.NRGBA64, count)
-	for i := range palette {
-		r, errR := readColorComponent(d.stream, length)
-		g, errG := readColorComponent(d.stream, length)
-		b, errB := readColorComponent(d.stream, length)
-		if errR != nil || errG != nil || errB != nil {
-			return ResultFailure
-		}
-		palette[i] = color.NRGBA64{r, g, b, 65535}
-	}
-	segment.ColorPalette = palette
-	segment.ResultType = JBig2ColorPalettePointer
-	return ResultSuccess
-}
-
-// getColorPalette 获取区域调色板
-// 入参: segment 段
-// 返回: []color.NRGBA64 颜色集合, error 错误信息
-func (d *Document) getColorPalette(segment *Segment) ([]color.NRGBA64, error) {
-	palette := defaultColorPalette
-	for _, number := range segment.ReferredToSegmentNumbers {
-		ref := d.FindSegmentByNumber(number)
-		if ref == nil {
-			return nil, errors.New("color palette reference not found")
-		}
-		if ref.Flags.Type == 54 {
-			palette = append(palette, ref.ColorPalette...)
-		}
-	}
-	return palette, nil
-}
-
-// decodeColorRuns 解码文本颜色游程
-// 入参: stream 位流, count 实例数, palette 调色板, directRGB 是否允许直接RGB
-// 返回: []colorRun 颜色游程, bool 是否直接RGB, error 错误信息
-func decodeColorRuns(stream *BitStream, count uint32, palette []color.NRGBA64, directRGB bool) ([]colorRun, bool, error) {
 	components, err := stream.Read1Byte()
 	if err != nil || (components != 1 && !(directRGB && components == 3)) {
-		return nil, false, errors.New("unsupported text color components")
+		return nil, false, 0, errors.New("unsupported text color components")
 	}
 	length, err := stream.Read1Byte()
 	if err != nil || length != 1 {
-		return nil, false, errors.New("unsupported text color component length")
+		return nil, false, 0, errors.New("unsupported text color component length")
 	}
 	values, err := stream.ReadInteger()
 	if err != nil || values != count {
-		return nil, false, errors.New("text color count mismatch")
+		return nil, false, 0, errors.New("text color count mismatch")
 	}
 	var runs []colorRun
+	var reserved uint64
+	releaseOnErr := func(e error) ([]colorRun, bool, uint64, error) {
+		budget.releaseMemory(reserved)
+		return nil, false, 0, e
+	}
 	for remaining := count; remaining > 0; {
+		if len(runs)&63 == 0 {
+			if err := checkContext(ctx); err != nil {
+				return releaseOnErr(err)
+			}
+		}
 		shortRun, err := stream.Read1Byte()
 		if err != nil {
-			return nil, false, err
+			return releaseOnErr(err)
 		}
 		run := uint32(shortRun)
 		if run == 0 {
 			longRun, err := stream.ReadShortInteger()
 			if err != nil {
-				return nil, false, err
+				return releaseOnErr(err)
 			}
 			run = uint32(longRun)
 		}
-		if run > remaining {
-			return nil, false, errors.New("invalid text color run")
+		if run == 0 || run > remaining {
+			return releaseOnErr(errors.New("invalid text color run"))
 		}
 		var value color.NRGBA64
 		if components == 1 {
 			id, err := stream.Read1Byte()
 			if err != nil || int(id) >= len(palette) {
-				return nil, false, errors.New("text color index out of bounds")
+				return releaseOnErr(errors.New("text color index out of bounds"))
 			}
 			value = palette[id]
 		} else {
@@ -189,19 +146,45 @@ func decodeColorRuns(stream *BitStream, count uint32, palette []color.NRGBA64, d
 			g, errG := readColorComponent(stream, 1)
 			b, errB := readColorComponent(stream, 1)
 			if errR != nil || errG != nil || errB != nil {
-				return nil, false, errors.New("truncated text color")
+				return releaseOnErr(errors.New("truncated text color"))
 			}
 			value = color.NRGBA64{r, g, b, 65535}
 		}
-		if run > 0 {
-			runs = append(runs, colorRun{run, value})
-			remaining -= run
+		if budget != nil {
+			nextLen := uint64(len(runs)) + 1
+			if len(runs) == cap(runs) && cap(runs) > 0 {
+				nextCap := max(nextLen, uint64(cap(runs))*2)
+				growPeak := (uint64(cap(runs)) + nextCap) * colorRunBytes
+				if growPeak > reserved {
+					if err := budget.checkAddMemory(growPeak - reserved); err != nil {
+						need := nextLen * colorRunBytes
+						if need > reserved {
+							if err := budget.reserveMemory(need - reserved); err != nil {
+								return releaseOnErr(err)
+							}
+							reserved = need
+						}
+						grown := make([]colorRun, len(runs), int(nextLen))
+						copy(grown, runs)
+						runs = grown
+					}
+				}
+			}
+			need := nextLen * colorRunBytes
+			if need > reserved {
+				if err := budget.reserveMemory(need - reserved); err != nil {
+					return releaseOnErr(err)
+				}
+				reserved = need
+			}
 		}
+		runs = append(runs, colorRun{run, value})
+		remaining -= run
 	}
 	if stream.GetByteLeft() != 0 {
-		return nil, false, errors.New("unexpected text color data")
+		return releaseOnErr(errors.New("unexpected text color data"))
 	}
-	return runs, components == 3, nil
+	return runs, components == 3, reserved, nil
 }
 
 // paintColorMask 绘制彩色前景
@@ -218,21 +201,6 @@ func paintColorMask(dst *image.NRGBA64, mask *Image, x, y int32, value color.NRG
 			}
 		}
 	}
-}
-
-// paintColorSymbol 按颜色游程为当前文本符号着色
-// 入参: mask 实例掩码, x 横坐标, y 纵坐标
-// 返回: error 错误信息
-func (t *TRDProc) paintColorSymbol(mask *Image, x, y int32) error {
-	if len(t.colorRuns) == 0 {
-		return errors.New("too many colored symbol instances")
-	}
-	paintColorMask(t.colorImage, mask, x, y, t.colorRuns[0].value)
-	t.colorRuns[0].length--
-	if t.colorRuns[0].length == 0 {
-		t.colorRuns = t.colorRuns[1:]
-	}
-	return nil
 }
 
 // composeMonochromeColor 按区域组合方式将黑白位图绘制到彩色页面
@@ -273,6 +241,121 @@ func composeMonochromeColor(dst *image.NRGBA64, mask *Image, ri *RegionInfo) {
 			dst.SetNRGBA64(int(x), int(y), value)
 		}
 	}
+}
+
+// parseColorPalette 解析调色板段
+// 入参: segment 段
+// 返回: Result 解析结果
+func (d *Document) parseColorPalette(segment *Segment) Result {
+	flags, err := d.stream.Read1Byte()
+	if err != nil || (flags>>1)&15 > 1 {
+		return ResultFailure
+	}
+	for flags&1 != 0 {
+		flags, err = d.stream.Read1Byte()
+		if err != nil || flags&0xfe != 0 {
+			return ResultFailure
+		}
+	}
+	components, err := d.stream.Read1Byte()
+	if err != nil || components != 3 {
+		return ResultFailure
+	}
+	length, err := d.stream.Read1Byte()
+	if err != nil || (length != 1 && length != 2 && length != 4) {
+		return ResultFailure
+	}
+	count, err := d.stream.ReadInteger()
+	if err != nil || uint64(count)*3*uint64(length) > uint64(d.stream.GetByteLeft()) {
+		return ResultFailure
+	}
+	if err := d.budget.checkAddMemory(uint64(count) * 8); err != nil {
+		return d.fail(err)
+	}
+	palette := make([]color.NRGBA64, count)
+	for i := range palette {
+		if i&63 == 0 {
+			if err := checkContext(d.ctx); err != nil {
+				return d.fail(err)
+			}
+		}
+		r, errR := readColorComponent(d.stream, length)
+		g, errG := readColorComponent(d.stream, length)
+		b, errB := readColorComponent(d.stream, length)
+		if errR != nil || errG != nil || errB != nil {
+			return ResultFailure
+		}
+		palette[i] = color.NRGBA64{r, g, b, 65535}
+	}
+	segment.ColorPalette = palette
+	segment.ResultType = JBig2ColorPalettePointer
+	return ResultSuccess
+}
+
+// getColorPalette 获取区域调色板
+// 入参: segment 段
+// 返回: []color.NRGBA64 颜色集合, error 错误信息
+func (d *Document) getColorPalette(segment *Segment) ([]color.NRGBA64, error) {
+	total := uint64(len(defaultColorPalette))
+	hasExtra := false
+	for idx, number := range segment.ReferredToSegmentNumbers {
+		if idx&63 == 0 {
+			if err := checkContext(d.ctx); err != nil {
+				return nil, err
+			}
+		}
+		ref := d.FindSegmentByNumber(number)
+		if ref == nil {
+			return nil, errors.New("color palette reference not found")
+		}
+		if ref.Flags.Type == 54 && len(ref.ColorPalette) > 0 {
+			hasExtra = true
+			add := uint64(len(ref.ColorPalette))
+			if add > uint64(math.MaxInt)/8-total {
+				limit := uint64(math.MaxInt)
+				if d.budget != nil {
+					limit = min(limit, d.budget.limits.MaxMemoryBytes)
+				}
+				return nil, &LimitError{Resource: "memory", Limit: limit, Required: math.MaxUint64}
+			}
+			total += add
+		}
+	}
+	if !hasExtra {
+		return defaultColorPalette, nil
+	}
+	if err := d.budget.checkAddMemory(total * 8); err != nil {
+		return nil, err
+	}
+	palette := make([]color.NRGBA64, 0, int(total))
+	palette = append(palette, defaultColorPalette...)
+	for idx, number := range segment.ReferredToSegmentNumbers {
+		if idx&63 == 0 {
+			if err := checkContext(d.ctx); err != nil {
+				return nil, err
+			}
+		}
+		ref := d.FindSegmentByNumber(number)
+		if ref != nil && ref.Flags.Type == 54 && len(ref.ColorPalette) > 0 {
+			palette = append(palette, ref.ColorPalette...)
+		}
+	}
+	return palette, nil
+}
+
+// paintColorSymbol 按颜色游程为当前文本符号着色
+// 入参: mask 实例掩码, x 横坐标, y 纵坐标
+// 返回: error 错误信息
+func (t *TRDProc) paintColorSymbol(mask *Image, x, y int32) error {
+	if len(t.colorRuns) == 0 {
+		return errors.New("too many colored symbol instances")
+	}
+	paintColorMask(t.colorImage, mask, x, y, t.colorRuns[0].value)
+	t.colorRuns[0].length--
+	if t.colorRuns[0].length == 0 {
+		t.colorRuns = t.colorRuns[1:]
+	}
+	return nil
 }
 
 // composeColorRegion 将区域解码结果合成到彩色页面

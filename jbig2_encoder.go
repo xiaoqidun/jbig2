@@ -31,7 +31,7 @@ var (
 	// ErrNonBinaryImage 图像包含非黑白或非完全不透明像素
 	ErrNonBinaryImage = errors.New("image is not binary")
 	// ErrLimitExceeded 编解码超过尺寸或资源限制
-	ErrLimitExceeded = errors.New("encoding limit exceeded")
+	ErrLimitExceeded = errors.New("limit exceeded")
 	// ErrClosed 编码器已关闭
 	ErrClosed = errors.New("encoder is closed")
 	// ErrNoPages 未提供可编码的页面
@@ -80,6 +80,83 @@ type encodePageResult struct {
 // 返回: *Encoder 编码器
 func NewEncoder(w io.Writer) *Encoder {
 	return &Encoder{w: w}
+}
+
+// Encode 编码JBIG2单页文件
+// 写入完整文件，不关闭w，src及opts的约定与Encoder.Encode相同
+// 入参: w 写入器, src 图像, opts 编码参数
+// 返回: error 错误信息
+func Encode(w io.Writer, src image.Image, opts *Options) error {
+	return EncodeContext(context.Background(), w, src, opts)
+}
+
+// EncodeContext 编码完整单页文件并响应取消，不关闭w
+// 失败时调用方应丢弃输出，页准备和写入约定与Encoder.EncodeContext相同
+// 入参: ctx 取消上下文, w 写入器, src 图像, opts 编码参数
+// 返回: error 错误信息
+func EncodeContext(ctx context.Context, w io.Writer, src image.Image, opts *Options) error {
+	enc := NewEncoder(w)
+	enc.expectedPages = 1
+	if err := enc.EncodeContext(ctx, src, opts); err != nil {
+		return err
+	}
+	return enc.close(ctx)
+}
+
+// EncodeAll 编码JBIG2多页文件
+// 按images顺序写入完整文件，各页可具有不同尺寸，opts应用于全部页面，不关闭w
+// 空切片返回ErrNoPages，失败时可能已写出部分文件，调用方应丢弃失败输出
+// 入参: w 写入器, images 图像列表, opts 编码参数
+// 返回: error 错误信息
+func EncodeAll(w io.Writer, images []image.Image, opts *Options) error {
+	return EncodeAllContext(context.Background(), w, images, opts)
+}
+
+// EncodeAllContext 编码完整多页文件并响应取消，不关闭w
+// 失败时可能已写出部分文件，调用方应丢弃失败输出
+// 入参: ctx 取消上下文, w 写入器, images 图像列表, opts 编码参数
+// 返回: error 错误信息
+func EncodeAllContext(ctx context.Context, w io.Writer, images []image.Image, opts *Options) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(images) == 0 {
+		return ErrNoPages
+	}
+	if uint64(len(images))*3+1 > uint64(^uint32(0))+1 {
+		return ErrLimitExceeded
+	}
+	enc := NewEncoder(w)
+	enc.expectedPages = uint32(len(images))
+	if err := enc.EncodeAllContext(ctx, images, opts); err != nil {
+		return err
+	}
+	return enc.close(ctx)
+}
+
+// EncodeEmbedded 编码JBIG2单页嵌入数据
+// 写入不含文件头、页结束段和文件结束段的页面数据，不生成全局段，不关闭w
+// 页面关联为1，可用于PDF的JBIG2Decode，也可由NewDecoderWithGlobals以nil全局段解码
+// 入参: w 写入器, src 图像, opts 编码参数
+// 返回: error 错误信息
+func EncodeEmbedded(w io.Writer, src image.Image, opts *Options) error {
+	return EncodeEmbeddedContext(context.Background(), w, src, opts)
+}
+
+// EncodeEmbeddedContext 编码单页嵌入数据并响应取消，不关闭w
+// 数据组织与EncodeEmbedded相同，失败时调用方应丢弃输出
+// 入参: ctx 取消上下文, w 写入器, src 图像, opts 编码参数
+// 返回: error 错误信息
+func EncodeEmbeddedContext(ctx context.Context, w io.Writer, src image.Image, opts *Options) error {
+	enc := NewEncoder(w)
+	if err := enc.checkState(); err != nil {
+		return err
+	}
+	page, err := prepareEncodedPage(ctx, src, opts, 1, false)
+	if err != nil {
+		return err
+	}
+	return enc.writePage(ctx, page, 1, false)
 }
 
 // Encode 编码下一页
@@ -279,83 +356,6 @@ func (e *Encoder) close(ctx context.Context) error {
 		return e.err
 	}
 	return e.writeSegmentHeader(ctx, 51, 0, 0, e.segmentNumber)
-}
-
-// Encode 编码JBIG2单页文件
-// 写入完整文件，不关闭w，src及opts的约定与Encoder.Encode相同
-// 入参: w 写入器, src 图像, opts 编码参数
-// 返回: error 错误信息
-func Encode(w io.Writer, src image.Image, opts *Options) error {
-	return EncodeContext(context.Background(), w, src, opts)
-}
-
-// EncodeContext 编码完整单页文件并响应取消，不关闭w
-// 失败时调用方应丢弃输出，页准备和写入约定与Encoder.EncodeContext相同
-// 入参: ctx 取消上下文, w 写入器, src 图像, opts 编码参数
-// 返回: error 错误信息
-func EncodeContext(ctx context.Context, w io.Writer, src image.Image, opts *Options) error {
-	enc := NewEncoder(w)
-	enc.expectedPages = 1
-	if err := enc.EncodeContext(ctx, src, opts); err != nil {
-		return err
-	}
-	return enc.close(ctx)
-}
-
-// EncodeAll 编码JBIG2多页文件
-// 按images顺序写入完整文件，各页可具有不同尺寸，opts应用于全部页面，不关闭w
-// 空切片返回ErrNoPages，失败时可能已写出部分文件，调用方应丢弃失败输出
-// 入参: w 写入器, images 图像列表, opts 编码参数
-// 返回: error 错误信息
-func EncodeAll(w io.Writer, images []image.Image, opts *Options) error {
-	return EncodeAllContext(context.Background(), w, images, opts)
-}
-
-// EncodeAllContext 编码完整多页文件并响应取消，不关闭w
-// 失败时可能已写出部分文件，调用方应丢弃失败输出
-// 入参: ctx 取消上下文, w 写入器, images 图像列表, opts 编码参数
-// 返回: error 错误信息
-func EncodeAllContext(ctx context.Context, w io.Writer, images []image.Image, opts *Options) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if len(images) == 0 {
-		return ErrNoPages
-	}
-	if uint64(len(images))*3+1 > uint64(^uint32(0))+1 {
-		return ErrLimitExceeded
-	}
-	enc := NewEncoder(w)
-	enc.expectedPages = uint32(len(images))
-	if err := enc.EncodeAllContext(ctx, images, opts); err != nil {
-		return err
-	}
-	return enc.close(ctx)
-}
-
-// EncodeEmbedded 编码JBIG2单页嵌入数据
-// 写入不含文件头、页结束段和文件结束段的页面数据，不生成全局段，不关闭w
-// 页面关联为1，可用于PDF的JBIG2Decode，也可由NewDecoderWithGlobals以nil全局段解码
-// 入参: w 写入器, src 图像, opts 编码参数
-// 返回: error 错误信息
-func EncodeEmbedded(w io.Writer, src image.Image, opts *Options) error {
-	return EncodeEmbeddedContext(context.Background(), w, src, opts)
-}
-
-// EncodeEmbeddedContext 编码单页嵌入数据并响应取消，不关闭w
-// 数据组织与EncodeEmbedded相同，失败时调用方应丢弃输出
-// 入参: ctx 取消上下文, w 写入器, src 图像, opts 编码参数
-// 返回: error 错误信息
-func EncodeEmbeddedContext(ctx context.Context, w io.Writer, src image.Image, opts *Options) error {
-	enc := NewEncoder(w)
-	if err := enc.checkState(); err != nil {
-		return err
-	}
-	page, err := prepareEncodedPage(ctx, src, opts, 1, false)
-	if err != nil {
-		return err
-	}
-	return enc.writePage(ctx, page, 1, false)
 }
 
 // checkState 检查编码器是否可继续写入

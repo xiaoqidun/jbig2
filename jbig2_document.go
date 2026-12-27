@@ -20,6 +20,15 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math"
+)
+
+// 段头、符号ID霍夫曼表与轻扫条目估算字节数常量
+const (
+	headerEntryBytes      uint64 = 8
+	symbolCodeEntryBytes  uint64 = 20
+	segmentRefEntryBytes  uint64 = 5
+	scannedEntryBaseBytes uint64 = 128
 )
 
 // Result段解析与页面解码状态常量
@@ -168,14 +177,19 @@ func estimateSegmentMemory(seg *Segment) uint64 {
 		total += uint64(len(seg.colorImage.Pix))
 	}
 	if seg.PatternDict != nil {
+		total += uint64(len(seg.PatternDict.HDPATS)) * patternEntryOverhead
 		for _, img := range seg.PatternDict.HDPATS {
 			if img != nil {
 				total += uint64(len(img.data))
 			}
 		}
 	}
+	if seg.HuffmanTable != nil {
+		total += huffmanTableMemory(seg.HuffmanTable)
+	}
 	total += uint64(len(seg.ColorPalette)) * 8
 	total += uint64(len(seg.GBContexts)) + uint64(len(seg.GRContexts))
+	total += uint64(len(seg.ReferredToSegmentNumbers))*4 + uint64(len(seg.retainBits))
 	return total
 }
 
@@ -189,8 +203,40 @@ func composeOpFromRegionFlags(flags uint8) ComposeOp {
 	return ComposeOp(flags & 0x03)
 }
 
+// isPageRegionSegmentType 判断段类型是否依赖当前页面绘制上下文
+// 入参: segType 段类型编号
+// 返回: bool 是否为页面区域或条带控制段
+func isPageRegionSegmentType(segType uint8) bool {
+	switch segType {
+	case 4, 6, 7, 20, 22, 23, 36, 38, 39, 40, 42, 43, 50:
+		return true
+	default:
+		return false
+	}
+}
+
+// cloneSegmentHeader 复制段头只读元数据用于单页独立解码
+// 入参: src 源段头
+// 返回: *Segment 干净的段副本
+func cloneSegmentHeader(src *Segment) *Segment {
+	return &Segment{
+		retainBits:               src.retainBits,
+		Number:                   src.Number,
+		Flags:                    src.Flags,
+		ReferredToSegmentCount:   src.ReferredToSegmentCount,
+		ReferredToSegmentNumbers: src.ReferredToSegmentNumbers,
+		PageAssociation:          src.PageAssociation,
+		DataLength:               src.DataLength,
+		HeaderLength:             src.HeaderLength,
+		DataOffset:               src.DataOffset,
+		Key:                      src.Key,
+		State:                    JBig2SegmentDataUnparsed,
+		ResultType:               JBig2VoidPointer,
+	}
+}
+
 // attachDocument 为页面文档构造共享只读全局段索引的轻量外壳
-// 入参: ctx Context, budget 页面解码预算
+// 入参: ctx 上下文, budget 页面解码预算
 // 返回: *Document 轻量全局段文档
 func (g *Globals) attachDocument(ctx context.Context, budget *decodeBudget) *Document {
 	if g == nil || !g.hasData {
@@ -238,9 +284,9 @@ func (d *Document) DecodePacked() (PackedBitmap, error) {
 	return d.DecodePackedContext(nil)
 }
 
-// DecodePackedContext 在Context约束内解码下一页并直接返回只读1位打包黑白位图视图
-// ctx为nil时沿用文档已有Context，彩色页面返回ErrColorPage，页面耗尽时返回io.EOF
-// 入参: ctx Context
+// DecodePackedContext 在上下文约束内解码下一页并直接返回只读1位打包黑白位图视图
+// ctx为nil时沿用文档已有上下文，彩色页面返回ErrColorPage，页面耗尽时返回io.EOF
+// 入参: ctx 上下文
 // 返回: PackedBitmap 只读打包位图视图, error 错误信息
 func (d *Document) DecodePackedContext(ctx context.Context) (PackedBitmap, error) {
 	if d == nil {
@@ -484,6 +530,8 @@ func (d *Document) releaseSegmentData(seg *Segment) {
 	seg.HuffmanTable = nil
 	seg.GBContexts = nil
 	seg.GRContexts = nil
+	seg.retainBits = nil
+	seg.ReferredToSegmentNumbers = nil
 	seg.released = true
 	if d.budget != nil && seg.memBytes > 0 {
 		d.budget.releaseMemory(seg.memBytes)
@@ -531,6 +579,9 @@ func (d *Document) releaseDeferredNonRetained(seg *Segment, currentIndex int) {
 // 入参: segment 段
 // 返回: Result 解析状态
 func (d *Document) ParseSegmentHeader(segment *Segment) Result {
+	if err := checkContext(d.ctx); err != nil {
+		return d.fail(err)
+	}
 	if val, err := d.stream.ReadInteger(); err != nil {
 		return ResultFailure
 	} else {
@@ -545,53 +596,6 @@ func (d *Document) ParseSegmentHeader(segment *Segment) Result {
 	segment.Flags.Type = flags & 0x3F
 	segment.Flags.PageAssociationSize = (flags & 0x40) != 0
 	segment.Flags.DeferredNonRetain = (flags & 0x80) != 0
-	cTemp := d.stream.GetCurByte()
-	if (cTemp >> 5) == 7 {
-		var count uint32
-		if val, err := d.stream.ReadInteger(); err != nil {
-			return ResultFailure
-		} else {
-			count = val
-		}
-		count &= 0x1FFFFFFF
-		segment.ReferredToSegmentCount = int32(count)
-		if segment.ReferredToSegmentCount > 1024 {
-			return ResultFailure
-		}
-		retentionBits := segment.ReferredToSegmentCount + 1
-		bytesToSkip := (retentionBits + 7) / 8
-		if uint32(bytesToSkip) > d.stream.GetByteLeft() {
-			return ResultFailure
-		}
-		retainBytes := make([]byte, bytesToSkip)
-		for i := int32(0); i < bytesToSkip; i++ {
-			val, err := d.stream.Read1Byte()
-			if err != nil {
-				return ResultFailure
-			}
-			retainBytes[i] = val
-		}
-		if segment.ReferredToSegmentCount > 0 {
-			segment.retainBits = make([]bool, segment.ReferredToSegmentCount)
-			for i := int32(0); i < segment.ReferredToSegmentCount; i++ {
-				bitIdx := i + 1
-				segment.retainBits[i] = (retainBytes[bytesToSkip-1-bitIdx/8] & (1 << uint(bitIdx%8))) != 0
-			}
-		}
-	} else {
-		if val, err := d.stream.Read1Byte(); err != nil {
-			return ResultFailure
-		} else {
-			cTemp = val
-		}
-		segment.ReferredToSegmentCount = int32(cTemp >> 5)
-		if segment.ReferredToSegmentCount > 0 && segment.ReferredToSegmentCount <= 4 {
-			segment.retainBits = make([]bool, segment.ReferredToSegmentCount)
-			for i := int32(0); i < segment.ReferredToSegmentCount; i++ {
-				segment.retainBits[i] = (cTemp & (1 << uint(i+1))) != 0
-			}
-		}
-	}
 	cSSize := 1
 	if segment.Number > 65536 {
 		cSSize = 4
@@ -602,9 +606,70 @@ func (d *Document) ParseSegmentHeader(segment *Segment) Result {
 	if segment.Flags.PageAssociationSize {
 		cPSize = 4
 	}
+	cTemp := d.stream.GetCurByte()
+	if (cTemp >> 5) == 7 {
+		var count uint32
+		if val, err := d.stream.ReadInteger(); err != nil {
+			return ResultFailure
+		} else {
+			count = val
+		}
+		count &= 0x1FFFFFFF
+		bytesToSkip := (uint64(count) + 1 + 7) / 8
+		needBytes := bytesToSkip + uint64(count)*uint64(cSSize) + uint64(cPSize) + 4
+		if needBytes > uint64(d.stream.GetByteLeft()) {
+			return ResultFailure
+		}
+		maxMem := uint64(math.MaxInt)
+		if d.budget != nil {
+			maxMem = min(maxMem, d.budget.limits.MaxMemoryBytes)
+		}
+		if uint64(count) > uint64(math.MaxInt)/segmentRefEntryBytes {
+			return d.fail(&LimitError{Resource: "memory", Limit: maxMem, Required: math.MaxUint64})
+		}
+		if err := d.budget.checkAddMemory(uint64(count) * segmentRefEntryBytes); err != nil {
+			return d.fail(err)
+		}
+		segment.ReferredToSegmentCount = int32(count)
+		retainBytes := d.stream.GetPointer()[:bytesToSkip]
+		d.stream.AddOffset(uint32(bytesToSkip))
+		if segment.ReferredToSegmentCount > 0 {
+			segment.retainBits = make([]bool, segment.ReferredToSegmentCount)
+			for i := int32(0); i < segment.ReferredToSegmentCount; i++ {
+				if i&63 == 0 {
+					if err := checkContext(d.ctx); err != nil {
+						return d.fail(err)
+					}
+				}
+				bitIdx := uint64(i) + 1
+				segment.retainBits[i] = (retainBytes[bytesToSkip-1-bitIdx/8] & (1 << uint(bitIdx%8))) != 0
+			}
+		}
+	} else {
+		if val, err := d.stream.Read1Byte(); err != nil {
+			return ResultFailure
+		} else {
+			cTemp = val
+		}
+		segment.ReferredToSegmentCount = int32(cTemp >> 5)
+		if segment.ReferredToSegmentCount > 4 {
+			return ResultFailure
+		}
+		if segment.ReferredToSegmentCount > 0 {
+			segment.retainBits = make([]bool, segment.ReferredToSegmentCount)
+			for i := int32(0); i < segment.ReferredToSegmentCount; i++ {
+				segment.retainBits[i] = (cTemp & (1 << uint(i+1))) != 0
+			}
+		}
+	}
 	if segment.ReferredToSegmentCount > 0 {
 		segment.ReferredToSegmentNumbers = make([]uint32, segment.ReferredToSegmentCount)
 		for i := int32(0); i < segment.ReferredToSegmentCount; i++ {
+			if i&63 == 0 {
+				if err := checkContext(d.ctx); err != nil {
+					return d.fail(err)
+				}
+			}
 			switch cSSize {
 			case 1:
 				if val, err := d.stream.Read1Byte(); err != nil {
@@ -778,13 +843,6 @@ func (d *Document) parsePageInfoConfig(dataLen uint32) (image.Config, bool, erro
 	}
 	isColor := (flags & 0x80) != 0
 	w32, h32 := int32(w), int32(h)
-	stride := (w32 + 7) / 8
-	if stride <= 0 || h32 > 2147483647/stride {
-		return image.Config{}, false, nil
-	}
-	if isColor && uint64(w)*uint64(h) > 2147483647/8 {
-		return image.Config{}, false, nil
-	}
 	if _, err := d.budget.pageBytes(w32, h32, isColor); err != nil {
 		return image.Config{}, true, err
 	}
@@ -819,6 +877,8 @@ func (d *Document) peekFirstPageConfig() (image.Config, bool, error) {
 			dataLen uint32
 		}
 		var headers []headerEntry
+		var headersMem uint64
+		defer func() { d.budget.releaseMemory(headersMem) }()
 		for d.stream.GetByteLeft() > 0 {
 			if len(headers)&63 == 0 {
 				if err := checkContext(d.ctx); err != nil {
@@ -827,7 +887,38 @@ func (d *Document) peekFirstPageConfig() (image.Config, bool, error) {
 			}
 			var seg Segment
 			if d.ParseSegmentHeader(&seg) != ResultSuccess {
+				if d.err != nil {
+					return image.Config{}, true, d.err
+				}
 				return reset()
+			}
+			if d.budget != nil {
+				nextLen := uint64(len(headers)) + 1
+				if len(headers) == cap(headers) && cap(headers) > 0 {
+					nextCap := max(nextLen, uint64(cap(headers))*2)
+					growPeak := (uint64(cap(headers)) + nextCap) * headerEntryBytes
+					if growPeak > headersMem {
+						if err := d.budget.checkAddMemory(growPeak - headersMem); err != nil {
+							need := nextLen * headerEntryBytes
+							if need > headersMem {
+								if err := d.budget.reserveMemory(need - headersMem); err != nil {
+									return image.Config{}, true, err
+								}
+								headersMem = need
+							}
+							grown := make([]headerEntry, len(headers), int(nextLen))
+							copy(grown, headers)
+							headers = grown
+						}
+					}
+				}
+				need := nextLen * headerEntryBytes
+				if need > headersMem {
+					if err := d.budget.reserveMemory(need - headersMem); err != nil {
+						return image.Config{}, true, err
+					}
+					headersMem = need
+				}
 			}
 			headers = append(headers, headerEntry{segType: seg.Flags.Type, dataLen: seg.DataLength})
 			if seg.Flags.Type == 51 {
@@ -836,7 +927,12 @@ func (d *Document) peekFirstPageConfig() (image.Config, bool, error) {
 		}
 		dataOffset := d.stream.GetOffset()
 		totalLen := uint32(len(d.stream.data))
-		for _, entry := range headers {
+		for idx, entry := range headers {
+			if idx&63 == 0 {
+				if err := checkContext(d.ctx); err != nil {
+					return image.Config{}, true, err
+				}
+			}
 			if entry.segType == 51 {
 				break
 			}
@@ -869,6 +965,9 @@ func (d *Document) peekFirstPageConfig() (image.Config, bool, error) {
 		}
 		var seg Segment
 		if d.ParseSegmentHeader(&seg) != ResultSuccess {
+			if d.err != nil {
+				return image.Config{}, true, d.err
+			}
 			return reset()
 		}
 		if seg.Flags.Type == 51 {
@@ -1062,26 +1161,64 @@ func (d *Document) parseSymbolDict(segment *Segment) Result {
 	} else {
 		sdd.SDNUMNEWSYMS = val
 	}
-	if sdd.SDNUMNEWSYMS > JBig2MaxNewSymbols || sdd.SDNUMEXSYMS > JBig2MaxExportSymbols {
-		return ResultFailure
-	}
-	var inputSymbols []*Image
-	if len(refNumbers) > 0 {
-		for _, refNum := range refNumbers {
-			seg := d.FindSegmentByNumber(refNum)
-			if seg == nil {
-				return ResultFailure
-			}
-			if seg.Flags.Type == 0 && seg.SymbolDict != nil {
-				inputSymbols = append(inputSymbols, seg.SymbolDict.Images...)
+	var totalInSyms uint64
+	var singleDict *SymbolDict
+	dictCount := 0
+	for idx, refNum := range refNumbers {
+		if idx&63 == 0 {
+			if err := checkContext(d.ctx); err != nil {
+				return d.fail(err)
 			}
 		}
+		seg := d.FindSegmentByNumber(refNum)
+		if seg == nil {
+			return ResultFailure
+		}
+		if seg.Flags.Type == 0 && seg.SymbolDict != nil {
+			add := uint64(len(seg.SymbolDict.Images))
+			if add > math.MaxUint32-totalInSyms {
+				return ResultFailure
+			}
+			totalInSyms += add
+			singleDict = seg.SymbolDict
+			dictCount++
+		}
 	}
-	sdd.SDINSYMS = inputSymbols
-	sdd.SDNUMINSYMS = uint32(len(inputSymbols))
-	if sdd.SDNUMEXSYMS > sdd.SDNUMINSYMS+sdd.SDNUMNEWSYMS {
+	totalSyms64 := totalInSyms + uint64(sdd.SDNUMNEWSYMS)
+	if totalSyms64 > math.MaxUint32 || uint64(sdd.SDNUMEXSYMS) > totalSyms64 {
 		return ResultFailure
 	}
+	if dictCount == 1 {
+		sdd.SDINSYMS = singleDict.Images
+	} else if totalInSyms > 0 {
+		maxMem := uint64(math.MaxInt)
+		if d.budget != nil {
+			maxMem = min(maxMem, d.budget.limits.MaxMemoryBytes)
+		}
+		inSymsMem, err := checkProduct("memory", totalInSyms, symbolSliceEntryBytes, maxMem)
+		if err != nil {
+			return d.fail(err)
+		}
+		if err := d.budget.reserveMemory(inSymsMem); err != nil {
+			return d.fail(err)
+		}
+		defer d.budget.releaseMemory(inSymsMem)
+		inputSymbols := make([]*Image, int(totalInSyms))
+		pos := 0
+		for idx, refNum := range refNumbers {
+			if idx&63 == 0 {
+				if err := checkContext(d.ctx); err != nil {
+					return d.fail(err)
+				}
+			}
+			seg := d.FindSegmentByNumber(refNum)
+			if seg != nil && seg.Flags.Type == 0 && seg.SymbolDict != nil {
+				pos += copy(inputSymbols[pos:], seg.SymbolDict.Images)
+			}
+		}
+		sdd.SDINSYMS = inputSymbols
+	}
+	sdd.SDNUMINSYMS = uint32(totalInSyms)
 	if sdd.SDHUFF {
 		cSDHUFFDH := (flags >> 2) & 0x0003
 		cSDHUFFDW := (flags >> 4) & 0x0003
@@ -1349,35 +1486,60 @@ func (d *Document) GetHuffmanTable(idx int) *HuffmanTable {
 // 入参: SBNUMSYMS 符号数
 // 返回: []HuffmanCode 霍夫曼编码切片
 func (d *Document) DecodeSymbolIDHuffmanTable(SBNUMSYMS uint32) []HuffmanCode {
-	return d.decodeSymbolIDHuffmanTable(SBNUMSYMS, false)
+	codes, mem, _ := d.decodeSymbolIDHuffmanTable(SBNUMSYMS, false)
+	d.budget.releaseMemory(mem)
+	return codes
 }
 
-// decodeSymbolIDHuffmanTable 解码符号ID及可选的游程前缀
+// decodeSymbolIDHuffmanTable 在上下文与内存预算约束内解码符号ID及可选的游程前缀
 // 入参: SBNUMSYMS 符号数, includeRunCode 是否保留游程前缀
-// 返回: []HuffmanCode 霍夫曼编码切片
-func (d *Document) decodeSymbolIDHuffmanTable(SBNUMSYMS uint32, includeRunCode bool) []HuffmanCode {
+// 返回: []HuffmanCode 霍夫曼编码切片, uint64 已预留内存字节数, error 取消或超限错误
+func (d *Document) decodeSymbolIDHuffmanTable(SBNUMSYMS uint32, includeRunCode bool) ([]HuffmanCode, uint64, error) {
+	if err := checkContext(d.ctx); err != nil {
+		return nil, 0, err
+	}
+	maxMem := uint64(math.MaxInt)
+	if d.budget != nil {
+		maxMem = min(maxMem, d.budget.limits.MaxMemoryBytes)
+	}
+	needMem, err := checkProduct("memory", uint64(SBNUMSYMS), symbolCodeEntryBytes, maxMem)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := d.budget.reserveMemory(needMem); err != nil {
+		return nil, 0, err
+	}
+	release := func(e error) ([]HuffmanCode, uint64, error) {
+		d.budget.releaseMemory(needMem)
+		return nil, 0, e
+	}
 	kRunCodesSize := 35
 	huffmanCodes := make([]HuffmanCode, kRunCodesSize)
 	for i := 0; i < kRunCodesSize; i++ {
 		val, err := d.stream.ReadNBits(4)
 		if err != nil {
-			return nil
+			return release(nil)
 		}
 		huffmanCodes[i].Codelen = int32(val)
 	}
 	runDecoder, err := newHuffmanCodeIndex(huffmanCodes)
 	if err != nil {
-		return nil
+		return release(nil)
 	}
-	SBSYMCODES := make([]HuffmanCode, SBNUMSYMS)
-	i := int32(0)
-	for i < int32(SBNUMSYMS) {
+	SBSYMCODES := make([]HuffmanCode, int(SBNUMSYMS))
+	var i uint32
+	for steps := 0; i < SBNUMSYMS; steps++ {
+		if steps&63 == 0 {
+			if err := checkContext(d.ctx); err != nil {
+				return release(err)
+			}
+		}
 		j, err := runDecoder.Decode(d.stream)
 		if err != nil {
-			return nil
+			return release(nil)
 		}
 		runcode := int32(j)
-		var run int32
+		var run uint32
 		if runcode < 32 {
 			SBSYMCODES[i].Codelen = runcode
 			if includeRunCode {
@@ -1387,42 +1549,45 @@ func (d *Document) decodeSymbolIDHuffmanTable(SBNUMSYMS uint32, includeRunCode b
 		} else if runcode == 32 {
 			val, err := d.stream.ReadNBits(2)
 			if err != nil {
-				return nil
+				return release(nil)
 			}
-			run = int32(val) + 3
+			run = val + 3
 		} else if runcode == 33 {
 			val, err := d.stream.ReadNBits(3)
 			if err != nil {
-				return nil
+				return release(nil)
 			}
-			run = int32(val) + 3
+			run = val + 3
 		} else if runcode == 34 {
 			val, err := d.stream.ReadNBits(7)
 			if err != nil {
-				return nil
+				return release(nil)
 			}
-			run = int32(val) + 11
+			run = val + 11
 		}
 		if run > 0 {
-			if i+run > int32(SBNUMSYMS) {
-				return nil
+			if run > SBNUMSYMS-i {
+				return release(nil)
 			}
-			for k := int32(0); k < run; k++ {
-				if runcode == 32 && i > 0 {
-					SBSYMCODES[i+k].Codelen = SBSYMCODES[i-1].Codelen
-				} else {
-					SBSYMCODES[i+k].Codelen = 0
-				}
+			var prevLen int32
+			if runcode == 32 && i > 0 {
+				prevLen = SBSYMCODES[i-1].Codelen
+			}
+			for k := uint32(0); k < run; k++ {
+				SBSYMCODES[i+k].Codelen = prevLen
 			}
 			i += run
 		} else {
 			i++
 		}
 	}
-	if err := HuffmanAssignCode(SBSYMCODES); err != nil {
-		return nil
+	if err := checkContext(d.ctx); err != nil {
+		return release(err)
 	}
-	return SBSYMCODES
+	if err := HuffmanAssignCode(SBSYMCODES); err != nil {
+		return release(nil)
+	}
+	return SBSYMCODES, needMem, nil
 }
 
 // parseTextRegion 解析文本区域段
@@ -1515,18 +1680,25 @@ func (d *Document) parseTextRegionData(segment *Segment, includeRunCode bool) Re
 		}
 		palette, err := d.getColorPalette(segment)
 		if err != nil {
-			return ResultFailure
+			return d.fail(err)
 		}
 		start := len(data) - int(size)
 		stream := NewBitStream(data[start:len(data)-4], 0)
 		stream.SetLittleEndian(d.stream.littleEndian)
-		pTRD.colorRuns, referenceColors, err = decodeColorRuns(stream, pTRD.SBNUMINSTANCES, palette, implicit)
+		var runsMem uint64
+		pTRD.colorRuns, referenceColors, runsMem, err = decodeColorRuns(d.ctx, d.budget, stream, pTRD.SBNUMINSTANCES, palette, implicit)
 		if err != nil {
-			return ResultFailure
-		}
-		if _, err := d.budget.checkImage(ri.Width, ri.Height, true); err != nil {
 			return d.fail(err)
 		}
+		defer d.budget.releaseMemory(runsMem)
+		colorImgBytes, err := d.budget.imageBytes(ri.Width, ri.Height, true)
+		if err != nil {
+			return d.fail(err)
+		}
+		if err := d.budget.reserveMemory(colorImgBytes); err != nil {
+			return d.fail(err)
+		}
+		defer d.budget.releaseMemory(colorImgBytes)
 		pTRD.colorImage = newColorImage(ri.Width, ri.Height)
 		if pTRD.colorImage == nil {
 			return ResultFailure
@@ -1534,49 +1706,71 @@ func (d *Document) parseTextRegionData(segment *Segment, includeRunCode bool) Re
 		d.stream.data = data[:start]
 		defer func() { d.stream.data = data }()
 	}
-	if len(refNumbers) > 0 {
-		for _, refNum := range refNumbers {
-			if d.FindSegmentByNumber(refNum) == nil {
-				return ResultFailure
-			}
-		}
-	}
-	dwNumSyms := uint32(0)
+	var totalSyms64 uint64
 	var singleDict *SymbolDict
 	dictCount := 0
-	for _, refNum := range refNumbers {
+	for idx, refNum := range refNumbers {
+		if idx&63 == 0 {
+			if err := checkContext(d.ctx); err != nil {
+				return d.fail(err)
+			}
+		}
 		seg := d.FindSegmentByNumber(refNum)
-		if seg != nil && seg.Flags.Type == 0 && seg.SymbolDict != nil {
-			dwNumSyms += uint32(seg.SymbolDict.NumImages())
+		if seg == nil {
+			return ResultFailure
+		}
+		if seg.Flags.Type == 0 && seg.SymbolDict != nil {
+			add := uint64(seg.SymbolDict.NumImages())
+			if add > math.MaxUint32-totalSyms64 {
+				return ResultFailure
+			}
+			totalSyms64 += add
 			singleDict = seg.SymbolDict
 			dictCount++
 		}
 	}
-	pTRD.SBNUMSYMS = dwNumSyms
+	pTRD.SBNUMSYMS = uint32(totalSyms64)
 	if dictCount == 1 {
 		pTRD.SBSYMS = singleDict.Images
-	} else {
-		SBSYMS := make([]*Image, pTRD.SBNUMSYMS)
-		dwNumSyms = 0
-		for _, refNum := range refNumbers {
+	} else if totalSyms64 > 0 {
+		maxMem := uint64(math.MaxInt)
+		if d.budget != nil {
+			maxMem = min(maxMem, d.budget.limits.MaxMemoryBytes)
+		}
+		symsMem, err := checkProduct("memory", totalSyms64, symbolSliceEntryBytes, maxMem)
+		if err != nil {
+			return d.fail(err)
+		}
+		if err := d.budget.reserveMemory(symsMem); err != nil {
+			return d.fail(err)
+		}
+		defer d.budget.releaseMemory(symsMem)
+		SBSYMS := make([]*Image, int(totalSyms64))
+		pos := 0
+		for idx, refNum := range refNumbers {
+			if idx&63 == 0 {
+				if err := checkContext(d.ctx); err != nil {
+					return d.fail(err)
+				}
+			}
 			seg := d.FindSegmentByNumber(refNum)
 			if seg != nil && seg.Flags.Type == 0 && seg.SymbolDict != nil {
-				dict := seg.SymbolDict
-				for j := 0; j < dict.NumImages(); j++ {
-					SBSYMS[dwNumSyms+uint32(j)] = dict.GetImage(j)
-				}
-				dwNumSyms += uint32(dict.NumImages())
+				pos += copy(SBSYMS[pos:], seg.SymbolDict.Images)
 			}
 		}
 		pTRD.SBSYMS = SBSYMS
 	}
 	if pTRD.SBHUFF {
-		if encodedTable := d.decodeSymbolIDHuffmanTable(pTRD.SBNUMSYMS, includeRunCode); encodedTable != nil {
-			d.stream.AlignByte()
-			pTRD.SBSYMCODES = encodedTable
-		} else {
+		encodedTable, huffMem, err := d.decodeSymbolIDHuffmanTable(pTRD.SBNUMSYMS, includeRunCode)
+		if err != nil {
+			return d.fail(err)
+		}
+		if encodedTable == nil {
 			return ResultFailure
 		}
+		defer d.budget.releaseMemory(huffMem)
+		d.stream.AlignByte()
+		pTRD.SBSYMCODES = encodedTable
 	} else {
 		pTRD.SBSYMCODELEN = ceilLog2(pTRD.SBNUMSYMS)
 	}
@@ -1701,9 +1895,14 @@ func (d *Document) parseTextRegionData(segment *Segment, includeRunCode bool) Re
 				target.Fill(pTRD.SBDEFPIXEL)
 			}
 		} else {
-			if _, err := d.budget.checkImage(ri.Width, ri.Height, false); err != nil {
+			tmpBytes, err := d.budget.imageBytes(ri.Width, ri.Height, false)
+			if err != nil {
 				return d.fail(err)
 			}
+			if err := d.budget.reserveMemory(tmpBytes); err != nil {
+				return d.fail(err)
+			}
+			defer d.budget.releaseMemory(tmpBytes)
 			tmp := acquirePooledImage(ri.Width, ri.Height)
 			if tmp == nil {
 				return ResultFailure
@@ -1789,9 +1988,6 @@ func (d *Document) parsePatternDict(segment *Segment) Result {
 		return ResultFailure
 	} else {
 		pPDD.GRAYMAX = val
-	}
-	if pPDD.GRAYMAX > JBig2MaxPatternIndex {
-		return ResultFailure
 	}
 	pPDD.HDMMR = (flags & 0x01) != 0
 	pPDD.HDTEMPLATE = (flags >> 1) & 0x03
@@ -1903,9 +2099,14 @@ func (d *Document) parseHalftoneRegion(segment *Segment) Result {
 				target.Fill(pHRD.HDEFPIXEL)
 			}
 		} else {
-			if _, err := d.budget.checkImage(ri.Width, ri.Height, false); err != nil {
+			tmpBytes, err := d.budget.imageBytes(ri.Width, ri.Height, false)
+			if err != nil {
 				return d.fail(err)
 			}
+			if err := d.budget.reserveMemory(tmpBytes); err != nil {
+				return d.fail(err)
+			}
+			defer d.budget.releaseMemory(tmpBytes)
 			tmp := acquirePooledImage(ri.Width, ri.Height)
 			if tmp == nil {
 				return ResultFailure
@@ -1980,7 +2181,7 @@ func (d *Document) parseGenericRegion(segment *Segment) Result {
 		}
 		palette, err := d.getColorPalette(segment)
 		if err != nil {
-			return ResultFailure
+			return d.fail(err)
 		}
 		id := readUint32(data[len(data)-4:], d.stream.littleEndian)
 		if uint64(id) >= uint64(len(palette)) {
@@ -2010,7 +2211,7 @@ func (d *Document) parseGenericRegion(segment *Segment) Result {
 				if val, err := d.stream.Read1Byte(); err != nil {
 					return ResultFailure
 				} else {
-					pGRD.GBAT[i] = int8(val)
+					pGRD.GBAT[i] = int32(int8(val))
 				}
 			}
 			if pGRD.EXTTEMPLATE {
@@ -2018,7 +2219,7 @@ func (d *Document) parseGenericRegion(segment *Segment) Result {
 					if val, err := d.stream.Read1Byte(); err != nil {
 						return ResultFailure
 					} else {
-						pGRD.GBATEXT[i] = int8(val)
+						pGRD.GBATEXT[i] = int32(int8(val))
 					}
 				}
 			}
@@ -2027,7 +2228,7 @@ func (d *Document) parseGenericRegion(segment *Segment) Result {
 				if val, err := d.stream.Read1Byte(); err != nil {
 					return ResultFailure
 				} else {
-					pGRD.GBAT[i] = int8(val)
+					pGRD.GBAT[i] = int32(int8(val))
 				}
 			}
 		}
@@ -2051,9 +2252,14 @@ func (d *Document) parseGenericRegion(segment *Segment) Result {
 			if pGRD.GBW > JBig2MaxImageSize || pGRD.GBH > JBig2MaxImageSize {
 				return ResultFailure
 			}
-			if _, err := d.budget.checkImage(ri.Width, ri.Height, false); err != nil {
+			tmpBytes, err := d.budget.imageBytes(ri.Width, ri.Height, false)
+			if err != nil {
 				return d.fail(err)
 			}
+			if err := d.budget.reserveMemory(tmpBytes); err != nil {
+				return d.fail(err)
+			}
+			defer d.budget.releaseMemory(tmpBytes)
 			tmp := acquirePooledImage(ri.Width, ri.Height)
 			if tmp == nil {
 				return ResultFailure
@@ -2099,9 +2305,14 @@ func (d *Document) parseGenericRegion(segment *Segment) Result {
 	}
 	var colorImg *image.NRGBA64
 	if ri.Flags&0x08 != 0 {
-		if _, err := d.budget.checkImage(ri.Width, ri.Height, true); err != nil {
+		colorImgBytes, err := d.budget.imageBytes(ri.Width, ri.Height, true)
+		if err != nil {
 			return d.fail(err)
 		}
+		if err := d.budget.reserveMemory(colorImgBytes); err != nil {
+			return d.fail(err)
+		}
+		defer d.budget.releaseMemory(colorImgBytes)
 		colorImg = newColorImage(ri.Width, ri.Height)
 		if colorImg == nil {
 			return ResultFailure
@@ -2186,9 +2397,14 @@ func (d *Document) parseGenericRefinementRegion(segment *Segment) Result {
 			return ResultFailure
 		}
 	} else if ri.Width > 0 && ri.Height > 0 && pGRRD.GRW <= JBig2MaxImageSize && pGRRD.GRH <= JBig2MaxImageSize {
-		if _, err := d.budget.checkImage(ri.Width, ri.Height, false); err != nil {
+		subBytes, err := d.budget.imageBytes(ri.Width, ri.Height, false)
+		if err != nil {
 			return d.fail(err)
 		}
+		if err := d.budget.reserveMemory(subBytes); err != nil {
+			return d.fail(err)
+		}
+		defer d.budget.releaseMemory(subBytes)
 		pageSubImage = acquirePooledImage(ri.Width, ri.Height)
 		if pageSubImage != nil {
 			defer releasePooledImage(pageSubImage)
@@ -2226,9 +2442,14 @@ func (d *Document) parseGenericRefinementRegion(segment *Segment) Result {
 			if pGRRD.GRW > JBig2MaxImageSize || pGRRD.GRH > JBig2MaxImageSize {
 				return ResultFailure
 			}
-			if _, err := d.budget.checkImage(ri.Width, ri.Height, false); err != nil {
+			tmpBytes, err := d.budget.imageBytes(ri.Width, ri.Height, false)
+			if err != nil {
 				return d.fail(err)
 			}
+			if err := d.budget.reserveMemory(tmpBytes); err != nil {
+				return d.fail(err)
+			}
+			defer d.budget.releaseMemory(tmpBytes)
 			tmp := acquirePooledImage(ri.Width, ri.Height)
 			if tmp == nil {
 				return ResultFailure
@@ -2316,7 +2537,7 @@ func (d *Document) parsePageInfo(segment *Segment) Result {
 		d.page = &Image{
 			width:  w,
 			height: 0,
-			stride: (w + 7) / 8,
+			stride: int32((int64(w) + 7) >> 3),
 		}
 		d.colorPage = nil
 		d.referenceColors = false
@@ -2383,7 +2604,7 @@ func (d *Document) parseEndOfStripe() Result {
 		return ResultFailure
 	}
 	d.page.height = height
-	d.page.data = d.page.data[:d.page.stride*height]
+	d.page.data = d.page.data[:int(d.page.stride)*int(height)]
 	if d.colorPage != nil {
 		if int(height) > d.colorPage.Rect.Dy() {
 			grown := newColorImage(d.page.Width(), height)
@@ -2405,7 +2626,10 @@ func (d *Document) parseEndOfStripe() Result {
 // 返回: Result 解析结果
 func (d *Document) parseTable(segment *Segment) Result {
 	segment.ResultType = JBig2HuffmanTablePointer
-	huff := NewTableFromStream(d.stream)
+	huff, err := newTableFromStreamContext(d.ctx, d.budget, d.stream)
+	if err != nil {
+		return d.fail(err)
+	}
 	if !huff.IsOK() {
 		return ResultFailure
 	}
@@ -2452,38 +2676,6 @@ func (d *Document) ReleasePageSegments(pageNumber uint32) {
 		d.segmentList[i] = nil
 	}
 	d.segmentList = d.segmentList[:n]
-}
-
-// isPageRegionSegmentType 判断段类型是否依赖当前页面绘制上下文
-// 入参: segType 段类型编号
-// 返回: bool 是否为页面区域或条带控制段
-func isPageRegionSegmentType(segType uint8) bool {
-	switch segType {
-	case 4, 6, 7, 20, 22, 23, 36, 38, 39, 40, 42, 43, 50:
-		return true
-	default:
-		return false
-	}
-}
-
-// cloneSegmentHeader 复制段头只读元数据用于单页独立解码
-// 入参: src 源段头
-// 返回: *Segment 干净的段副本
-func cloneSegmentHeader(src *Segment) *Segment {
-	return &Segment{
-		retainBits:               src.retainBits,
-		Number:                   src.Number,
-		Flags:                    src.Flags,
-		ReferredToSegmentCount:   src.ReferredToSegmentCount,
-		ReferredToSegmentNumbers: src.ReferredToSegmentNumbers,
-		PageAssociation:          src.PageAssociation,
-		DataLength:               src.DataLength,
-		HeaderLength:             src.HeaderLength,
-		DataOffset:               src.DataOffset,
-		Key:                      src.Key,
-		State:                    JBig2SegmentDataUnparsed,
-		ResultType:               JBig2VoidPointer,
-	}
 }
 
 // canParallelDecodeAll 检查文档是否处于可安全轻扫并并行解码全部页面的初始状态
@@ -2548,9 +2740,13 @@ func (d *Document) scanMultiPagePlan(packed bool) (*multiPagePlan, error) {
 	scanDoc := &Document{
 		stream:       scanStream,
 		randomAccess: d.randomAccess,
+		ctx:          d.ctx,
+		budget:       d.budget,
 	}
 	totalLen := uint32(len(d.stream.data))
 	var entries []scannedSegment
+	var entriesMem uint64
+	defer func() { d.budget.releaseMemory(entriesMem) }()
 	pageInfoCount := 0
 	if d.Grouped {
 		for scanStream.GetByteLeft() > 0 {
@@ -2562,6 +2758,9 @@ func (d *Document) scanMultiPagePlan(packed bool) (*multiPagePlan, error) {
 			var seg Segment
 			seg.State = JBig2SegmentHeaderUnparsed
 			if scanDoc.ParseSegmentHeader(&seg) != ResultSuccess {
+				if err := checkContext(d.ctx); err != nil {
+					return nil, err
+				}
 				return nil, nil
 			}
 			if seg.Flags.Type == 51 {
@@ -2570,6 +2769,11 @@ func (d *Document) scanMultiPagePlan(packed bool) (*multiPagePlan, error) {
 			if seg.Flags.Type == 48 {
 				pageInfoCount++
 			}
+			addMem := scannedEntryBaseBytes + uint64(len(seg.ReferredToSegmentNumbers))*4 + uint64(len(seg.retainBits))
+			if err := d.budget.reserveMemory(addMem); err != nil {
+				return nil, nil
+			}
+			entriesMem += addMem
 			entries = append(entries, scannedSegment{seg: seg})
 		}
 		if pageInfoCount < 2 {
@@ -2594,6 +2798,9 @@ func (d *Document) scanMultiPagePlan(packed bool) (*multiPagePlan, error) {
 			var seg Segment
 			seg.State = JBig2SegmentHeaderUnparsed
 			if scanDoc.ParseSegmentHeader(&seg) != ResultSuccess {
+				if err := checkContext(d.ctx); err != nil {
+					return nil, err
+				}
 				return nil, nil
 			}
 			if seg.Flags.Type == 51 {
@@ -2607,6 +2814,11 @@ func (d *Document) scanMultiPagePlan(packed bool) (*multiPagePlan, error) {
 			if seg.Flags.Type == 48 {
 				pageInfoCount++
 			}
+			addMem := scannedEntryBaseBytes + uint64(len(seg.ReferredToSegmentNumbers))*4 + uint64(len(seg.retainBits))
+			if err := d.budget.reserveMemory(addMem); err != nil {
+				return nil, nil
+			}
+			entriesMem += addMem
 			entries = append(entries, scannedSegment{seg: seg, dataOffset: dataOff})
 			scanStream.SetOffset(dataOff + dl)
 		}
@@ -2828,7 +3040,7 @@ func (d *Document) predecodePlanGlobals(plan *multiPagePlan) (*Globals, []*Segme
 }
 
 // decodePlanPage 在隔离文档上下文中解码单个页面的段集合并产出结果图像或打包位图
-// 入参: ctx Context, sharedGlobals 共享只读全局段, pageSegs 本页段集合, packed 是否返回1位打包位图, budget 单页内存预算
+// 入参: ctx 上下文, sharedGlobals 共享只读全局段, pageSegs 本页段集合, packed 是否返回1位打包位图, budget 单页内存预算
 // 返回: pageDecodeResult 页面解码结果
 func (d *Document) decodePlanPage(ctx context.Context, sharedGlobals *Globals, pageSegs []scannedSegment, packed bool, budget *decodeBudget) pageDecodeResult {
 	pStream := NewBitStream(d.stream.data, 0)

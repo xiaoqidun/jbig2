@@ -63,7 +63,7 @@ func loadNarrowRefRow(refBuf []byte, height, stride, y int32, widthMask uint64, 
 	if uint32(y) >= uint32(height) {
 		return 0
 	}
-	v := binary.BigEndian.Uint64(refBuf[y*stride:]) & widthMask
+	v := binary.BigEndian.Uint64(refBuf[int(y)*int(stride):]) & widthMask
 	if refShift >= 0 {
 		return v << uint(refShift)
 	}

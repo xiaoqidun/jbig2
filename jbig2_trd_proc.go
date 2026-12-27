@@ -83,6 +83,36 @@ type IntDecoderState struct {
 	IAID                         *ArithIaidDecoder
 }
 
+// NewTRDProc 创建文本区域解码器
+// 返回: *TRDProc 文本区域解码器
+func NewTRDProc() *TRDProc {
+	return &TRDProc{
+		SBSTRIPS: 1,
+	}
+}
+
+// checkTRDDimension 计算调整后的符号尺寸并检查溢出
+// 入参: dimension 原始尺寸, delta 尺寸增量
+// 返回: uint32 调整后尺寸, bool 是否在有效范围内
+func checkTRDDimension(dimension uint32, delta int32) (uint32, bool) {
+	res := int64(dimension) + int64(delta)
+	if res < 0 || res > 0xFFFFFFFF {
+		return 0, false
+	}
+	return uint32(res), true
+}
+
+// checkTRDReferenceDimension 计算细化参考图像的坐标偏移并检查溢出
+// 入参: dimension 尺寸差值, shift 右移位数, offset 基础偏移
+// 返回: int32 坐标偏移, bool 是否在有效范围内
+func checkTRDReferenceDimension(dimension int32, shift uint32, offset int32) (int32, bool) {
+	res := int64(offset) + (int64(dimension) >> shift)
+	if res < -2147483648 || res > 2147483647 {
+		return 0, false
+	}
+	return int32(res), true
+}
+
 // X 获取符号左上角横坐标
 // 返回: int32 横坐标
 func (c ComposeData) X() int32 {
@@ -99,14 +129,6 @@ func (c ComposeData) Y() int32 {
 // 返回: int32 坐标增量
 func (c ComposeData) Increment() int32 {
 	return c.increment
-}
-
-// NewTRDProc 创建文本区域解码器
-// 返回: *TRDProc 文本区域解码器
-func NewTRDProc() *TRDProc {
-	return &TRDProc{
-		SBSTRIPS: 1,
-	}
 }
 
 // GetComposeData 计算符号组合位置
@@ -140,28 +162,6 @@ func (t *TRDProc) GetComposeData(SI, TI int32, WI, HI uint32) ComposeData {
 	return results
 }
 
-// checkTRDDimension 计算调整后的符号尺寸并检查溢出
-// 入参: dimension 原始尺寸, delta 尺寸增量
-// 返回: uint32 调整后尺寸, bool 是否在有效范围内
-func checkTRDDimension(dimension uint32, delta int32) (uint32, bool) {
-	res := int64(dimension) + int64(delta)
-	if res < 0 || res > 0xFFFFFFFF {
-		return 0, false
-	}
-	return uint32(res), true
-}
-
-// checkTRDReferenceDimension 计算细化参考图像的坐标偏移并检查溢出
-// 入参: dimension 尺寸差值, shift 右移位数, offset 基础偏移
-// 返回: int32 坐标偏移, bool 是否在有效范围内
-func checkTRDReferenceDimension(dimension int32, shift uint32, offset int32) (int32, bool) {
-	res := int64(offset) + (int64(dimension) >> shift)
-	if res < -2147483648 || res > 2147483647 {
-		return 0, false
-	}
-	return int32(res), true
-}
-
 // DecodeHuffman 使用霍夫曼编码解码文本区域
 // 入参: stream 位流, grContexts 细化上下文
 // 返回: *Image 图像, error 错误信息
@@ -176,7 +176,13 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 	if err := checkContext(t.ctx); err != nil {
 		return nil, err
 	}
+	if uint64(t.SBNUMSYMS) > uint64(len(t.SBSYMS)) {
+		return nil, errors.New("symbol count exceeds symbol slice")
+	}
 	if sbReg == nil {
+		if t.SBW > JBig2MaxImageSize || t.SBH > JBig2MaxImageSize {
+			return nil, errors.New("image size too large")
+		}
 		if _, err := t.budget.checkImage(int32(t.SBW), int32(t.SBH), false); err != nil {
 			return nil, err
 		}
@@ -191,6 +197,11 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 	decoder := HuffmanDecoder{stream: stream}
 	var symbolDecoder *huffmanCodeIndex
 	if t.fixedSymCodeLen == 0 {
+		idxMem := huffmanTableBaseBytes + uint64(len(t.SBSYMCODES))*8
+		if err := t.budget.reserveMemory(idxMem); err != nil {
+			return nil, err
+		}
+		defer t.budget.releaseMemory(idxMem)
 		var err error
 		symbolDecoder, err = newHuffmanCodeIndex(t.SBSYMCODES)
 		if err != nil {
@@ -248,6 +259,9 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 					break
 				}
 				if res != 0 {
+					if NINSTANCES >= t.SBNUMINSTANCES {
+						break
+					}
 					return nil, errors.New("huffman decode failed for sbhuffds")
 				}
 				currDso := int32(t.SBDSOFFSET)
@@ -255,6 +269,9 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 					currDso -= 32
 				}
 				CURS += int64(ids) + int64(currDso)
+			}
+			if NINSTANCES >= t.SBNUMINSTANCES {
+				break
 			}
 			CURT := int32(0)
 			if t.SBSTRIPS != 1 {
@@ -268,7 +285,7 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 			var IDI uint32
 			if t.fixedSymCodeLen > 0 {
 				val, err := stream.ReadNBits(uint32(t.fixedSymCodeLen))
-				if err != nil || val >= t.SBNUMSYMS {
+				if err != nil {
 					return nil, errors.New("failed to decode symbol id")
 				}
 				IDI = val
@@ -278,9 +295,9 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 					return nil, errors.New("failed to decode symbol id")
 				}
 				IDI = uint32(symbolIndex)
-				if IDI >= t.SBNUMSYMS {
-					return nil, errors.New("symbol id out of bounds")
-				}
+			}
+			if IDI >= t.SBNUMSYMS || uint64(IDI) >= uint64(len(t.SBSYMS)) {
+				return nil, errors.New("idi out of bounds")
 			}
 			var RI uint32 = 0
 			if t.SBREFINE {
@@ -292,9 +309,6 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 			}
 			var IBI *Image
 			if RI == 0 {
-				if IDI >= uint32(len(t.SBSYMS)) {
-					return nil, errors.New("idi out of bounds")
-				}
 				IBI = t.SBSYMS[IDI]
 			} else {
 				var rdwi, rdhi, rdxi, rdyi, uffrsize int32
@@ -365,8 +379,13 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 					}
 				}
 				CURS += int64(compose.increment)
-				NINSTANCES++
+			} else if t.colorImage != nil && len(t.colorRuns) > 0 {
+				t.colorRuns[0].length--
+				if t.colorRuns[0].length == 0 {
+					t.colorRuns = t.colorRuns[1:]
+				}
 			}
+			NINSTANCES++
 		}
 	}
 	return sbReg, nil
@@ -386,6 +405,9 @@ func (t *TRDProc) DecodeArith(arithDecoder *ArithDecoder, grContexts []ArithCtx,
 func (t *TRDProc) decodeArithInto(arithDecoder *ArithDecoder, grContexts []ArithCtx, ids *IntDecoderState, sbReg *Image) (*Image, error) {
 	if err := checkContext(t.ctx); err != nil {
 		return nil, err
+	}
+	if uint64(t.SBNUMSYMS) > uint64(len(t.SBSYMS)) {
+		return nil, errors.New("symbol count exceeds symbol slice")
 	}
 	if arithDecoder == nil || arithDecoder.IsComplete() {
 		return nil, errors.New("arith decoder is complete")
@@ -437,6 +459,13 @@ func (t *TRDProc) decodeArithInto(arithDecoder *ArithDecoder, grContexts []Arith
 			pIARDY = &pooled.iardy
 		}
 		if pIAID == nil {
+			if t.SBSYMCODELEN < 64 {
+				iaidMem := uint64(1) << t.SBSYMCODELEN
+				if err := t.budget.reserveMemory(iaidMem); err != nil {
+					return nil, err
+				}
+				defer t.budget.releaseMemory(iaidMem)
+			}
 			if err := pooled.iaid.prepare(t.SBSYMCODELEN); err != nil {
 				return nil, err
 			}
@@ -444,6 +473,9 @@ func (t *TRDProc) decodeArithInto(arithDecoder *ArithDecoder, grContexts []Arith
 		}
 	}
 	if sbReg == nil {
+		if t.SBW > JBig2MaxImageSize || t.SBH > JBig2MaxImageSize {
+			return nil, errors.New("image size too large")
+		}
 		if _, err := t.budget.checkImage(int32(t.SBW), int32(t.SBH), false); err != nil {
 			return nil, err
 		}
@@ -531,7 +563,7 @@ func (t *TRDProc) decodeArithInto(arithDecoder *ArithDecoder, grContexts []Arith
 			if err != nil {
 				return nil, err
 			}
-			if uint32(IDI) >= t.SBNUMSYMS {
+			if IDI < 0 || uint32(IDI) >= t.SBNUMSYMS || uint64(IDI) >= uint64(len(t.SBSYMS)) {
 				return nil, errors.New("idi out of bounds")
 			}
 			RI := int32(0)
@@ -544,9 +576,7 @@ func (t *TRDProc) decodeArithInto(arithDecoder *ArithDecoder, grContexts []Arith
 			}
 			var IBI *Image
 			if RI == 0 {
-				if uint32(IDI) < uint32(len(t.SBSYMS)) {
-					IBI = t.SBSYMS[IDI]
-				}
+				IBI = t.SBSYMS[IDI]
 			} else {
 				rdwi, ok := pIARDW.Decode(arithDecoder)
 				if !ok {
@@ -613,8 +643,13 @@ func (t *TRDProc) decodeArithInto(arithDecoder *ArithDecoder, grContexts []Arith
 				if compose.increment > 0 {
 					CURS += int64(compose.increment)
 				}
-				NINSTANCES++
+			} else if t.colorImage != nil && len(t.colorRuns) > 0 {
+				t.colorRuns[0].length--
+				if t.colorRuns[0].length == 0 {
+					t.colorRuns = t.colorRuns[1:]
+				}
 			}
+			NINSTANCES++
 		}
 	}
 	return sbReg, nil

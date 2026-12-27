@@ -29,8 +29,8 @@ type GRDProc struct {
 	EXTTEMPLATE bool
 	USESKIP     bool
 	SKIP        *Image
-	GBAT        [8]int8
-	GBATEXT     [16]int8
+	GBAT        [8]int32
+	GBATEXT     [16]int32
 	loopIndex   uint32
 	decodeType  uint16
 	ltp         int
@@ -107,7 +107,7 @@ func (g *GRDProc) StartDecodeMMR(image **Image, stream *BitStream) JBig2SegmentS
 	if *image == nil {
 		return JBig2SegmentError
 	}
-	if err := decodeG4Context(g.ctx, stream, *image, false); err != nil {
+	if err := decodeG4Context(g.ctx, g.budget, stream, *image, false); err != nil {
 		g.err = err
 		return JBig2SegmentError
 	}
@@ -128,7 +128,7 @@ func (g *GRDProc) decodeMMRClean(image *Image, stream *BitStream) JBig2SegmentSt
 		image.Width() != int32(g.GBW) || image.Height() != int32(g.GBH) {
 		return JBig2SegmentError
 	}
-	if err := decodeG4Context(g.ctx, stream, image, false); err != nil {
+	if err := decodeG4Context(g.ctx, g.budget, stream, image, false); err != nil {
 		g.err = err
 		return JBig2SegmentError
 	}

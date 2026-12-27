@@ -26,9 +26,9 @@ func clampWindowRange(start, end, dx, width, stride int32) (int32, int32) {
 	if minW := (-dx + 7) &^ 7; minW > start {
 		start = minW
 	}
-	maxW := min(width-dx, (stride-1)*8-dx+7) &^ 7
-	if maxW < end {
-		end = maxW
+	maxW := min(int64(width)-int64(dx), (int64(stride)-1)*8-int64(dx)+7) &^ 7
+	if maxW < int64(end) {
+		end = int32(maxW)
 	}
 	return start, end
 }
@@ -559,12 +559,12 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 	}
 	var atX, atY [12]int32
 	for i := 0; i < 4; i++ {
-		atX[i] = int32(g.GBAT[2*i])
-		atY[i] = int32(g.GBAT[2*i+1])
+		atX[i] = g.GBAT[2*i]
+		atY[i] = g.GBAT[2*i+1]
 	}
 	for i := 0; i < 8; i++ {
-		atX[4+i] = int32(g.GBATEXT[2*i])
-		atY[4+i] = int32(g.GBATEXT[2*i+1])
+		atX[4+i] = g.GBATEXT[2*i]
+		atY[4+i] = g.GBATEXT[2*i+1]
 	}
 	shifts := [12]uint{1, 13, 9, 14, 12, 5, 2, 3, 11, 4, 15, 10}
 	type extWinAT struct {
@@ -864,10 +864,10 @@ func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2
 	if g.loopIndex < g.GBH && complete && (g.TPGDON || (g.GBW > 0 && !hasSkip)) {
 		return JBig2SegmentError
 	}
-	ax0, ay0 := int32(g.GBAT[0]), int32(g.GBAT[1])
-	ax1, ay1 := int32(g.GBAT[2]), int32(g.GBAT[3])
-	ax2, ay2 := int32(g.GBAT[4]), int32(g.GBAT[5])
-	ax3, ay3 := int32(g.GBAT[6]), int32(g.GBAT[7])
+	ax0, ay0 := g.GBAT[0], g.GBAT[1]
+	ax1, ay1 := g.GBAT[2], g.GBAT[3]
+	ax2, ay2 := g.GBAT[4], g.GBAT[5]
+	ax3, ay3 := g.GBAT[6], g.GBAT[7]
 	canWindow := !(ay0 > 0 || (ay0 == 0 && ax0 >= 0) ||
 		ay1 > 0 || (ay1 == 0 && ax1 >= 0) ||
 		ay2 > 0 || (ay2 == 0 && ax2 >= 0) ||
@@ -2699,7 +2699,7 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 	if g.loopIndex < g.GBH && complete && (g.TPGDON || (g.GBW > 0 && !hasSkip)) {
 		return JBig2SegmentError
 	}
-	ax0, ay0 := int32(g.GBAT[0]), int32(g.GBAT[1])
+	ax0, ay0 := g.GBAT[0], g.GBAT[1]
 	canWindow := !(ay0 > 0 || (ay0 == 0 && ax0 >= 0))
 	same0 := ay0 == 0 && ax0 >= -7 && ax0 <= -1
 	dist0 := uint(-ax0 - 1)
@@ -3015,7 +3015,7 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 	if g.loopIndex < g.GBH && complete && (g.TPGDON || (g.GBW > 0 && !hasSkip)) {
 		return JBig2SegmentError
 	}
-	ax0, ay0 := int32(g.GBAT[0]), int32(g.GBAT[1])
+	ax0, ay0 := g.GBAT[0], g.GBAT[1]
 	canWindow := !(ay0 > 0 || (ay0 == 0 && ax0 >= 0))
 	same0 := ay0 == 0 && ax0 >= -7 && ax0 <= -1
 	dist0 := uint(-ax0 - 1)

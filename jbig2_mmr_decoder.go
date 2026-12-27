@@ -353,49 +353,40 @@ func (m *MMRDecompressor) UncompressInto(img *Image) error {
 	return m.uncompressInto(img, true)
 }
 
-// uncompressPooled 从分桶对象池获取短命位图并按MMR游程解码
-// 返回: *Image 池化图像，需由调用方归还, error 错误信息
-func (m *MMRDecompressor) uncompressPooled() (*Image, error) {
-	if err := checkContext(m.ctx); err != nil {
-		return nil, err
-	}
-	if m.width <= 0 || m.height <= 0 {
-		return nil, errors.New("failed to create image")
-	}
-	if _, err := m.budget.checkImage(int32(m.width), int32(m.height), false); err != nil {
-		return nil, err
-	}
-	img := acquirePooledImage(int32(m.width), int32(m.height))
-	if img == nil {
-		return nil, errors.New("failed to create image")
-	}
-	if err := m.uncompressInto(img, false); err != nil {
-		releasePooledImage(img)
-		return nil, err
-	}
-	return img, nil
-}
-
 // uncompressInto 执行MMR逐行解码并写入目标位图
 // 入参: img 目标图像, needClear 是否先清空目标位图
 // 返回: error 错误信息
 func (m *MMRDecompressor) uncompressInto(img *Image, needClear bool) error {
+	if err := checkContext(m.ctx); err != nil {
+		return err
+	}
+	if m.width <= 0 || m.height <= 0 || uint64(m.width) > JBig2MaxImageSize-5 || uint64(m.height) > JBig2MaxImageSize {
+		return errors.New("invalid mmr dimensions")
+	}
+	stride := int64(m.width) + 5
+	count := stride * 2
+	maxInt := int64(^uint(0) >> 1)
+	if count > maxInt/4 {
+		return errors.New("mmr buffer too large")
+	}
+	if err := m.budget.checkAddMemory(uint64(count) * 4); err != nil {
+		return err
+	}
 	if needClear {
 		clear(img.Data())
 	}
 	m.initBitCache()
-	stride := m.width + 5
 	var stackBuf [512]int32
 	var offsets []int32
 	var pooled *[]int32
-	if stride*2 <= len(stackBuf) {
-		offsets = stackBuf[:stride*2]
+	if int(count) <= len(stackBuf) {
+		offsets = stackBuf[:int(count)]
 	} else {
-		offsets, pooled = acquireMMROffsets(stride * 2)
+		offsets, pooled = acquireMMROffsets(int(count))
 		defer releaseMMROffsets(pooled)
 	}
-	currOffsets := offsets[:stride]
-	refOffsets := offsets[stride:]
+	currOffsets := offsets[:int(stride)]
+	refOffsets := offsets[int(stride):]
 	refOffsets[0] = int32(m.width)
 	refRunLength := 1
 	for y := 0; y < m.height; y++ {

@@ -68,6 +68,31 @@ func encodeImageBounds(src image.Image, maxPixels uint64) (image.Rectangle, erro
 	return bounds, nil
 }
 
+// binarizeImageBounds 检查二值化输入图像尺寸与平台切片可寻址范围
+// 入参: src 图像
+// 返回: image.Rectangle 图像边界, error 错误信息
+func binarizeImageBounds(src image.Image) (image.Rectangle, error) {
+	if src == nil {
+		return image.Rectangle{}, ErrInvalidImage
+	}
+	value := reflect.ValueOf(src)
+	if value.Kind() == reflect.Pointer && value.IsNil() {
+		return image.Rectangle{}, ErrInvalidImage
+	}
+	bounds := src.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	if bounds.Empty() || w <= 0 || h <= 0 {
+		return image.Rectangle{}, ErrInvalidImage
+	}
+	if w > JBig2MaxImageSize || h > JBig2MaxImageSize {
+		return image.Rectangle{}, ErrLimitExceeded
+	}
+	if _, _, ok := imageDataSize(int32(w), int32(h)); !ok {
+		return image.Rectangle{}, ErrLimitExceeded
+	}
+	return bounds, nil
+}
+
 // packEncodeImage 获取只读二值位图
 // 打包图像借用原数据，其他图像验证全部像素后转换，不修改输入
 // 入参: ctx 取消上下文, src 图像, maxPixels 像素上限
@@ -85,7 +110,7 @@ func packEncodeImage(ctx context.Context, src image.Image, maxPixels uint64) (*I
 	}
 	w, h := bounds.Dx(), bounds.Dy()
 	if packed, ok := src.(*Image); ok {
-		if packed.stride < (packed.width+7)/8 || int64(packed.stride)*int64(packed.height) > int64(len(packed.data)) {
+		if packed.stride < (packed.width-1)/8+1 || int64(packed.stride)*int64(packed.height) > int64(len(packed.data)) {
 			return nil, false, ErrInvalidImage
 		}
 		return packed, false, nil
@@ -199,7 +224,7 @@ func validPixelBuffer(length, stride, rowBytes, height int) bool {
 // 返回: *Image 黑白位图, error 错误信息
 func packRGBAPixels(ctx context.Context, dst *Image, pixels []byte, stride int, bounds image.Rectangle) (*Image, error) {
 	w, h := bounds.Dx(), bounds.Dy()
-	if !validPixelBuffer(len(pixels), stride, w*4, h) {
+	if w > int(^uint(0)>>1)/4 || !validPixelBuffer(len(pixels), stride, w*4, h) {
 		return nil, ErrInvalidImage
 	}
 	const alphaMask = 0xff000000ff000000
@@ -247,7 +272,7 @@ func packRGBAPixels(ctx context.Context, dst *Image, pixels []byte, stride int, 
 // 返回: *Image 黑白位图, error 错误信息
 func packWidePixels(ctx context.Context, dst *Image, pixels []byte, stride int, bounds image.Rectangle, step int) (*Image, error) {
 	w, h := bounds.Dx(), bounds.Dy()
-	if !validPixelBuffer(len(pixels), stride, w*step, h) {
+	if w > int(^uint(0)>>1)/step || !validPixelBuffer(len(pixels), stride, w*step, h) {
 		return nil, ErrInvalidImage
 	}
 	black, white := uint64(0), uint64(0xffff)
@@ -379,11 +404,11 @@ func packPalettedPixels(ctx context.Context, dst *Image, src *image.Paletted) (*
 // Binarize 将图像转换为黑白位图
 // 在白色背景合成透明像素，亮度小于threshold为黑色，其余为白色，阈值0全部为白色
 // 返回独立图像且原点为0，不修改src，转换会丢失灰度、颜色和透明度
-// 使用默认64Mi像素上限，编码时对转换后的位图保持无损
+// 编码时对转换后的位图保持无损
 // 入参: src 图像, threshold 灰度阈值
 // 返回: *Image 黑白位图, error 错误信息
 func Binarize(src image.Image, threshold uint8) (*Image, error) {
-	bounds, err := encodeImageBounds(src, defaultEncodeMaxPixels)
+	bounds, err := binarizeImageBounds(src)
 	if err != nil {
 		return nil, err
 	}
@@ -457,7 +482,7 @@ func binaryLuminance(r, g, b, a uint32) uint64 {
 // 返回: *Image 黑白位图, error 错误信息
 func binarizeRGBAPixels(dst *Image, pixels []byte, stride int, threshold uint8, premultiplied bool) (*Image, error) {
 	w, h := int(dst.width), int(dst.height)
-	if !validPixelBuffer(len(pixels), stride, w*4, h) {
+	if w > int(^uint(0)>>1)/4 || !validPixelBuffer(len(pixels), stride, w*4, h) {
 		return nil, ErrInvalidImage
 	}
 	if threshold == 0 {

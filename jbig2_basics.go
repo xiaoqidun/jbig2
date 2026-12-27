@@ -19,8 +19,6 @@ import "math/bits"
 const (
 	// JBig2OOB 越界标志
 	JBig2OOB = 1
-	// JBig2MaxReferredSegmentCount 最大参考段数
-	JBig2MaxReferredSegmentCount = 64
 	// JBig2MaxExportSymbols 最大导出符号数
 	JBig2MaxExportSymbols = 1 << 18
 	// JBig2MaxNewSymbols 最大新符号数
@@ -28,7 +26,7 @@ const (
 	// JBig2MaxPatternIndex 最大模式索引
 	JBig2MaxPatternIndex = 65535
 	// JBig2MaxImageSize 最大图像尺寸
-	JBig2MaxImageSize = 65535
+	JBig2MaxImageSize = 0x7FFFFFFF
 )
 
 const (

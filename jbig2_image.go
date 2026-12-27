@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"image"
 	"image/color"
+	"math"
 	"math/bits"
 	"sync"
 )
@@ -82,19 +83,33 @@ type imageArena struct {
 	slabCap    int
 }
 
+// imageDataSize 校验图像尺寸并计算数据区字节数与行步长
+// 入参: width 宽度, height 高度
+// 返回: int 字节数, int32 行步长, bool 尺寸是否有效且不溢出
+func imageDataSize(width, height int32) (int, int32, bool) {
+	if width <= 0 || height <= 0 {
+		return 0, 0, false
+	}
+	stride64 := (int64(width) + 7) >> 3
+	if stride64 <= 0 || stride64 > math.MaxInt32 {
+		return 0, 0, false
+	}
+	maxBytes := uint64(math.MaxInt - imageTailPadding)
+	if uint64(height) > maxBytes/uint64(stride64) {
+		return 0, 0, false
+	}
+	return int(uint64(stride64) * uint64(height)), int32(stride64), true
+}
+
 // NewImage 创建新图像
 // 初始像素为白色，尺寸无效或超出支持范围时返回nil
 // 入参: width 宽度, height 高度
 // 返回: *Image 图像
 func NewImage(width, height int32) *Image {
-	if width <= 0 || height <= 0 {
+	size, stride, ok := imageDataSize(width, height)
+	if !ok {
 		return nil
 	}
-	stride := (width + 7) / 8
-	if stride <= 0 || height > (2147483647-imageTailPadding)/stride {
-		return nil
-	}
-	size := stride * height
 	data := make([]byte, size, size+imageTailPadding)
 	return &Image{
 		width:  width,
@@ -135,14 +150,10 @@ func imagePoolBucket(needCap int) (int, int) {
 // 入参: width 宽度, height 高度
 // 返回: *Image 图像
 func acquirePooledImage(width, height int32) *Image {
-	if width <= 0 || height <= 0 {
+	size, stride, ok := imageDataSize(width, height)
+	if !ok {
 		return nil
 	}
-	stride := (width + 7) / 8
-	if stride <= 0 || height > (2147483647-imageTailPadding)/stride {
-		return nil
-	}
-	size := int(stride * height)
 	needCap := size + imageTailPadding
 	bucket, capSize := imagePoolBucket(needCap)
 	if bucket >= 0 {
@@ -176,14 +187,10 @@ func acquirePooledImage(width, height int32) *Image {
 // 入参: img 旧池化位图, width 宽度, height 高度
 // 返回: *Image 图像
 func reusePooledImage(img *Image, width, height int32) *Image {
-	if width <= 0 || height <= 0 {
+	size, stride, ok := imageDataSize(width, height)
+	if !ok {
 		return nil
 	}
-	stride := (width + 7) / 8
-	if stride <= 0 || height > (2147483647-imageTailPadding)/stride {
-		return nil
-	}
-	size := int(stride * height)
 	needCap := size + imageTailPadding
 	if img != nil && cap(img.data) >= needCap {
 		clear(img.data[:needCap])
@@ -300,7 +307,7 @@ func (i *Image) GrayAt(x, y int) color.Gray {
 	if i == nil || x < 0 || y < 0 || x >= int(i.width) || y >= int(i.height) {
 		return color.Gray{}
 	}
-	bit := (i.data[int32(y)*i.stride+int32(x>>3)] >> uint(7-(x&7))) & 1
+	bit := (i.data[y*int(i.stride)+(x>>3)] >> uint(7-(x&7))) & 1
 	return color.Gray{Y: bit - 1}
 }
 
@@ -312,7 +319,7 @@ func (i *Image) RGBA64At(x, y int) color.RGBA64 {
 	if i == nil || x < 0 || y < 0 || x >= int(i.width) || y >= int(i.height) {
 		return color.RGBA64{}
 	}
-	bit := (i.data[int32(y)*i.stride+int32(x>>3)] >> uint(7-(x&7))) & 1
+	bit := (i.data[y*int(i.stride)+(x>>3)] >> uint(7-(x&7))) & 1
 	v := uint16(bit) - 1
 	return color.RGBA64{R: v, G: v, B: v, A: 0xffff}
 }
@@ -356,7 +363,7 @@ func (i *Image) RowBytes(y int) []byte {
 	if i == nil || y < 0 || y >= int(i.height) {
 		return nil
 	}
-	start := int(int32(y) * i.stride)
+	start := y * int(i.stride)
 	end := start + int(i.stride)
 	if end > len(i.data) {
 		return nil
@@ -409,7 +416,7 @@ func (i *Image) GetPixel(x, y int32) int {
 	if x < 0 || x >= i.width || y < 0 || y >= i.height {
 		return 0
 	}
-	byteIdx := y*i.stride + (x >> 3)
+	byteIdx := int(y)*int(i.stride) + int(x>>3)
 	bitIdx := 7 - (x & 7)
 	return int((i.data[byteIdx] >> bitIdx) & 1)
 }
@@ -421,7 +428,7 @@ func (i *Image) SetPixel(x, y int32, v int) {
 	if x < 0 || x >= i.width || y < 0 || y >= i.height {
 		return
 	}
-	byteIdx := y*i.stride + (x >> 3)
+	byteIdx := int(y)*int(i.stride) + int(x>>3)
 	bitIdx := 7 - (x & 7)
 	mask := byte(1 << bitIdx)
 	if v != 0 {
@@ -489,16 +496,16 @@ func (i *Image) ComposeTo(dst *Image, x, y int32, op ComposeOp) {
 		dstY := y + srcY
 		srcX := startX
 		if x&7 == 0 && srcX&7 == 0 {
-			byteCount := (endX - srcX) >> 3
+			byteCount := int((endX - srcX) >> 3)
 			if byteCount > 0 {
-				srcIndex := srcY*i.stride + (srcX >> 3)
-				dstIndex := dstY*dst.stride + ((x + srcX) >> 3)
+				srcIndex := int(srcY)*int(i.stride) + int(srcX>>3)
+				dstIndex := int(dstY)*int(dst.stride) + int((x+srcX)>>3)
 				composeBytes(
 					dst.data[dstIndex:dstIndex+byteCount],
 					i.data[srcIndex:srcIndex+byteCount],
 					op,
 				)
-				srcX += byteCount << 3
+				srcX += int32(byteCount << 3)
 			}
 		}
 		for srcX < endX {
@@ -510,7 +517,7 @@ func (i *Image) ComposeTo(dst *Image, x, y int32, op ComposeOp) {
 			shift := uint(8 - (dstX & 7) - count)
 			mask := byte((uint16(1<<count) - 1) << shift)
 			srcBits := i.readBits(srcX, srcY, count) << shift
-			dstIndex := dstY*dst.stride + (dstX >> 3)
+			dstIndex := int(dstY)*int(dst.stride) + int(dstX>>3)
 			dst.data[dstIndex] = composeByte(dst.data[dstIndex], srcBits, mask, op)
 			srcX += count
 		}
@@ -544,11 +551,11 @@ func (i *Image) SubImage(x, y, w, h int32) *Image {
 // Expand 扩展图像高度
 // 入参: height 新高度, defaultPixel 默认填充值
 func (i *Image) Expand(height int32, defaultPixel bool) {
-	if height <= i.height || i.stride <= 0 || height > (2147483647-imageTailPadding)/i.stride {
+	if height <= i.height || i.stride <= 0 || uint64(height) > uint64(math.MaxInt-imageTailPadding)/uint64(i.stride) {
 		return
 	}
 	oldSize := len(i.data)
-	newSize := int(i.stride * height)
+	newSize := int(i.stride) * int(height)
 	needCap := newSize + imageTailPadding
 	if needCap > cap(i.data) {
 		capacity := cap(i.data) * 2
@@ -590,10 +597,11 @@ func (i *Image) CopyLine(h, srcH int32) {
 	if h < 0 || h >= i.height || srcH < 0 || srcH >= i.height {
 		return
 	}
-	start := h * i.stride
-	end := start + i.stride
-	srcStart := srcH * i.stride
-	srcEnd := srcStart + i.stride
+	stride := int(i.stride)
+	start := int(h) * stride
+	end := start + stride
+	srcStart := int(srcH) * stride
+	srcEnd := srcStart + stride
 	copy(i.data[start:end], i.data[srcStart:srcEnd])
 }
 
@@ -604,8 +612,9 @@ func (i *Image) row(y int32) []byte {
 	if uint32(y) >= uint32(i.height) {
 		return nil
 	}
-	start := y * i.stride
-	return i.data[start : start+i.stride]
+	stride := int(i.stride)
+	start := int(y) * stride
+	return i.data[start : start+stride]
 }
 
 // composeFastTo 使用64位字快路径将完全落在目标范围内的图像合成到目标位置
@@ -627,10 +636,14 @@ func (i *Image) composeFastTo(dst *Image, x, y int32, op ComposeOp) {
 // composeAlignedTo 将字节对齐的源图像按SIMD或64位字批量合成到目标图像
 // 入参: dst 目标图像, xByte 目标字节横偏移, y 目标纵坐标, op 组合操作
 func (i *Image) composeAlignedTo(dst *Image, xByte, y int32, op ComposeOp) {
-	fullBytes := i.width >> 3
+	fullBytes := int(i.width >> 3)
 	tailBits := i.width & 7
+	dstStride := int(dst.stride)
+	srcStride := int(i.stride)
+	xByteInt := int(xByte)
+	yInt := int(y)
 	if fullBytes > 0 {
-		composeAlignedRows(dst.data[y*dst.stride+xByte:], i.data, int(dst.stride), int(i.stride), int(fullBytes), int(i.height), op)
+		composeAlignedRows(dst.data[yInt*dstStride+xByteInt:], i.data, dstStride, srcStride, fullBytes, int(i.height), op)
 	}
 	if tailBits == 0 {
 		return
@@ -638,27 +651,27 @@ func (i *Image) composeAlignedTo(dst *Image, xByte, y int32, op ComposeOp) {
 	tailMask := byte(0xff << uint(8-tailBits))
 	switch op {
 	case ComposeOr:
-		for srcY := int32(0); srcY < i.height; srcY++ {
-			dst.data[(y+srcY)*dst.stride+xByte+fullBytes] |= i.data[srcY*i.stride+fullBytes] & tailMask
+		for srcY := 0; srcY < int(i.height); srcY++ {
+			dst.data[(yInt+srcY)*dstStride+xByteInt+fullBytes] |= i.data[srcY*srcStride+fullBytes] & tailMask
 		}
 	case ComposeAnd:
 		invMask := ^tailMask
-		for srcY := int32(0); srcY < i.height; srcY++ {
-			dst.data[(y+srcY)*dst.stride+xByte+fullBytes] &= (i.data[srcY*i.stride+fullBytes] & tailMask) | invMask
+		for srcY := 0; srcY < int(i.height); srcY++ {
+			dst.data[(yInt+srcY)*dstStride+xByteInt+fullBytes] &= (i.data[srcY*srcStride+fullBytes] & tailMask) | invMask
 		}
 	case ComposeXor:
-		for srcY := int32(0); srcY < i.height; srcY++ {
-			dst.data[(y+srcY)*dst.stride+xByte+fullBytes] ^= i.data[srcY*i.stride+fullBytes] & tailMask
+		for srcY := 0; srcY < int(i.height); srcY++ {
+			dst.data[(yInt+srcY)*dstStride+xByteInt+fullBytes] ^= i.data[srcY*srcStride+fullBytes] & tailMask
 		}
 	case ComposeXnor:
-		for srcY := int32(0); srcY < i.height; srcY++ {
-			dst.data[(y+srcY)*dst.stride+xByte+fullBytes] ^= tailMask &^ i.data[srcY*i.stride+fullBytes]
+		for srcY := 0; srcY < int(i.height); srcY++ {
+			dst.data[(yInt+srcY)*dstStride+xByteInt+fullBytes] ^= tailMask &^ i.data[srcY*srcStride+fullBytes]
 		}
 	case ComposeReplace:
 		invMask := ^tailMask
-		for srcY := int32(0); srcY < i.height; srcY++ {
-			dstIdx := (y+srcY)*dst.stride + xByte + fullBytes
-			dst.data[dstIdx] = (dst.data[dstIdx] & invMask) | (i.data[srcY*i.stride+fullBytes] & tailMask)
+		for srcY := 0; srcY < int(i.height); srcY++ {
+			dstIdx := (yInt+srcY)*dstStride + xByteInt + fullBytes
+			dst.data[dstIdx] = (dst.data[dstIdx] & invMask) | (i.data[srcY*srcStride+fullBytes] & tailMask)
 		}
 	}
 }
@@ -672,12 +685,12 @@ func (i *Image) composeNarrowTo(dst *Image, xByte, y int32, shift uint, op Compo
 	}
 	srcMask := ^uint64(0) << uint(64-i.width)
 	dstMask := srcMask >> shift
-	srcStride := i.stride
-	dstStride := dst.stride
-	srcOff := int32(0)
-	dstOff := y*dstStride + xByte
-	srcEnd := (i.height-1)*srcStride + 8
-	dstEnd := (y+i.height-1)*dstStride + xByte + 8
+	srcStride := int(i.stride)
+	dstStride := int(dst.stride)
+	srcOff := 0
+	dstOff := int(y)*dstStride + int(xByte)
+	srcEnd := (int(i.height)-1)*srcStride + 8
+	dstEnd := (int(y)+int(i.height)-1)*dstStride + int(xByte) + 8
 	srcBuf := i.data[:srcEnd]
 	dstBuf := dst.data[:dstEnd]
 	_ = srcBuf[srcEnd-1]
@@ -731,7 +744,7 @@ func (i *Image) composeNarrowTo(dst *Image, xByte, y int32, shift uint, op Compo
 // composeWideTo 优先通过SIMD跨字节移位合成宽于56像素的非对齐位图，不支持时回退64位滚动移位
 // 入参: dst 目标图像, xByte 目标字节横偏移, y 目标纵坐标, shift 位右移量, op 组合操作
 func (i *Image) composeWideTo(dst *Image, xByte, y int32, shift uint, op ComposeOp) {
-	if composeWideSIMD(dst.data[y*dst.stride+xByte:], i.data, int(dst.stride), int(i.stride), int(i.width), int(i.height), shift, op) {
+	if composeWideSIMD(dst.data[int(y)*int(dst.stride)+int(xByte):], i.data, int(dst.stride), int(i.stride), int(i.width), int(i.height), shift, op) {
 		return
 	}
 	i.composeWideGoTo(dst, xByte, y, shift, op)
@@ -744,9 +757,9 @@ func (i *Image) composeWideGoTo(dst *Image, xByte, y int32, shift uint, op Compo
 		i.composeUnalignedFallbackTo(dst, xByte, y, shift, op)
 		return
 	}
-	srcStride := i.stride
-	dstStride := dst.stride
-	loopBytes := (i.width >> 6) << 3
+	srcStride := int(i.stride)
+	dstStride := int(dst.stride)
+	loopBytes := int((i.width >> 6) << 3)
 	remBits := i.width & 63
 	invShift := 64 - shift
 	firstMask := ^uint64(0) >> shift
@@ -766,15 +779,15 @@ func (i *Image) composeWideGoTo(dst *Image, xByte, y int32, shift uint, op Compo
 	dstEnd := len(dst.data) + imageTailPadding
 	srcBuf := i.data[:srcEnd]
 	dstBuf := dst.data[:dstEnd]
-	srcOff := int32(0)
-	dstOff := y*dstStride + xByte
+	srcOff := 0
+	dstOff := int(y)*dstStride + int(xByte)
 	switch op {
 	case ComposeOr:
 		for range i.height {
 			src := srcBuf[srcOff:]
 			dstRow := dstBuf[dstOff:]
 			var carry uint64
-			for byteIndex := int32(0); byteIndex < loopBytes; byteIndex += 8 {
+			for byteIndex := 0; byteIndex < loopBytes; byteIndex += 8 {
 				word := binary.BigEndian.Uint64(src[byteIndex:])
 				binary.BigEndian.PutUint64(dstRow[byteIndex:], binary.BigEndian.Uint64(dstRow[byteIndex:])|carry|(word>>shift))
 				carry = word << invShift
@@ -819,7 +832,7 @@ func (i *Image) composeWideGoTo(dst *Image, xByte, y int32, shift uint, op Compo
 			word := binary.BigEndian.Uint64(src)
 			binary.BigEndian.PutUint64(dstRow, binary.BigEndian.Uint64(dstRow)&((word>>shift)|invFirstMask))
 			carry := word << invShift
-			for byteIndex := int32(8); byteIndex < loopBytes; byteIndex += 8 {
+			for byteIndex := 8; byteIndex < loopBytes; byteIndex += 8 {
 				word = binary.BigEndian.Uint64(src[byteIndex:])
 				binary.BigEndian.PutUint64(dstRow[byteIndex:], binary.BigEndian.Uint64(dstRow[byteIndex:])&(carry|(word>>shift)))
 				carry = word << invShift
@@ -843,7 +856,7 @@ func (i *Image) composeWideGoTo(dst *Image, xByte, y int32, shift uint, op Compo
 			src := srcBuf[srcOff:]
 			dstRow := dstBuf[dstOff:]
 			var carry uint64
-			for byteIndex := int32(0); byteIndex < loopBytes; byteIndex += 8 {
+			for byteIndex := 0; byteIndex < loopBytes; byteIndex += 8 {
 				word := binary.BigEndian.Uint64(src[byteIndex:])
 				binary.BigEndian.PutUint64(dstRow[byteIndex:], binary.BigEndian.Uint64(dstRow[byteIndex:])^carry^(word>>shift))
 				carry = word << invShift
@@ -884,7 +897,7 @@ func (i *Image) composeWideGoTo(dst *Image, xByte, y int32, shift uint, op Compo
 			word := binary.BigEndian.Uint64(src)
 			binary.BigEndian.PutUint64(dstRow, binary.BigEndian.Uint64(dstRow)^(firstMask&^(word>>shift)))
 			carry := word << invShift
-			for byteIndex := int32(8); byteIndex < loopBytes; byteIndex += 8 {
+			for byteIndex := 8; byteIndex < loopBytes; byteIndex += 8 {
 				word = binary.BigEndian.Uint64(src[byteIndex:])
 				binary.BigEndian.PutUint64(dstRow[byteIndex:], ^(binary.BigEndian.Uint64(dstRow[byteIndex:]) ^ (carry | (word >> shift))))
 				carry = word << invShift
@@ -929,7 +942,7 @@ func (i *Image) composeWideGoTo(dst *Image, xByte, y int32, shift uint, op Compo
 			word := binary.BigEndian.Uint64(src)
 			binary.BigEndian.PutUint64(dstRow, (binary.BigEndian.Uint64(dstRow)&invFirstMask)|(word>>shift))
 			carry := word << invShift
-			for byteIndex := int32(8); byteIndex < loopBytes; byteIndex += 8 {
+			for byteIndex := 8; byteIndex < loopBytes; byteIndex += 8 {
 				word = binary.BigEndian.Uint64(src[byteIndex:])
 				binary.BigEndian.PutUint64(dstRow[byteIndex:], carry|(word>>shift))
 				carry = word << invShift
@@ -956,15 +969,15 @@ func (i *Image) composeWideGoTo(dst *Image, xByte, y int32, shift uint, op Compo
 func (i *Image) composeClipped64To(dst *Image, srcX, srcY, dstX, dstY, width, height int32, op ComposeOp) {
 	srcBit := uint(srcX & 7)
 	dstBit := uint(dstX & 7)
-	srcStride := i.stride
-	dstStride := dst.stride
+	srcStride := int(i.stride)
+	dstStride := int(dst.stride)
 	srcBuf := i.data[:len(i.data)+imageTailPadding]
 	dstBuf := dst.data[:len(dst.data)+imageTailPadding]
 	if width <= 56 {
 		srcMask := ^uint64(0) << uint(64-width)
 		dstMask := srcMask >> dstBit
-		srcOff := srcY*srcStride + (srcX >> 3)
-		dstOff := dstY*dstStride + (dstX >> 3)
+		srcOff := int(srcY)*srcStride + int(srcX>>3)
+		dstOff := int(dstY)*dstStride + int(dstX>>3)
 		switch op {
 		case ComposeOr:
 			for range height {
@@ -1020,23 +1033,23 @@ func (i *Image) composeClipped64To(dst *Image, srcX, srcY, dstX, dstY, width, he
 	alignedSrcX := srcX + headBits
 	alignedDstX := dstX + headBits
 	alignedW := width - headBits
-	sByte := alignedSrcX >> 3
+	sByte := int(alignedSrcX >> 3)
 	sShift := uint(alignedSrcX & 7)
-	dByte := alignedDstX >> 3
-	dstHeadByte := dstX >> 3
+	dByte := int(alignedDstX >> 3)
+	dstHeadByte := int(dstX >> 3)
 	if sShift == 0 {
-		fullBytes := alignedW >> 3
+		fullBytes := int(alignedW >> 3)
 		tailBits := alignedW & 7
 		tailMask := byte(0xff << uint(8-tailBits))
 		for r := int32(0); r < height; r++ {
 			curSrcY := srcY + r
 			curDstY := dstY + r
 			if headBits > 0 {
-				dstIdx := curDstY*dstStride + dstHeadByte
+				dstIdx := int(curDstY)*dstStride + dstHeadByte
 				dst.data[dstIdx] = composeByte(dst.data[dstIdx], i.readBits(srcX, curSrcY, headBits), headMask, op)
 			}
-			srcIdx := curSrcY*srcStride + sByte
-			dstIdx := curDstY*dstStride + dByte
+			srcIdx := int(curSrcY)*srcStride + sByte
+			dstIdx := int(curDstY)*dstStride + dByte
 			if fullBytes > 0 {
 				composeBytes(dst.data[dstIdx:dstIdx+fullBytes], i.data[srcIdx:srcIdx+fullBytes], op)
 			}
@@ -1047,7 +1060,7 @@ func (i *Image) composeClipped64To(dst *Image, srcX, srcY, dstX, dstY, width, he
 		return
 	}
 	invShift := 64 - sShift
-	loopBytes := (alignedW >> 6) << 3
+	loopBytes := int((alignedW >> 6) << 3)
 	remBits := alignedW & 63
 	var remMask uint64
 	if remBits != 0 {
@@ -1061,13 +1074,13 @@ func (i *Image) composeClipped64To(dst *Image, srcX, srcY, dstX, dstY, width, he
 			curSrcY := srcY + r
 			curDstY := dstY + r
 			if headBits > 0 {
-				dstIdx := curDstY*dstStride + dstHeadByte
+				dstIdx := int(curDstY)*dstStride + dstHeadByte
 				dst.data[dstIdx] = composeByte(dst.data[dstIdx], i.readBits(srcX, curSrcY, headBits), headMask, ComposeOr)
 			}
-			src := srcBuf[curSrcY*srcStride+sByte:]
-			dstRow := dstBuf[curDstY*dstStride+dByte:]
+			src := srcBuf[int(curSrcY)*srcStride+sByte:]
+			dstRow := dstBuf[int(curDstY)*dstStride+dByte:]
 			cur := binary.BigEndian.Uint64(src)
-			for byteIndex := int32(0); byteIndex < loopBytes; byteIndex += 8 {
+			for byteIndex := 0; byteIndex < loopBytes; byteIndex += 8 {
 				next := binary.BigEndian.Uint64(src[byteIndex+8:])
 				word := (cur << sShift) | (next >> invShift)
 				cur = next
@@ -1088,13 +1101,13 @@ func (i *Image) composeClipped64To(dst *Image, srcX, srcY, dstX, dstY, width, he
 			curSrcY := srcY + r
 			curDstY := dstY + r
 			if headBits > 0 {
-				dstIdx := curDstY*dstStride + dstHeadByte
+				dstIdx := int(curDstY)*dstStride + dstHeadByte
 				dst.data[dstIdx] = composeByte(dst.data[dstIdx], i.readBits(srcX, curSrcY, headBits), headMask, ComposeAnd)
 			}
-			src := srcBuf[curSrcY*srcStride+sByte:]
-			dstRow := dstBuf[curDstY*dstStride+dByte:]
+			src := srcBuf[int(curSrcY)*srcStride+sByte:]
+			dstRow := dstBuf[int(curDstY)*dstStride+dByte:]
 			cur := binary.BigEndian.Uint64(src)
-			for byteIndex := int32(0); byteIndex < loopBytes; byteIndex += 8 {
+			for byteIndex := 0; byteIndex < loopBytes; byteIndex += 8 {
 				next := binary.BigEndian.Uint64(src[byteIndex+8:])
 				word := (cur << sShift) | (next >> invShift)
 				cur = next
@@ -1115,13 +1128,13 @@ func (i *Image) composeClipped64To(dst *Image, srcX, srcY, dstX, dstY, width, he
 			curSrcY := srcY + r
 			curDstY := dstY + r
 			if headBits > 0 {
-				dstIdx := curDstY*dstStride + dstHeadByte
+				dstIdx := int(curDstY)*dstStride + dstHeadByte
 				dst.data[dstIdx] = composeByte(dst.data[dstIdx], i.readBits(srcX, curSrcY, headBits), headMask, ComposeXor)
 			}
-			src := srcBuf[curSrcY*srcStride+sByte:]
-			dstRow := dstBuf[curDstY*dstStride+dByte:]
+			src := srcBuf[int(curSrcY)*srcStride+sByte:]
+			dstRow := dstBuf[int(curDstY)*dstStride+dByte:]
 			cur := binary.BigEndian.Uint64(src)
-			for byteIndex := int32(0); byteIndex < loopBytes; byteIndex += 8 {
+			for byteIndex := 0; byteIndex < loopBytes; byteIndex += 8 {
 				next := binary.BigEndian.Uint64(src[byteIndex+8:])
 				word := (cur << sShift) | (next >> invShift)
 				cur = next
@@ -1142,13 +1155,13 @@ func (i *Image) composeClipped64To(dst *Image, srcX, srcY, dstX, dstY, width, he
 			curSrcY := srcY + r
 			curDstY := dstY + r
 			if headBits > 0 {
-				dstIdx := curDstY*dstStride + dstHeadByte
+				dstIdx := int(curDstY)*dstStride + dstHeadByte
 				dst.data[dstIdx] = composeByte(dst.data[dstIdx], i.readBits(srcX, curSrcY, headBits), headMask, ComposeXnor)
 			}
-			src := srcBuf[curSrcY*srcStride+sByte:]
-			dstRow := dstBuf[curDstY*dstStride+dByte:]
+			src := srcBuf[int(curSrcY)*srcStride+sByte:]
+			dstRow := dstBuf[int(curDstY)*dstStride+dByte:]
 			cur := binary.BigEndian.Uint64(src)
-			for byteIndex := int32(0); byteIndex < loopBytes; byteIndex += 8 {
+			for byteIndex := 0; byteIndex < loopBytes; byteIndex += 8 {
 				next := binary.BigEndian.Uint64(src[byteIndex+8:])
 				word := (cur << sShift) | (next >> invShift)
 				cur = next
@@ -1169,13 +1182,13 @@ func (i *Image) composeClipped64To(dst *Image, srcX, srcY, dstX, dstY, width, he
 			curSrcY := srcY + r
 			curDstY := dstY + r
 			if headBits > 0 {
-				dstIdx := curDstY*dstStride + dstHeadByte
+				dstIdx := int(curDstY)*dstStride + dstHeadByte
 				dst.data[dstIdx] = composeByte(dst.data[dstIdx], i.readBits(srcX, curSrcY, headBits), headMask, ComposeReplace)
 			}
-			src := srcBuf[curSrcY*srcStride+sByte:]
-			dstRow := dstBuf[curDstY*dstStride+dByte:]
+			src := srcBuf[int(curSrcY)*srcStride+sByte:]
+			dstRow := dstBuf[int(curDstY)*dstStride+dByte:]
 			cur := binary.BigEndian.Uint64(src)
-			for byteIndex := int32(0); byteIndex < loopBytes; byteIndex += 8 {
+			for byteIndex := 0; byteIndex < loopBytes; byteIndex += 8 {
 				next := binary.BigEndian.Uint64(src[byteIndex+8:])
 				word := (cur << sShift) | (next >> invShift)
 				cur = next
@@ -1198,6 +1211,7 @@ func (i *Image) composeClipped64To(dst *Image, srcX, srcY, dstX, dstY, width, he
 // 入参: dst 目标图像, xByte 目标字节横偏移, y 目标纵坐标, shift 位右移量, op 组合操作
 func (i *Image) composeUnalignedFallbackTo(dst *Image, xByte, y int32, shift uint, op ComposeOp) {
 	x := (xByte << 3) | int32(shift)
+	dstStride := int(dst.stride)
 	for srcY := int32(0); srcY < i.height; srcY++ {
 		dstY := y + srcY
 		for srcX := int32(0); srcX < i.width; {
@@ -1209,7 +1223,7 @@ func (i *Image) composeUnalignedFallbackTo(dst *Image, xByte, y int32, shift uin
 			bitShift := uint(8 - (dstX & 7) - count)
 			mask := byte((uint16(1<<count) - 1) << bitShift)
 			srcBits := i.readBits(srcX, srcY, count) << bitShift
-			dstIndex := dstY*dst.stride + (dstX >> 3)
+			dstIndex := int(dstY)*dstStride + int(dstX>>3)
 			dst.data[dstIndex] = composeByte(dst.data[dstIndex], srcBits, mask, op)
 			srcX += count
 		}
@@ -1220,7 +1234,7 @@ func (i *Image) composeUnalignedFallbackTo(dst *Image, xByte, y int32, shift uin
 // 入参: x 横坐标, y 纵坐标, count 位数
 // 返回: byte 位数据
 func (i *Image) readBits(x, y, count int32) byte {
-	index := y*i.stride + (x >> 3)
+	index := int(y)*int(i.stride) + int(x>>3)
 	shift := x & 7
 	bits := uint16(i.data[index]) << 8
 	if shift+count > 8 {
@@ -1353,14 +1367,10 @@ func (a *imageArena) hint(expectedSyms uint32) {
 // 入参: width 宽度, height 高度
 // 返回: *Image 图像
 func (a *imageArena) alloc(width, height int32) *Image {
-	if width <= 0 || height <= 0 {
+	size, stride, ok := imageDataSize(width, height)
+	if !ok {
 		return nil
 	}
-	stride := (width + 7) / 8
-	if stride <= 0 || height > (2147483647-imageTailPadding)/stride {
-		return nil
-	}
-	size := int(stride * height)
 	need := size + imageTailPadding
 	var data []byte
 	if need > symbolDataSlabMaxSize {

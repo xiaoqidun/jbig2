@@ -1075,6 +1075,7 @@ func (d *Decoder) decodeNext(native bool) (image.Image, error) {
 	if err := d.doc.stepToNextPage(); err != nil {
 		return nil, err
 	}
+	defer d.doc.releaseCurrentPage()
 	d.doc.pageIndex++
 	d.pageIndex = d.doc.pageIndex
 	if !native && d.doc.colorPage == nil && d.doc.budget != nil {
@@ -1095,7 +1096,6 @@ func (d *Decoder) decodeNext(native bool) (image.Image, error) {
 	} else {
 		img = d.doc.pageImage()
 	}
-	d.doc.releaseCurrentPage()
 	return img, nil
 }
 
