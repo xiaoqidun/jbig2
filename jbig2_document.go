@@ -21,14 +21,17 @@ import (
 	"image/color"
 	"io"
 	"math"
+	"sync"
 )
 
-// 段头、符号ID霍夫曼表与轻扫条目估算字节数常量
+// 段头、符号ID霍夫曼表、轻扫条目估算及单页区域并发阈值常量
 const (
-	headerEntryBytes      uint64 = 8
-	symbolCodeEntryBytes  uint64 = 20
-	segmentRefEntryBytes  uint64 = 5
-	scannedEntryBaseBytes uint64 = 128
+	headerEntryBytes        uint64 = 8
+	symbolCodeEntryBytes    uint64 = 20
+	segmentRefEntryBytes    uint64 = 5
+	scannedEntryBaseBytes   uint64 = 128
+	parallelRegionMinPixels uint64 = 4096
+	parallelRegionMaxBatch  int    = 64
 )
 
 // Result段解析与页面解码状态常量
@@ -79,6 +82,8 @@ type Document struct {
 	currentPageAssoc uint32
 	pageIndex        uint32
 	knownPageCount   uint32
+	workers          int
+	regionOut        *regionDecodeResult
 }
 
 // PageInfo 页面信息段中的元数据
@@ -125,6 +130,30 @@ type pageDecodeResult struct {
 	pageInfo  *PageInfo
 	outBytes  uint64
 	peakBytes uint64
+	err       error
+}
+
+// regionBatchItem 单页并发立即区域段任务元数据
+type regionBatchItem struct {
+	seg        *Segment
+	dataOffset uint32
+	groupedIdx int
+}
+
+// regionDecodeJob 单页并发区域段解码工作项
+type regionDecodeJob struct {
+	item regionBatchItem
+	slot chan regionDecodeResult
+}
+
+// regionDecodeResult 单页并发区域段解码结果
+type regionDecodeResult struct {
+	ri        RegionInfo
+	img       *Image
+	rect      Rect
+	hasRect   bool
+	peakBytes uint64
+	ret       Result
 	err       error
 }
 
@@ -215,6 +244,60 @@ func isPageRegionSegmentType(segType uint8) bool {
 	}
 }
 
+// isParallelImmediateRegionSeg 判断段是否为可并发解码至独立子位图的定长立即区域段
+// 入参: seg 段
+// 返回: bool 是否允许参与单页区域并发解码
+func isParallelImmediateRegionSeg(seg *Segment) bool {
+	if seg == nil || seg.DataLength == 0 || seg.DataLength == 0xFFFFFFFF {
+		return false
+	}
+	switch seg.Flags.Type {
+	case 6, 7, 22, 23, 38, 39:
+		return true
+	case 42, 43:
+		return seg.ReferredToSegmentCount > 0
+	default:
+		return false
+	}
+}
+
+// peekRegionPixels 预读立即区域段头17字节提取区域像素数，跳过彩色或非法尺寸区域
+// 入参: data 原始段数据切片, dataOffset 段数据偏移, dataLen 段数据长度, littleEndian 是否小端序
+// 返回: uint64 区域像素数, bool 是否可进入黑白并发批
+func peekRegionPixels(data []byte, dataOffset, dataLen uint32, littleEndian bool) (uint64, bool) {
+	if dataLen < 17 || uint64(dataOffset)+uint64(dataLen) > uint64(len(data)) {
+		return 0, false
+	}
+	raw := data[dataOffset : dataOffset+17]
+	if raw[16]&0x08 != 0 {
+		return 0, false
+	}
+	w := readUint32(raw[0:4], littleEndian)
+	h := readUint32(raw[4:8], littleEndian)
+	if w == 0 || h == 0 || w > 0x7FFFFFFF || h > 0x7FFFFFFF {
+		return 0, false
+	}
+	return uint64(w) * uint64(h), true
+}
+
+// releaseSegmentPooledContexts 清空并归还段持有的池化算术解码上下文数组
+// 入参: seg 段
+func releaseSegmentPooledContexts(seg *Segment) {
+	if seg == nil {
+		return
+	}
+	if seg.gbContextsPooled != nil {
+		releaseArithCtx(seg.gbContextsPooled)
+		seg.gbContextsPooled = nil
+	}
+	if seg.grContextsPooled != nil {
+		releaseArithCtx(seg.grContextsPooled)
+		seg.grContextsPooled = nil
+	}
+	seg.GBContexts = nil
+	seg.GRContexts = nil
+}
+
 // cloneSegmentHeader 复制段头只读元数据用于单页独立解码
 // 入参: src 源段头
 // 返回: *Segment 干净的段副本
@@ -233,6 +316,21 @@ func cloneSegmentHeader(src *Segment) *Segment {
 		State:                    JBig2SegmentDataUnparsed,
 		ResultType:               JBig2VoidPointer,
 	}
+}
+
+// refsHitDropped 检查段是否引用了批内已释放的延迟释放段
+// 入参: seg 候选段, dropped 排除集合
+// 返回: bool 是否冲突
+func refsHitDropped(seg *Segment, dropped map[uint32]bool) bool {
+	if len(dropped) == 0 {
+		return false
+	}
+	for _, refNum := range seg.ReferredToSegmentNumbers {
+		if dropped[refNum] {
+			return true
+		}
+	}
+	return false
 }
 
 // attachDocument 为页面文档构造共享只读全局段索引的轻量外壳
@@ -528,8 +626,7 @@ func (d *Document) releaseSegmentData(seg *Segment) {
 	seg.PatternDict = nil
 	seg.SymbolDict = nil
 	seg.HuffmanTable = nil
-	seg.GBContexts = nil
-	seg.GRContexts = nil
+	releaseSegmentPooledContexts(seg)
 	seg.retainBits = nil
 	seg.ReferredToSegmentNumbers = nil
 	seg.released = true
@@ -799,8 +896,9 @@ func (d *Document) ParseSegmentData(segment *Segment) Result {
 		d.stream.AddOffset(segment.DataLength)
 		ret = ResultSuccess
 	}
-	if ret == ResultSuccess {
+	if ret == ResultSuccess && d.regionOut == nil {
 		if err := d.chargeSegmentMemory(segment); err != nil {
+			d.releaseSegmentData(segment)
 			return d.fail(err)
 		}
 	}
@@ -1018,6 +1116,15 @@ func (d *Document) DecodeSequential() Result {
 				return ret
 			}
 			d.offset = d.stream.GetOffset()
+			if regionWorkers := d.effectiveRegionWorkers(); regionWorkers > 1 {
+				if batch, ok := d.collectSequentialRegionBatch(d.segment, d.offset); ok {
+					d.segment = nil
+					if bRet := d.decodeImmediateRegionBatch(batch, regionWorkers, false, true); bRet != ResultSuccess {
+						return bRet
+					}
+					continue
+				}
+			}
 		}
 		ret := d.ParseSegmentData(d.segment)
 		if ret == ResultEndReached || ret == ResultPageCompleted {
@@ -1082,6 +1189,14 @@ func (d *Document) decodeGrouped() Result {
 		if seg.DataLength == 0 && seg.Flags.Type != 49 {
 			d.groupedIndex++
 			continue
+		}
+		if regionWorkers := d.effectiveRegionWorkers(); regionWorkers > 1 {
+			if batch, ok := d.collectGroupedRegionBatch(); ok {
+				if bRet := d.decodeImmediateRegionBatch(batch, regionWorkers, true, false); bRet != ResultSuccess {
+					return bRet
+				}
+				continue
+			}
 		}
 		d.stream.SetOffset(d.groupedOffset)
 		d.segment = seg
@@ -1294,26 +1409,13 @@ func (d *Document) parseSymbolDict(segment *Segment) Result {
 			grContextSize = 8192
 		}
 	}
-	var gbContexts, grContexts []ArithCtx
 	contextUsed := (flags & 0x0100) != 0
 	contextRetain := (flags & 0x0200) != 0
-	if contextRetain {
-		if gbContextSize > 0 {
-			gbContexts = make([]ArithCtx, gbContextSize)
-		}
-		if grContextSize > 0 {
-			grContexts = make([]ArithCtx, grContextSize)
-		}
-	} else {
-		var gbPooled, grPooled any
-		gbContexts, gbPooled = acquireArithCtx(gbContextSize)
-		if gbPooled != nil {
-			defer releaseArithCtx(gbPooled)
-		}
-		grContexts, grPooled = acquireArithCtx(grContextSize)
-		if grPooled != nil {
-			defer releaseArithCtx(grPooled)
-		}
+	gbContexts, gbPooled := acquireArithCtx(gbContextSize)
+	grContexts, grPooled := acquireArithCtx(grContextSize)
+	if !contextRetain {
+		defer releaseArithCtx(gbPooled)
+		defer releaseArithCtx(grPooled)
 	}
 	if contextUsed {
 		for i := len(refNumbers) - 1; i >= 0; i-- {
@@ -1345,11 +1447,17 @@ func (d *Document) parseSymbolDict(segment *Segment) Result {
 		d.stream.AddOffset(2)
 	}
 	if err != nil {
+		if contextRetain {
+			releaseArithCtx(gbPooled)
+			releaseArithCtx(grPooled)
+		}
 		return d.fail(err)
 	}
 	if contextRetain {
 		segment.GBContexts = gbContexts
 		segment.GRContexts = grContexts
+		segment.gbContextsPooled = gbPooled
+		segment.grContextsPooled = grPooled
 	}
 	segment.ResultType = JBig2SymbolDictPointer
 	return ResultSuccess
@@ -1599,6 +1707,10 @@ func (d *Document) parseTextRegion(segment *Segment) Result {
 	if result != ResultFailure || checkContext(d.ctx) != nil || errors.Is(d.err, ErrLimitExceeded) || start.GetByteLeft() < 19 ||
 		readUint16(start.data[start.GetOffset()+17:], start.littleEndian)&1 == 0 {
 		return result
+	}
+	if d.regionOut != nil && d.regionOut.img != nil {
+		releasePooledImage(d.regionOut.img)
+		d.regionOut.img = nil
 	}
 	d.err = nil
 	*d.stream = start
@@ -1907,7 +2019,11 @@ func (d *Document) parseTextRegionData(segment *Segment, includeRunCode bool) Re
 			if tmp == nil {
 				return ResultFailure
 			}
-			defer releasePooledImage(tmp)
+			if d.regionOut != nil {
+				d.regionOut.img = tmp
+			} else {
+				defer releasePooledImage(tmp)
+			}
 			if pTRD.SBDEFPIXEL {
 				tmp.Fill(true)
 			}
@@ -1933,6 +2049,11 @@ func (d *Document) parseTextRegionData(segment *Segment, includeRunCode bool) Re
 	}
 	if err != nil || img == nil {
 		return d.fail(err)
+	}
+	if immediate && d.regionOut != nil {
+		d.regionOut.ri = ri
+		d.regionOut.img = img
+		return ResultSuccess
 	}
 	d.referenceColors = d.referenceColors || referenceColors
 	if immediate {
@@ -2111,7 +2232,11 @@ func (d *Document) parseHalftoneRegion(segment *Segment) Result {
 			if tmp == nil {
 				return ResultFailure
 			}
-			defer releasePooledImage(tmp)
+			if d.regionOut != nil {
+				d.regionOut.img = tmp
+			} else {
+				defer releasePooledImage(tmp)
+			}
 			if pHRD.HDEFPIXEL {
 				tmp.Fill(true)
 			}
@@ -2142,6 +2267,11 @@ func (d *Document) parseHalftoneRegion(segment *Segment) Result {
 		d.stream.AddOffset(2)
 	}
 	if immediate {
+		if d.regionOut != nil {
+			d.regionOut.ri = ri
+			d.regionOut.img = img
+			return ResultSuccess
+		}
 		if !directToPage {
 			if err := d.expandPageForRegion(&ri); err != nil {
 				return d.fail(err)
@@ -2264,7 +2394,11 @@ func (d *Document) parseGenericRegion(segment *Segment) Result {
 			if tmp == nil {
 				return ResultFailure
 			}
-			defer releasePooledImage(tmp)
+			if d.regionOut != nil {
+				d.regionOut.img = tmp
+			} else {
+				defer releasePooledImage(tmp)
+			}
 			target = tmp
 		}
 	}
@@ -2320,6 +2454,13 @@ func (d *Document) parseGenericRegion(segment *Segment) Result {
 		paintColorMask(colorImg, img, 0, 0, foreground)
 	}
 	if immediate {
+		if d.regionOut != nil {
+			d.regionOut.ri = ri
+			d.regionOut.img = img
+			d.regionOut.rect = pGRD.GetReplaceRect()
+			d.regionOut.hasRect = true
+			return ResultSuccess
+		}
 		if !direct {
 			if err := d.expandPageForRegion(&ri); err != nil {
 				return d.fail(err)
@@ -2454,7 +2595,11 @@ func (d *Document) parseGenericRefinementRegion(segment *Segment) Result {
 			if tmp == nil {
 				return ResultFailure
 			}
-			defer releasePooledImage(tmp)
+			if d.regionOut != nil {
+				d.regionOut.img = tmp
+			} else {
+				defer releasePooledImage(tmp)
+			}
 			target = tmp
 		}
 		img, err = pGRRD.decodeIntoClean(&arithDecoder, grContexts, target)
@@ -2468,6 +2613,11 @@ func (d *Document) parseGenericRefinementRegion(segment *Segment) Result {
 	d.stream.AlignByte()
 	d.stream.AddOffset(2)
 	if immediate {
+		if d.regionOut != nil {
+			d.regionOut.ri = ri
+			d.regionOut.img = img
+			return ResultSuccess
+		}
 		if !directToPage {
 			if err := d.expandPageForRegion(&ri); err != nil {
 				return d.fail(err)
@@ -2985,6 +3135,14 @@ func (d *Document) predecodePlanGlobals(plan *multiPagePlan) (*Globals, []*Segme
 			}
 		}
 	}
+	globalOK := false
+	defer func() {
+		if !globalOK {
+			for _, s := range gdoc.segmentList {
+				gdoc.releaseSegmentData(s)
+			}
+		}
+	}()
 	for idx := range plan.globalSegs {
 		if err := checkContext(d.ctx); err != nil {
 			return nil, nil, 0, false, err
@@ -3032,6 +3190,7 @@ func (d *Document) predecodePlanGlobals(plan *multiPagePlan) (*Globals, []*Segme
 	if gBudget.usedMemory > baseUsed {
 		addedMem = gBudget.usedMemory - baseUsed
 	}
+	globalOK = true
 	return &Globals{
 		segmentList:  mergedList,
 		segmentIndex: mergedIndex,
@@ -3040,9 +3199,9 @@ func (d *Document) predecodePlanGlobals(plan *multiPagePlan) (*Globals, []*Segme
 }
 
 // decodePlanPage 在隔离文档上下文中解码单个页面的段集合并产出结果图像或打包位图
-// 入参: ctx 上下文, sharedGlobals 共享只读全局段, pageSegs 本页段集合, packed 是否返回1位打包位图, budget 单页内存预算
+// 入参: ctx 上下文, sharedGlobals 共享只读全局段, pageSegs 本页段集合, packed 是否返回1位打包位图, budget 单页内存预算, regionWorkers 页内区域并发核数
 // 返回: pageDecodeResult 页面解码结果
-func (d *Document) decodePlanPage(ctx context.Context, sharedGlobals *Globals, pageSegs []scannedSegment, packed bool, budget *decodeBudget) pageDecodeResult {
+func (d *Document) decodePlanPage(ctx context.Context, sharedGlobals *Globals, pageSegs []scannedSegment, packed bool, budget *decodeBudget, regionWorkers int) pageDecodeResult {
 	pStream := NewBitStream(d.stream.data, 0)
 	pStream.SetLittleEndian(d.stream.littleEndian)
 	pdoc := &Document{
@@ -3054,6 +3213,7 @@ func (d *Document) decodePlanPage(ctx context.Context, sharedGlobals *Globals, p
 		retainPage:    packed,
 		ctx:           ctx,
 		budget:        budget,
+		workers:       regionWorkers,
 	}
 	if d.Grouped {
 		pdoc.groupedLastRef = make(map[uint32]int)
@@ -3063,15 +3223,33 @@ func (d *Document) decodePlanPage(ctx context.Context, sharedGlobals *Globals, p
 			}
 		}
 	}
-	defer pdoc.releaseCurrentPage()
-	for idx := range pageSegs {
+	defer func() {
+		pdoc.releaseCurrentPage()
+		for _, seg := range pdoc.segmentList {
+			releaseSegmentPooledContexts(seg)
+		}
+	}()
+	for idx := 0; idx < len(pageSegs); {
 		if err := checkContext(ctx); err != nil {
 			return pageDecodeResult{err: err}
+		}
+		if rw := pdoc.effectiveRegionWorkers(); rw > 1 {
+			if batch, ok := pdoc.collectPlanRegionBatch(pageSegs, idx); ok {
+				if bRet := pdoc.decodeImmediateRegionBatch(batch, rw, d.Grouped, true); bRet != ResultSuccess {
+					if pdoc.err != nil {
+						return pageDecodeResult{err: pdoc.err}
+					}
+					return pageDecodeResult{err: errors.New("decoding failed")}
+				}
+				idx += len(batch)
+				continue
+			}
 		}
 		entry := &pageSegs[idx]
 		seg := cloneSegmentHeader(&entry.seg)
 		if d.Grouped && seg.DataLength == 0 && seg.Flags.Type != 49 {
 			pdoc.addSegment(seg)
+			idx++
 			continue
 		}
 		pdoc.stream.SetOffset(entry.dataOffset)
@@ -3093,6 +3271,7 @@ func (d *Document) decodePlanPage(ctx context.Context, sharedGlobals *Globals, p
 		} else {
 			pdoc.releaseDeferredNonRetained(seg, -1)
 		}
+		idx++
 	}
 	if pdoc.page == nil {
 		return pageDecodeResult{err: errors.New("page completed but no image found")}
@@ -3131,4 +3310,516 @@ func (d *Document) decodePlanPage(ctx context.Context, sharedGlobals *Globals, p
 	peak := max(budget.peakMemory, outBytes)
 	pdoc.releaseCurrentPage()
 	return pageDecodeResult{img: img, pageInfo: pi, outBytes: outBytes, peakBytes: peak}
+}
+
+// effectiveRegionWorkers 返回当前文档可用于单页区域段并发解码的核数
+// 返回: int 并发核数
+func (d *Document) effectiveRegionWorkers() int {
+	if !d.inPage || d.colorPage != nil || d.page == nil || len(d.pageInfoList) == 0 || d.regionOut != nil {
+		return 1
+	}
+	return resolveWorkers(d.workers)
+}
+
+// recordBatchDroppedRefs 将段触发延迟释放且无后续分组引用的段号记录到排除集合
+// 入参: seg 当前段, groupedIdx 分组模式段索引，顺序模式为-1, dropped 排除集合
+// 返回: map[uint32]bool 更新后的排除集合
+func (d *Document) recordBatchDroppedRefs(seg *Segment, groupedIdx int, dropped map[uint32]bool) map[uint32]bool {
+	if seg == nil || len(seg.retainBits) == 0 || d.segmentIndex == nil {
+		return dropped
+	}
+	for i, refNum := range seg.ReferredToSegmentNumbers {
+		if i >= len(seg.retainBits) || seg.retainBits[i] {
+			continue
+		}
+		refSeg := d.segmentIndex[refNum]
+		if refSeg == nil || !refSeg.Flags.DeferredNonRetain || refSeg.released {
+			continue
+		}
+		if groupedIdx >= 0 && d.groupedLastRef != nil {
+			if lastIdx, ok := d.groupedLastRef[refNum]; ok && groupedIdx < lastIdx {
+				continue
+			}
+		}
+		if dropped == nil {
+			dropped = make(map[uint32]bool)
+		}
+		dropped[refNum] = true
+	}
+	return dropped
+}
+
+// collectSequentialRegionBatch 顺序模式下以只读扫描流向前探测连续可并发的定长立即区域段批次
+// 入参: first 已解析段头的首个段, firstOffset 首个段数据偏移
+// 返回: []regionBatchItem 批次列表, bool 是否满足并发条件
+func (d *Document) collectSequentialRegionBatch(first *Segment, firstOffset uint32) ([]regionBatchItem, bool) {
+	if !isParallelImmediateRegionSeg(first) || d.budget.checkSegmentLength(first.DataLength) != nil {
+		return nil, false
+	}
+	totalLen := uint32(len(d.stream.data))
+	if first.DataLength > totalLen-firstOffset {
+		return nil, false
+	}
+	px, ok := peekRegionPixels(d.stream.data, firstOffset, first.DataLength, d.stream.littleEndian)
+	if !ok {
+		return nil, false
+	}
+	nextOff := firstOffset + first.DataLength
+	if nextOff >= totalLen {
+		return nil, false
+	}
+	scanStream := NewBitStream(d.stream.data, 0)
+	scanStream.SetOffset(nextOff)
+	scanStream.SetLittleEndian(d.stream.littleEndian)
+	scanDoc := &Document{
+		stream:       scanStream,
+		randomAccess: d.randomAccess,
+		ctx:          d.ctx,
+		budget:       d.budget,
+	}
+	second := NewSegment()
+	if scanDoc.ParseSegmentHeader(second) != ResultSuccess || !isParallelImmediateRegionSeg(second) ||
+		second.PageAssociation != first.PageAssociation || d.budget.checkSegmentLength(second.DataLength) != nil {
+		return nil, false
+	}
+	secondOff := scanStream.GetOffset()
+	if second.DataLength > totalLen-secondOff {
+		return nil, false
+	}
+	px2, ok := peekRegionPixels(d.stream.data, secondOff, second.DataLength, d.stream.littleEndian)
+	if !ok {
+		return nil, false
+	}
+	dropped := d.recordBatchDroppedRefs(first, -1, nil)
+	if refsHitDropped(second, dropped) {
+		return nil, false
+	}
+	batchNums := map[uint32]bool{first.Number: true}
+	if refsHitDropped(second, batchNums) {
+		return nil, false
+	}
+	batchNums[second.Number] = true
+	batch := make([]regionBatchItem, 0, 8)
+	batch = append(batch, regionBatchItem{seg: first, dataOffset: firstOffset, groupedIdx: -1})
+	batch = append(batch, regionBatchItem{seg: second, dataOffset: secondOff, groupedIdx: -1})
+	totalPixels := px + px2
+	dropped = d.recordBatchDroppedRefs(second, -1, dropped)
+	scanStream.SetOffset(secondOff + second.DataLength)
+	for len(batch) < parallelRegionMaxBatch && scanStream.GetByteLeft() > 0 {
+		cand := NewSegment()
+		if scanDoc.ParseSegmentHeader(cand) != ResultSuccess || !isParallelImmediateRegionSeg(cand) ||
+			cand.PageAssociation != first.PageAssociation || d.budget.checkSegmentLength(cand.DataLength) != nil {
+			break
+		}
+		candOff := scanStream.GetOffset()
+		if cand.DataLength > totalLen-candOff || refsHitDropped(cand, dropped) || refsHitDropped(cand, batchNums) {
+			break
+		}
+		cpx, ok := peekRegionPixels(d.stream.data, candOff, cand.DataLength, d.stream.littleEndian)
+		if !ok {
+			break
+		}
+		batchNums[cand.Number] = true
+		batch = append(batch, regionBatchItem{seg: cand, dataOffset: candOff, groupedIdx: -1})
+		totalPixels += cpx
+		dropped = d.recordBatchDroppedRefs(cand, -1, dropped)
+		scanStream.SetOffset(candOff + cand.DataLength)
+	}
+	if totalPixels < parallelRegionMinPixels {
+		return nil, false
+	}
+	return batch, true
+}
+
+// collectGroupedRegionBatch 分组模式下从当前索引收集连续可并发的定长立即区域段批次
+// 返回: []regionBatchItem 批次列表, bool 是否满足并发条件
+func (d *Document) collectGroupedRegionBatch() ([]regionBatchItem, bool) {
+	if d.groupedIndex+1 >= len(d.segmentList) {
+		return nil, false
+	}
+	first := d.segmentList[d.groupedIndex]
+	if !isParallelImmediateRegionSeg(first) || d.budget.checkSegmentLength(first.DataLength) != nil {
+		return nil, false
+	}
+	totalLen := uint32(len(d.stream.data))
+	curOff := d.groupedOffset
+	if first.DataLength > totalLen-curOff {
+		return nil, false
+	}
+	px, ok := peekRegionPixels(d.stream.data, curOff, first.DataLength, d.stream.littleEndian)
+	if !ok {
+		return nil, false
+	}
+	secondIdx := d.groupedIndex + 1
+	second := d.segmentList[secondIdx]
+	secondOff := curOff + first.DataLength
+	if !isParallelImmediateRegionSeg(second) || second.PageAssociation != first.PageAssociation ||
+		d.budget.checkSegmentLength(second.DataLength) != nil || second.DataLength > totalLen-secondOff {
+		return nil, false
+	}
+	px2, ok := peekRegionPixels(d.stream.data, secondOff, second.DataLength, d.stream.littleEndian)
+	if !ok {
+		return nil, false
+	}
+	dropped := d.recordBatchDroppedRefs(first, d.groupedIndex, nil)
+	if refsHitDropped(second, dropped) {
+		return nil, false
+	}
+	batchNums := map[uint32]bool{first.Number: true}
+	if refsHitDropped(second, batchNums) {
+		return nil, false
+	}
+	batchNums[second.Number] = true
+	batch := make([]regionBatchItem, 0, 8)
+	batch = append(batch, regionBatchItem{seg: first, dataOffset: curOff, groupedIdx: d.groupedIndex})
+	batch = append(batch, regionBatchItem{seg: second, dataOffset: secondOff, groupedIdx: secondIdx})
+	totalPixels := px + px2
+	dropped = d.recordBatchDroppedRefs(second, secondIdx, dropped)
+	curOff = secondOff + second.DataLength
+	for idx := secondIdx + 1; idx < len(d.segmentList) && len(batch) < parallelRegionMaxBatch; idx++ {
+		cand := d.segmentList[idx]
+		if !isParallelImmediateRegionSeg(cand) || cand.PageAssociation != first.PageAssociation ||
+			d.budget.checkSegmentLength(cand.DataLength) != nil || cand.DataLength > totalLen-curOff ||
+			refsHitDropped(cand, dropped) || refsHitDropped(cand, batchNums) {
+			break
+		}
+		cpx, ok := peekRegionPixels(d.stream.data, curOff, cand.DataLength, d.stream.littleEndian)
+		if !ok {
+			break
+		}
+		batchNums[cand.Number] = true
+		batch = append(batch, regionBatchItem{seg: cand, dataOffset: curOff, groupedIdx: idx})
+		totalPixels += cpx
+		dropped = d.recordBatchDroppedRefs(cand, idx, dropped)
+		curOff += cand.DataLength
+	}
+	if totalPixels < parallelRegionMinPixels {
+		return nil, false
+	}
+	return batch, true
+}
+
+// collectPlanRegionBatch 多页计划单页解码中从当前索引收集连续可并发的定长立即区域段批次
+// 入参: pageSegs 本页扫描段列表, startIdx 起始索引
+// 返回: []regionBatchItem 批次列表, bool 是否满足并发条件
+func (d *Document) collectPlanRegionBatch(pageSegs []scannedSegment, startIdx int) ([]regionBatchItem, bool) {
+	if startIdx+1 >= len(pageSegs) {
+		return nil, false
+	}
+	e0 := &pageSegs[startIdx]
+	if !isParallelImmediateRegionSeg(&e0.seg) || d.budget.checkSegmentLength(e0.seg.DataLength) != nil {
+		return nil, false
+	}
+	totalLen := uint32(len(d.stream.data))
+	if e0.seg.DataLength > totalLen-e0.dataOffset {
+		return nil, false
+	}
+	px, ok := peekRegionPixels(d.stream.data, e0.dataOffset, e0.seg.DataLength, d.stream.littleEndian)
+	if !ok {
+		return nil, false
+	}
+	e1 := &pageSegs[startIdx+1]
+	if !isParallelImmediateRegionSeg(&e1.seg) || e1.seg.PageAssociation != e0.seg.PageAssociation ||
+		d.budget.checkSegmentLength(e1.seg.DataLength) != nil || e1.seg.DataLength > totalLen-e1.dataOffset {
+		return nil, false
+	}
+	px2, ok := peekRegionPixels(d.stream.data, e1.dataOffset, e1.seg.DataLength, d.stream.littleEndian)
+	if !ok {
+		return nil, false
+	}
+	gIdx0, gIdx1 := -1, -1
+	if d.Grouped {
+		gIdx0, gIdx1 = startIdx, startIdx+1
+	}
+	dropped := d.recordBatchDroppedRefs(&e0.seg, gIdx0, nil)
+	if refsHitDropped(&e1.seg, dropped) {
+		return nil, false
+	}
+	batchNums := map[uint32]bool{e0.seg.Number: true}
+	if refsHitDropped(&e1.seg, batchNums) {
+		return nil, false
+	}
+	batchNums[e1.seg.Number] = true
+	batch := make([]regionBatchItem, 0, 8)
+	batch = append(batch, regionBatchItem{seg: cloneSegmentHeader(&e0.seg), dataOffset: e0.dataOffset, groupedIdx: gIdx0})
+	batch = append(batch, regionBatchItem{seg: cloneSegmentHeader(&e1.seg), dataOffset: e1.dataOffset, groupedIdx: gIdx1})
+	totalPixels := px + px2
+	dropped = d.recordBatchDroppedRefs(&e1.seg, gIdx1, dropped)
+	for idx := startIdx + 2; idx < len(pageSegs) && len(batch) < parallelRegionMaxBatch; idx++ {
+		en := &pageSegs[idx]
+		if !isParallelImmediateRegionSeg(&en.seg) || en.seg.PageAssociation != e0.seg.PageAssociation ||
+			d.budget.checkSegmentLength(en.seg.DataLength) != nil || en.seg.DataLength > totalLen-en.dataOffset ||
+			refsHitDropped(&en.seg, dropped) || refsHitDropped(&en.seg, batchNums) {
+			break
+		}
+		cpx, ok := peekRegionPixels(d.stream.data, en.dataOffset, en.seg.DataLength, d.stream.littleEndian)
+		if !ok {
+			break
+		}
+		gIdx := -1
+		if d.Grouped {
+			gIdx = idx
+		}
+		batchNums[en.seg.Number] = true
+		batch = append(batch, regionBatchItem{seg: cloneSegmentHeader(&en.seg), dataOffset: en.dataOffset, groupedIdx: gIdx})
+		totalPixels += cpx
+		dropped = d.recordBatchDroppedRefs(&en.seg, gIdx, dropped)
+	}
+	if totalPixels < parallelRegionMinPixels {
+		return nil, false
+	}
+	return batch, true
+}
+
+// decodeImmediateRegionWorker 在只读隔离文档视图中将单个立即区域段解码到池化子位图
+// 入参: ctx 上下文, item 区域任务项, limits 单工作协程预算上限, baseSegList 批初只读段列表, baseSegIndex 批初只读段索引
+// 返回: regionDecodeResult 子位图与区域元数据结果
+func (d *Document) decodeImmediateRegionWorker(ctx context.Context, item regionBatchItem, limits Limits, baseSegList []*Segment, baseSegIndex map[uint32]*Segment) regionDecodeResult {
+	wBudget := newDecodeBudget(limits)
+	wStream := NewBitStream(d.stream.data[:item.dataOffset+item.seg.DataLength], 0)
+	wStream.SetOffset(item.dataOffset)
+	wStream.SetLittleEndian(d.stream.littleEndian)
+	var wGlobal *Document
+	if d.globalContext != nil {
+		wGlobal = &Document{
+			segmentList:  d.globalContext.segmentList,
+			segmentIndex: d.globalContext.segmentIndex,
+			ctx:          ctx,
+			budget:       wBudget,
+		}
+	}
+	var out regionDecodeResult
+	wdoc := &Document{
+		stream:        wStream,
+		globalContext: wGlobal,
+		segmentList:   baseSegList,
+		segmentIndex:  baseSegIndex,
+		randomAccess:  d.randomAccess,
+		Grouped:       d.Grouped,
+		inPage:        true,
+		ctx:           ctx,
+		budget:        wBudget,
+		regionOut:     &out,
+	}
+	out.ret = wdoc.ParseSegmentData(item.seg)
+	out.err = wdoc.err
+	out.peakBytes = wBudget.peakMemory
+	if out.ret != ResultSuccess && out.img != nil {
+		releasePooledImage(out.img)
+		out.img = nil
+	}
+	return out
+}
+
+// decodeImmediateRegionBatch 并发解码一批无依赖立即区域段至池化子位图，并严格按原段序合成到当前页面
+// 入参: batch 连续立即区域段批次, workers 并发上限, grouped 是否分组模式, addSeg 是否需要向文档追加段
+// 返回: Result 执行状态
+func (d *Document) decodeImmediateRegionBatch(batch []regionBatchItem, workers int, grouped bool, addSeg bool) Result {
+	active := min(workers, len(batch))
+	var limits Limits
+	var avail uint64
+	if d.budget != nil {
+		limits = d.budget.limits
+		if limits.MaxMemoryBytes > d.budget.usedMemory {
+			avail = limits.MaxMemoryBytes - d.budget.usedMemory
+		}
+	} else {
+		limits = (Limits{}).normalized()
+		avail = limits.MaxMemoryBytes
+	}
+	commitItem := func(item regionBatchItem) {
+		nextOff := item.dataOffset + item.seg.DataLength
+		d.stream.SetOffset(nextOff)
+		if addSeg {
+			d.addSegment(item.seg)
+		}
+		if grouped {
+			d.groupedOffset = nextOff
+			d.releaseDeferredNonRetained(item.seg, item.groupedIdx)
+			d.groupedIndex = item.groupedIdx + 1
+		} else {
+			d.releaseDeferredNonRetained(item.seg, -1)
+		}
+	}
+	decodeItemSequential := func(item regionBatchItem) Result {
+		d.stream.SetOffset(item.dataOffset)
+		d.offset = item.dataOffset
+		d.segment = item.seg
+		ret := d.ParseSegmentData(item.seg)
+		d.segment = nil
+		if ret != ResultSuccess {
+			return ret
+		}
+		commitItem(item)
+		return ResultSuccess
+	}
+	if active < 2 || avail < uint64(active) {
+		for _, item := range batch {
+			if ret := decodeItemSequential(item); ret != ResultSuccess {
+				return ret
+			}
+		}
+		return ResultSuccess
+	}
+	baseSegList := d.segmentList
+	if grouped && !addSeg && d.groupedIndex <= len(baseSegList) {
+		baseSegList = baseSegList[:d.groupedIndex]
+	}
+	baseSegIndex := d.segmentIndex
+	perWorkerLimits := limits
+	perWorkerLimits.MaxMemoryBytes = max(uint64(1), avail/uint64(active))
+	workCtx, cancel := context.WithCancel(d.ctx)
+	jobs := make(chan regionDecodeJob, active)
+	slots := make([]chan regionDecodeResult, active)
+	for i := range slots {
+		slots[i] = make(chan regionDecodeResult, 1)
+	}
+	var wg sync.WaitGroup
+	wg.Add(active)
+	for range active {
+		go func() {
+			defer wg.Done()
+			for job := range jobs {
+				job.slot <- d.decodeImmediateRegionWorker(workCtx, job.item, perWorkerLimits, baseSegList, baseSegIndex)
+			}
+		}()
+	}
+	workersStopped := false
+	stopWorkers := func() {
+		if workersStopped {
+			return
+		}
+		workersStopped = true
+		cancel()
+		close(jobs)
+		wg.Wait()
+		for i := range slots {
+			select {
+			case left := <-slots[i]:
+				if left.img != nil {
+					releasePooledImage(left.img)
+				}
+			default:
+			}
+		}
+	}
+	committed := 0
+	completed := 0
+	commitPending := func() {
+		for committed < completed {
+			commitItem(batch[committed])
+			committed++
+		}
+	}
+	defer func() {
+		stopWorkers()
+		commitPending()
+	}()
+	nextSubmit := 0
+	for ; nextSubmit < active; nextSubmit++ {
+		jobs <- regionDecodeJob{item: batch[nextSubmit], slot: slots[nextSubmit]}
+	}
+	for i := 0; i < len(batch); i++ {
+		item := batch[i]
+		if workersStopped {
+			if ret := decodeItemSequential(item); ret != ResultSuccess {
+				return ret
+			}
+			committed = i + 1
+			completed = i + 1
+			continue
+		}
+		res := <-slots[i%active]
+		if ctxErr := checkContext(d.ctx); ctxErr != nil {
+			if res.img != nil {
+				releasePooledImage(res.img)
+			}
+			return d.fail(ctxErr)
+		}
+		if res.ret != ResultSuccess && errors.Is(res.err, ErrLimitExceeded) && d.budget != nil {
+			if res.img != nil {
+				releasePooledImage(res.img)
+			}
+			stopWorkers()
+			commitPending()
+			rem := uint64(0)
+			if d.budget.limits.MaxMemoryBytes > d.budget.usedMemory {
+				rem = d.budget.limits.MaxMemoryBytes - d.budget.usedMemory
+			}
+			if rem > perWorkerLimits.MaxMemoryBytes {
+				if ret := decodeItemSequential(item); ret != ResultSuccess {
+					return ret
+				}
+				committed = i + 1
+				completed = i + 1
+				continue
+			}
+			return d.fail(res.err)
+		}
+		if res.ret != ResultSuccess {
+			if res.img != nil {
+				releasePooledImage(res.img)
+			}
+			if res.err != nil {
+				return d.fail(res.err)
+			}
+			return ResultFailure
+		}
+		if err := d.budget.checkAddMemory(res.peakBytes); err != nil {
+			if errors.Is(err, ErrLimitExceeded) && completed > committed {
+				stopWorkers()
+				commitPending()
+				err = d.budget.checkAddMemory(res.peakBytes)
+			}
+			if err != nil {
+				if res.img != nil {
+					releasePooledImage(res.img)
+				}
+				return d.fail(err)
+			}
+		}
+		if err := d.expandPageForRegion(&res.ri); err != nil {
+			if errors.Is(err, ErrLimitExceeded) && completed > committed {
+				stopWorkers()
+				commitPending()
+				err = d.expandPageForRegion(&res.ri)
+			}
+			if err != nil {
+				if res.img != nil {
+					releasePooledImage(res.img)
+				}
+				return d.fail(err)
+			}
+		}
+		dx, dy := res.ri.X, res.ri.Y
+		if res.hasRect {
+			dx += res.rect.Left
+			dy += res.rect.Top
+		}
+		d.page.ComposeFrom(dx, dy, res.img, composeOpFromRegionFlags(res.ri.Flags))
+		releasePooledImage(res.img)
+		d.pageWritten = true
+		if err := d.chargeSegmentMemory(item.seg); err != nil {
+			if errors.Is(err, ErrLimitExceeded) && completed > committed {
+				stopWorkers()
+				commitPending()
+				err = d.chargeSegmentMemory(item.seg)
+			}
+			if err != nil {
+				return d.fail(err)
+			}
+		}
+		if workersStopped {
+			commitItem(item)
+			committed = i + 1
+			completed = i + 1
+		} else {
+			completed = i + 1
+			if nextSubmit < len(batch) {
+				jobs <- regionDecodeJob{item: batch[nextSubmit], slot: slots[i%active]}
+				nextSubmit++
+			}
+		}
+	}
+	return ResultSuccess
 }

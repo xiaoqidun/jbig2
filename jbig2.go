@@ -86,6 +86,9 @@ func ParseGlobalsWithOptions(data []byte, opts *DecodeOptions) (*Globals, error)
 		budget:       budget,
 	}
 	if err := gdoc.decodeGlobalSegments(); err != nil {
+		for _, s := range gdoc.segmentList {
+			releaseSegmentPooledContexts(s)
+		}
 		return nil, err
 	}
 	return &Globals{
@@ -477,6 +480,7 @@ func buildDecoder(ctx context.Context, budget *decodeBudget, data, globals []byt
 		doc.knownPageCount = knownPages
 		doc.ctx = ctx
 		doc.budget = budget
+		doc.workers = workers
 		doc.globalContext = parsedGlobals.attachDocument(ctx, budget)
 		return &Decoder{doc: doc, pageIndex: 0, workers: workers}, nil
 	}
@@ -486,6 +490,7 @@ func buildDecoder(ctx context.Context, budget *decodeBudget, data, globals []byt
 	doc.knownPageCount = knownPages
 	doc.ctx = ctx
 	doc.budget = budget
+	doc.workers = workers
 	if doc.globalContext != nil {
 		doc.globalContext.ctx = ctx
 		doc.globalContext.budget = doc.budget
@@ -885,7 +890,13 @@ func (d *Decoder) decodeAllParallel(packed bool) ([]image.Image, []PackedBitmap,
 	if !ok {
 		return nil, nil, false, nil
 	}
-	workers := min(resolveWorkers(d.workers), len(plan.pages))
+	releasePlanGlobals := func() {
+		for _, seg := range globalList {
+			releaseSegmentPooledContexts(seg)
+		}
+	}
+	totalWorkers := resolveWorkers(d.workers)
+	workers := min(totalWorkers, len(plan.pages))
 	var limits Limits
 	var baseUsed uint64
 	if d.doc.budget != nil {
@@ -895,6 +906,7 @@ func (d *Decoder) decodeAllParallel(packed bool) ([]image.Image, []PackedBitmap,
 		limits = (Limits{}).normalized()
 	}
 	if globalMem > limits.MaxMemoryBytes || baseUsed > limits.MaxMemoryBytes-globalMem {
+		releasePlanGlobals()
 		return nil, nil, false, nil
 	}
 	avail := limits.MaxMemoryBytes - baseUsed - globalMem
@@ -905,13 +917,16 @@ func (d *Decoder) decodeAllParallel(packed bool) ([]image.Image, []PackedBitmap,
 		}
 	}
 	if workers < 2 {
+		releasePlanGlobals()
 		return nil, nil, false, nil
 	}
 	if d.doc.budget != nil && globalMem > 0 {
 		if err := d.doc.budget.reserveMemory(globalMem); err != nil {
+			releasePlanGlobals()
 			return nil, nil, false, nil
 		}
 	}
+	pageRegionWorkers := max(1, totalWorkers/workers)
 	perWorkerLimits := limits
 	perWorkerLimits.MaxMemoryBytes = max(uint64(1), avail/uint64(workers))
 	workCtx, cancel := context.WithCancel(d.doc.ctx)
@@ -926,7 +941,7 @@ func (d *Decoder) decodeAllParallel(packed bool) ([]image.Image, []PackedBitmap,
 		go func() {
 			defer wg.Done()
 			for job := range jobs {
-				job.slot <- d.doc.decodePlanPage(workCtx, sharedGlobals, plan.pages[job.index], packed, newDecodeBudget(perWorkerLimits))
+				job.slot <- d.doc.decodePlanPage(workCtx, sharedGlobals, plan.pages[job.index], packed, newDecodeBudget(perWorkerLimits), pageRegionWorkers)
 			}
 		}()
 	}
@@ -982,7 +997,7 @@ func (d *Decoder) decodeAllParallel(packed bool) ([]image.Image, []PackedBitmap,
 					}
 					retryLimits := limits
 					retryLimits.MaxMemoryBytes = rem
-					res = d.doc.decodePlanPage(d.doc.ctx, sharedGlobals, plan.pages[p], packed, newDecodeBudget(retryLimits))
+					res = d.doc.decodePlanPage(d.doc.ctx, sharedGlobals, plan.pages[p], packed, newDecodeBudget(retryLimits), totalWorkers)
 				}
 			}
 		} else {
@@ -1004,7 +1019,7 @@ func (d *Decoder) decodeAllParallel(packed bool) ([]image.Image, []PackedBitmap,
 			}
 			retryLimits := limits
 			retryLimits.MaxMemoryBytes = rem
-			res = d.doc.decodePlanPage(d.doc.ctx, sharedGlobals, plan.pages[p], packed, newDecodeBudget(retryLimits))
+			res = d.doc.decodePlanPage(d.doc.ctx, sharedGlobals, plan.pages[p], packed, newDecodeBudget(retryLimits), totalWorkers)
 		}
 		if ctxErr := checkContext(d.doc.ctx); ctxErr != nil {
 			retErr = ctxErr
@@ -1051,12 +1066,15 @@ func (d *Decoder) decodeAllParallel(packed bool) ([]image.Image, []PackedBitmap,
 			d.doc.groupedIndex = len(d.doc.segmentList)
 		}
 		d.doc.stream.SetOffset(uint32(len(d.doc.stream.data)))
-	} else if d.doc.budget != nil {
-		if reservedOut > 0 {
-			d.doc.budget.releaseMemory(reservedOut)
-		}
-		if globalMem > 0 {
-			d.doc.budget.releaseMemory(globalMem)
+	} else {
+		releasePlanGlobals()
+		if d.doc.budget != nil {
+			if reservedOut > 0 {
+				d.doc.budget.releaseMemory(reservedOut)
+			}
+			if globalMem > 0 {
+				d.doc.budget.releaseMemory(globalMem)
+			}
 		}
 	}
 	return images, bitmaps, true, retErr

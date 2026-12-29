@@ -85,6 +85,8 @@ type Segment struct {
 	ColorPalette             []color.NRGBA64
 	GBContexts               []ArithCtx
 	GRContexts               []ArithCtx
+	gbContextsPooled         any
+	grContextsPooled         any
 }
 
 // NewSegment 创建尚未解析的段
