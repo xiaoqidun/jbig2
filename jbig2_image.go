@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,6 +21,7 @@ import (
 	"math"
 	"math/bits"
 	"sync"
+	"sync/atomic"
 )
 
 // 图像尾部安全填充字节数、符号字典块尺寸与临时位图对象池分桶参数
@@ -31,12 +32,17 @@ const (
 	symbolHeaderSlabMinSize = 32
 	symbolHeaderSlabMaxSize = 256
 	imagePoolMinShift       = 8
-	imagePoolMaxShift       = 23
-	imagePoolBuckets        = imagePoolMaxShift - imagePoolMinShift + 1
+	imagePoolHalfShift      = 20
+	imagePoolMaxShift       = 24
+	imagePoolPow2Buckets    = imagePoolHalfShift - imagePoolMinShift + 1
+	imagePoolBuckets        = imagePoolPow2Buckets + (imagePoolMaxShift-imagePoolHalfShift)*2
 )
 
-// imagePools 按2的幂次容量分桶复用短命中间位图的对象池数组
+// imagePools 按分桶容量复用短命中间位图的对象池数组
 var imagePools [imagePoolBuckets]sync.Pool
+
+// symbolSlabPool 复用符号字典64KiB连续像素块的对象池
+var symbolSlabPool = sync.Pool{New: func() any { return new([symbolDataSlabMaxSize]byte) }}
 
 // grayByteTable 将每个打包字节展开为8个灰度像素的查找表
 var grayByteTable = func() (table [256]uint64) {
@@ -73,14 +79,22 @@ type PackedBitmap struct {
 	Inverted bool
 }
 
+// symbolSlabGroup 记录一组池化64KiB符号像素块及其共享引用计数
+type symbolSlabGroup struct {
+	refs     atomic.Int32
+	slabs    []*[symbolDataSlabMaxSize]byte
+	lastUsed int
+}
+
 // imageArena 符号字典按需倍增分配Image头与连续像素块的内存池
 type imageArena struct {
-	headers    []Image
-	headerIdx  int
-	headerCap  int
-	slab       []byte
-	slabOffset int
-	slabCap    int
+	headers     []Image
+	headerIdx   int
+	headerCap   int
+	slab        []byte
+	slabOffset  int
+	slabCap     int
+	pooledSlabs []*[symbolDataSlabMaxSize]byte
 }
 
 // imageDataSize 校验图像尺寸并计算数据区字节数与行步长
@@ -132,7 +146,7 @@ func fillOnes(data []byte) {
 	}
 }
 
-// imagePoolBucket 计算所需缓冲区容量对应的对象池分桶索引与2的幂次容量
+// imagePoolBucket 计算所需缓冲区容量对应的对象池分桶索引与桶容量
 // 入参: needCap 所需最小容量
 // 返回: int 桶索引，超限时返回-1, int 桶容量
 func imagePoolBucket(needCap int) (int, int) {
@@ -143,7 +157,28 @@ func imagePoolBucket(needCap int) (int, int) {
 		return -1, 0
 	}
 	shift := bits.Len(uint(needCap - 1))
-	return shift - imagePoolMinShift, 1 << shift
+	if shift <= imagePoolHalfShift {
+		return shift - imagePoolMinShift, 1 << shift
+	}
+	mid := 3 << (shift - 2)
+	base := imagePoolPow2Buckets + (shift-imagePoolHalfShift-1)*2
+	if needCap <= mid {
+		return base, mid
+	}
+	return base + 1, 1 << shift
+}
+
+// imagePoolPow2Cap 计算不超过对象池上限的向上对齐2的幂次容量
+// 入参: needCap 所需最小容量
+// 返回: int 对齐后的容量，超限时返回0
+func imagePoolPow2Cap(needCap int) int {
+	if needCap <= 1<<imagePoolMinShift {
+		return 1 << imagePoolMinShift
+	}
+	if needCap > 1<<imagePoolMaxShift {
+		return 0
+	}
+	return 1 << bits.Len(uint(needCap-1))
 }
 
 // acquirePooledImage 从分桶对象池获取已清零且含尾部安全填充的临时位图
@@ -161,6 +196,43 @@ func acquirePooledImage(width, height int32) *Image {
 			img := v.(*Image)
 			if cap(img.data) >= needCap {
 				clear(img.data[:needCap])
+				img.width = width
+				img.height = height
+				img.stride = stride
+				img.data = img.data[:size]
+				return img
+			}
+		}
+		return &Image{
+			width:  width,
+			height: height,
+			stride: stride,
+			data:   make([]byte, size, capSize),
+		}
+	}
+	return &Image{
+		width:  width,
+		height: height,
+		stride: stride,
+		data:   make([]byte, size, needCap),
+	}
+}
+
+// acquirePooledImageRaw 从分桶对象池获取仅清零尾部安全填充的临时位图，供整块覆写路径复用
+// 入参: width 宽度, height 高度
+// 返回: *Image 图像
+func acquirePooledImageRaw(width, height int32) *Image {
+	size, stride, ok := imageDataSize(width, height)
+	if !ok {
+		return nil
+	}
+	needCap := size + imageTailPadding
+	bucket, capSize := imagePoolBucket(needCap)
+	if bucket >= 0 {
+		if v := imagePools[bucket].Get(); v != nil {
+			img := v.(*Image)
+			if cap(img.data) >= needCap {
+				clear(img.data[size:needCap])
 				img.width = width
 				img.height = height
 				img.stride = stride
@@ -211,10 +283,24 @@ func releasePooledImage(img *Image) {
 		return
 	}
 	c := cap(img.data)
-	if c < 1<<imagePoolMinShift || c > 1<<imagePoolMaxShift || c&(c-1) != 0 {
+	if c < 1<<imagePoolMinShift || c > 1<<imagePoolMaxShift {
 		return
 	}
-	bucket := bits.TrailingZeros(uint(c)) - imagePoolMinShift
+	var bucket int
+	if c&(c-1) == 0 {
+		shift := bits.TrailingZeros(uint(c))
+		if shift <= imagePoolHalfShift {
+			bucket = shift - imagePoolMinShift
+		} else {
+			bucket = imagePoolPow2Buckets + (shift-imagePoolHalfShift-1)*2 + 1
+		}
+	} else {
+		tz := bits.TrailingZeros(uint(c))
+		if c>>uint(tz) != 3 || tz < imagePoolHalfShift-1 || tz > imagePoolMaxShift-2 {
+			return
+		}
+		bucket = imagePoolPow2Buckets + (tz-(imagePoolHalfShift-1))*2
+	}
 	img.width = 0
 	img.height = 0
 	img.stride = 0
@@ -273,6 +359,134 @@ func composeByte(dst, src, mask byte, op ComposeOp) byte {
 		result = src
 	}
 	return (dst &^ mask) | (result & mask)
+}
+
+// composeMaskedColumn 按指定位掩码与组合操作逐行合成单列字节
+// 入参: dst 目标首字节切片, src 源首字节切片, dstStride 目标行步长, srcStride 源行步长, height 行数, mask 有效位掩码, op 组合操作
+func composeMaskedColumn(dst, src []byte, dstStride, srcStride, height int, mask byte, op ComposeOp) {
+	switch op {
+	case ComposeOr:
+		for r := 0; r < height; r++ {
+			dst[r*dstStride] |= src[r*srcStride] & mask
+		}
+	case ComposeAnd:
+		invMask := ^mask
+		for r := 0; r < height; r++ {
+			dst[r*dstStride] &= (src[r*srcStride] & mask) | invMask
+		}
+	case ComposeXor:
+		for r := 0; r < height; r++ {
+			dst[r*dstStride] ^= src[r*srcStride] & mask
+		}
+	case ComposeXnor:
+		for r := 0; r < height; r++ {
+			dst[r*dstStride] ^= mask &^ src[r*srcStride]
+		}
+	case ComposeReplace:
+		invMask := ^mask
+		for r := 0; r < height; r++ {
+			dst[r*dstStride] = (dst[r*dstStride] & invMask) | (src[r*srcStride] & mask)
+		}
+	}
+}
+
+// composeSrcHeadBits 将源单字节内起始位偏移到字节边界的头部比特逐行合成到目标位置
+// 入参: dst 目标图像, src 源图像, srcX 源起始横坐标, srcY 源起始纵坐标, dstX 目标起始横坐标, dstY 目标起始纵坐标, headBits 头部有效位数, height 行数, op 组合操作
+func composeSrcHeadBits(dst, src *Image, srcX, srcY, dstX, dstY, headBits, height int32, op ComposeOp) {
+	srcBit := uint(srcX & 7)
+	dstBit := uint(dstX & 7)
+	srcStride := int(src.stride)
+	dstStride := int(dst.stride)
+	srcOff := int(srcY)*srcStride + int(srcX>>3)
+	dstOff := int(dstY)*dstStride + int(dstX>>3)
+	if dstBit+uint(headBits) <= 8 {
+		mask := byte(0xff<<uint(8-headBits)) >> dstBit
+		switch op {
+		case ComposeOr:
+			for range height {
+				dst.data[dstOff] |= (src.data[srcOff] << srcBit) >> dstBit
+				srcOff += srcStride
+				dstOff += dstStride
+			}
+		case ComposeAnd:
+			invMask := ^mask
+			for range height {
+				dst.data[dstOff] &= ((src.data[srcOff] << srcBit) >> dstBit) | invMask
+				srcOff += srcStride
+				dstOff += dstStride
+			}
+		case ComposeXor:
+			for range height {
+				dst.data[dstOff] ^= (src.data[srcOff] << srcBit) >> dstBit
+				srcOff += srcStride
+				dstOff += dstStride
+			}
+		case ComposeXnor:
+			for range height {
+				dst.data[dstOff] ^= mask &^ ((src.data[srcOff] << srcBit) >> dstBit)
+				srcOff += srcStride
+				dstOff += dstStride
+			}
+		case ComposeReplace:
+			invMask := ^mask
+			for range height {
+				dst.data[dstOff] = (dst.data[dstOff] & invMask) | ((src.data[srcOff] << srcBit) >> dstBit)
+				srcOff += srcStride
+				dstOff += dstStride
+			}
+		}
+		return
+	}
+	c1 := 8 - dstBit
+	c2 := uint(headBits) - c1
+	mask1 := byte((1 << c1) - 1)
+	mask2 := byte(0xff << (8 - c2))
+	switch op {
+	case ComposeOr:
+		for range height {
+			raw := src.data[srcOff] << srcBit
+			dst.data[dstOff] |= raw >> dstBit
+			dst.data[dstOff+1] |= raw << c1
+			srcOff += srcStride
+			dstOff += dstStride
+		}
+	case ComposeAnd:
+		inv1 := ^mask1
+		inv2 := ^mask2
+		for range height {
+			raw := src.data[srcOff] << srcBit
+			dst.data[dstOff] &= (raw >> dstBit) | inv1
+			dst.data[dstOff+1] &= (raw << c1) | inv2
+			srcOff += srcStride
+			dstOff += dstStride
+		}
+	case ComposeXor:
+		for range height {
+			raw := src.data[srcOff] << srcBit
+			dst.data[dstOff] ^= raw >> dstBit
+			dst.data[dstOff+1] ^= raw << c1
+			srcOff += srcStride
+			dstOff += dstStride
+		}
+	case ComposeXnor:
+		for range height {
+			raw := src.data[srcOff] << srcBit
+			dst.data[dstOff] ^= mask1 &^ (raw >> dstBit)
+			dst.data[dstOff+1] ^= mask2 &^ (raw << c1)
+			srcOff += srcStride
+			dstOff += dstStride
+		}
+	case ComposeReplace:
+		inv1 := ^mask1
+		inv2 := ^mask2
+		for range height {
+			raw := src.data[srcOff] << srcBit
+			dst.data[dstOff] = (dst.data[dstOff] & inv1) | (raw >> dstBit)
+			dst.data[dstOff+1] = (dst.data[dstOff+1] & inv2) | (raw << c1)
+			srcOff += srcStride
+			dstOff += dstStride
+		}
+	}
 }
 
 // ColorModel 获取标准库颜色模型
@@ -558,9 +772,16 @@ func (i *Image) Expand(height int32, defaultPixel bool) {
 	newSize := int(i.stride) * int(height)
 	needCap := newSize + imageTailPadding
 	if needCap > cap(i.data) {
-		capacity := cap(i.data) * 2
-		if capacity < needCap {
-			capacity = needCap
+		capacity := needCap
+		if cap(i.data) <= math.MaxInt/2 {
+			if doubled := cap(i.data) * 2; doubled > capacity {
+				capacity = doubled
+			}
+		}
+		if pow2Cap := imagePoolPow2Cap(capacity); pow2Cap > 0 {
+			capacity = pow2Cap
+		} else if pow2Need := imagePoolPow2Cap(needCap); pow2Need > 0 {
+			capacity = pow2Need
 		}
 		newData := make([]byte, newSize, capacity)
 		copy(newData, i.data)
@@ -649,31 +870,7 @@ func (i *Image) composeAlignedTo(dst *Image, xByte, y int32, op ComposeOp) {
 		return
 	}
 	tailMask := byte(0xff << uint(8-tailBits))
-	switch op {
-	case ComposeOr:
-		for srcY := 0; srcY < int(i.height); srcY++ {
-			dst.data[(yInt+srcY)*dstStride+xByteInt+fullBytes] |= i.data[srcY*srcStride+fullBytes] & tailMask
-		}
-	case ComposeAnd:
-		invMask := ^tailMask
-		for srcY := 0; srcY < int(i.height); srcY++ {
-			dst.data[(yInt+srcY)*dstStride+xByteInt+fullBytes] &= (i.data[srcY*srcStride+fullBytes] & tailMask) | invMask
-		}
-	case ComposeXor:
-		for srcY := 0; srcY < int(i.height); srcY++ {
-			dst.data[(yInt+srcY)*dstStride+xByteInt+fullBytes] ^= i.data[srcY*srcStride+fullBytes] & tailMask
-		}
-	case ComposeXnor:
-		for srcY := 0; srcY < int(i.height); srcY++ {
-			dst.data[(yInt+srcY)*dstStride+xByteInt+fullBytes] ^= tailMask &^ i.data[srcY*srcStride+fullBytes]
-		}
-	case ComposeReplace:
-		invMask := ^tailMask
-		for srcY := 0; srcY < int(i.height); srcY++ {
-			dstIdx := (yInt+srcY)*dstStride + xByteInt + fullBytes
-			dst.data[dstIdx] = (dst.data[dstIdx] & invMask) | (i.data[srcY*srcStride+fullBytes] & tailMask)
-		}
-	}
+	composeMaskedColumn(dst.data[yInt*dstStride+xByteInt+fullBytes:], i.data[fullBytes:], dstStride, srcStride, int(i.height), tailMask, op)
 }
 
 // composeNarrowTo 使用单次uint64移位合成宽度不超过56像素的非对齐位图
@@ -1040,24 +1237,40 @@ func (i *Image) composeClipped64To(dst *Image, srcX, srcY, dstX, dstY, width, he
 	if sShift == 0 {
 		fullBytes := int(alignedW >> 3)
 		tailBits := alignedW & 7
-		tailMask := byte(0xff << uint(8-tailBits))
-		for r := int32(0); r < height; r++ {
-			curSrcY := srcY + r
-			curDstY := dstY + r
-			if headBits > 0 {
-				dstIdx := int(curDstY)*dstStride + dstHeadByte
-				dst.data[dstIdx] = composeByte(dst.data[dstIdx], i.readBits(srcX, curSrcY, headBits), headMask, op)
-			}
-			srcIdx := int(curSrcY)*srcStride + sByte
-			dstIdx := int(curDstY)*dstStride + dByte
-			if fullBytes > 0 {
-				composeBytes(dst.data[dstIdx:dstIdx+fullBytes], i.data[srcIdx:srcIdx+fullBytes], op)
-			}
-			if tailBits > 0 {
-				dst.data[dstIdx+fullBytes] = composeByte(dst.data[dstIdx+fullBytes], i.data[srcIdx+fullBytes], tailMask, op)
-			}
+		if headBits > 0 {
+			composeMaskedColumn(dst.data[int(dstY)*dstStride+dstHeadByte:], i.data[int(srcY)*srcStride+int(srcX>>3):], dstStride, srcStride, int(height), headMask, op)
+		}
+		if fullBytes > 0 {
+			composeAlignedRows(dst.data[int(dstY)*dstStride+dByte:], i.data[int(srcY)*srcStride+sByte:], dstStride, srcStride, fullBytes, int(height), op)
+		}
+		if tailBits > 0 {
+			tailMask := byte(0xff << uint(8-tailBits))
+			composeMaskedColumn(dst.data[int(dstY)*dstStride+dByte+fullBytes:], i.data[int(srcY)*srcStride+sByte+fullBytes:], dstStride, srcStride, int(height), tailMask, op)
 		}
 		return
+	}
+	if hasWideSIMD() {
+		srcHeadBits := int32((8 - srcBit) & 7)
+		remW := width - srcHeadBits
+		if (srcHeadBits == 0 && remW > 56) || remW >= 128 {
+			relSrcX := srcX + srcHeadBits
+			relDstX := dstX + srcHeadBits
+			relShift := uint(relDstX & 7)
+			srcSub := i.data[int(srcY)*srcStride+int(relSrcX>>3):]
+			dstSub := dst.data[int(dstY)*dstStride+int(relDstX>>3):]
+			srcRowBytes := int((remW + 7) >> 3)
+			dstRowBytes := int((int32(relShift) + remW + 7) >> 3)
+			srcNeed := (int(height)-1)*srcStride + srcRowBytes
+			dstNeed := (int(height)-1)*dstStride + dstRowBytes
+			if len(srcSub) >= srcNeed && len(dstSub) >= dstNeed && !bytesOverlap(dstSub[:dstNeed], srcSub[:srcNeed]) {
+				if srcHeadBits > 0 {
+					composeSrcHeadBits(dst, i, srcX, srcY, dstX, dstY, srcHeadBits, height, op)
+				}
+				if composeWideSIMD(dstSub, srcSub, dstStride, srcStride, int(remW), int(height), relShift, op) {
+					return
+				}
+			}
+		}
 	}
 	invShift := 64 - sShift
 	loopBytes := int((alignedW >> 6) << 3)
@@ -1355,12 +1568,81 @@ func (b PackedBitmap) Packed1Bit() ([]byte, int, bool) {
 	return b.Pix[:size:size], b.Stride, b.Inverted
 }
 
+// retain 递增符号像素块组的共享引用计数
+func (g *symbolSlabGroup) retain() {
+	if g != nil {
+		g.refs.Add(1)
+	}
+}
+
+// release 递减符号像素块组引用计数，归零时清零并归还全部64KiB像素块至对象池
+func (g *symbolSlabGroup) release() {
+	if g == nil || g.refs.Add(-1) != 0 {
+		return
+	}
+	last := len(g.slabs) - 1
+	for idx, slab := range g.slabs {
+		if slab == nil {
+			continue
+		}
+		if idx == last && g.lastUsed > 0 && g.lastUsed < symbolDataSlabMaxSize {
+			clear(slab[:g.lastUsed])
+		} else {
+			clear(slab[:])
+		}
+		symbolSlabPool.Put(slab)
+		g.slabs[idx] = nil
+	}
+	g.slabs = nil
+	g.lastUsed = 0
+}
+
 // hint 按预期符号数量设置首批Image头切片容量，避免小字典过度预分配
 // 入参: expectedSyms 预期新符号数量
 func (a *imageArena) hint(expectedSyms uint32) {
 	if expectedSyms > 0 && expectedSyms < symbolHeaderSlabMinSize && a.headers == nil {
 		a.headerCap = int(expectedSyms)
 	}
+}
+
+// detachSlabGroup 移交当前内存池中借出的全部64KiB像素块所有权供符号字典管理
+// 返回: *symbolSlabGroup 像素块组，无池化块时返回nil
+func (a *imageArena) detachSlabGroup() *symbolSlabGroup {
+	if len(a.pooledSlabs) == 0 {
+		return nil
+	}
+	g := &symbolSlabGroup{
+		slabs:    a.pooledSlabs,
+		lastUsed: a.slabOffset,
+	}
+	g.refs.Store(1)
+	a.pooledSlabs = nil
+	a.slab = nil
+	a.slabOffset = 0
+	return g
+}
+
+// release 在符号字典未成功导出时清零并归还内存池持有的全部64KiB像素块
+func (a *imageArena) release() {
+	if len(a.pooledSlabs) == 0 {
+		return
+	}
+	last := len(a.pooledSlabs) - 1
+	for idx, slab := range a.pooledSlabs {
+		if slab == nil {
+			continue
+		}
+		if idx == last && a.slabOffset > 0 && a.slabOffset < symbolDataSlabMaxSize {
+			clear(slab[:a.slabOffset])
+		} else {
+			clear(slab[:])
+		}
+		symbolSlabPool.Put(slab)
+		a.pooledSlabs[idx] = nil
+	}
+	a.pooledSlabs = nil
+	a.slab = nil
+	a.slabOffset = 0
 }
 
 // alloc 从按需倍增的连续块分配已清零且含尾部安全填充的图像
@@ -1384,10 +1666,14 @@ func (a *imageArena) alloc(width, height int32) *Image {
 			if nextCap < need {
 				nextCap = 1 << bits.Len(uint(need-1))
 			}
-			if nextCap > symbolDataSlabMaxSize {
+			if nextCap >= symbolDataSlabMaxSize {
 				nextCap = symbolDataSlabMaxSize
+				slabPtr := symbolSlabPool.Get().(*[symbolDataSlabMaxSize]byte)
+				a.slab = slabPtr[:]
+				a.pooledSlabs = append(a.pooledSlabs, slabPtr)
+			} else {
+				a.slab = make([]byte, nextCap)
 			}
-			a.slab = make([]byte, nextCap)
 			a.slabCap = nextCap
 			a.slabOffset = 0
 		}

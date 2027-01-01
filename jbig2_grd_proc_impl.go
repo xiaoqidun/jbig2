@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,10 +14,7 @@
 
 package jbig2
 
-import (
-	"encoding/binary"
-	"math/bits"
-)
+import "encoding/binary"
 
 // clampWindowRange 根据行偏移约束8像素对齐滑窗的安全水平区间
 // 入参: start 起始列, end 结束列, dx 横向偏移, width 图像宽度, stride 行字节步长
@@ -75,14 +72,14 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 		if g.TPGDON {
 			cx := &ctxArr[0x9b25]
 			st := cx.state
-			a -= arithQeShifted[st]
+			a -= uint32(arithStates[st])
 			var bit int
 			if a <= cLimit {
-				bit, a, c = arithStep(cx, st, a, c)
-				shift := uint32(bits.LeadingZeros32(a)) & 31
-				a <<= shift
+				var shift uint32
+				bit, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+				a <<= shift & 15
 				if shift <= ct {
-					c <<= shift
+					c <<= shift & 15
 					ct -= shift
 				} else {
 					c, ct = decoder.renormBytes(c, ct, shift)
@@ -155,7 +152,7 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 						cur2 = nextW2
 						if context == 0 && (w1|w2) == 0 {
 							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-								if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>6 {
+								if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>6 {
 									binary.LittleEndian.PutUint64(r0[idx:], 0)
 									a -= qe << 6
 									idx += 8
@@ -164,7 +161,7 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 							}
 						} else if context == 0xffef && (w1&w2) == ^uint64(0) {
 							if state1 := ctxArr[0xffff].state; state1&1 != 0 && a > cLimit {
-								if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>6 {
+								if qe := uint32(arithStates[state1]); qe <= (a-cLimit-1)>>6 {
 									binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
 									a -= qe << 6
 									idx += 8
@@ -176,7 +173,7 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 						for range 8 {
 							if context == 0 && (w1|w2)>>56 == 0 {
 								if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-									if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+									if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>3 {
 										a -= qe << 3
 										outWord <<= 8
 										w1 <<= 8
@@ -186,7 +183,7 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 								}
 							} else if context == 0xffef && (w1&w2)>>56 == 0xff {
 								if state1 := ctxArr[0xffff].state; state1&1 != 0 && a > cLimit {
-									if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+									if qe := uint32(arithStates[state1]); qe <= (a-cLimit-1)>>3 {
 										a -= qe << 3
 										outWord = (outWord << 8) | 0xff
 										w1 <<= 8
@@ -202,14 +199,14 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 								nextBase := (context<<1)&0xf7ee | uint32(w2>>63)<<11
 								w1 <<= 1
 								w2 <<= 1
-								a -= arithQeShifted[st]
+								a -= uint32(arithStates[st])
 								var bVal int
 								if a <= cLimit {
-									bVal, a, c = arithStep(cx, st, a, c)
-									shift := uint32(bits.LeadingZeros32(a)) & 31
-									a <<= shift
+									var shift uint32
+									bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+									a <<= shift & 15
 									if shift <= ct {
-										c <<= shift
+										c <<= shift & 15
 										ct -= shift
 									} else {
 										c, ct = decoder.renormBytes(c, ct, shift)
@@ -238,7 +235,7 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 						b2 = nb2
 						if context == 0 && (window1|window2)&0xff00 == 0 {
 							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-								if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+								if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>3 {
 									r0[idx] = 0
 									a -= qe << 3
 									idx++
@@ -247,7 +244,7 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 							}
 						} else if context == 0xffef && (window1&window2&0xff00) == 0xff00 {
 							if state1 := ctxArr[0xffff].state; state1&1 != 0 && a > cLimit {
-								if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+								if qe := uint32(arithStates[state1]); qe <= (a-cLimit-1)>>3 {
 									r0[idx] = 0xff
 									a -= qe << 3
 									idx++
@@ -263,14 +260,14 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 							nextBase := (context<<1)&0xf7ee | uint32(window2>>15)<<11
 							window1 <<= 1
 							window2 <<= 1
-							a -= arithQeShifted[st]
+							a -= uint32(arithStates[st])
 							var bVal int
 							if a <= cLimit {
-								bVal, a, c = arithStep(cx, st, a, c)
-								shift := uint32(bits.LeadingZeros32(a)) & 31
-								a <<= shift
+								var shift uint32
+								bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+								a <<= shift & 15
 								if shift <= ct {
-									c <<= shift
+									c <<= shift & 15
 									ct -= shift
 								} else {
 									c, ct = decoder.renormBytes(c, ct, shift)
@@ -316,7 +313,7 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 				if skipByte == 0 {
 					if (context | uint32((window1|window2)&0xff00)) == 0 {
 						if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-							if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+							if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>3 {
 								a -= qe << 3
 								r0[idx] = 0
 								continue
@@ -324,7 +321,7 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 						}
 					} else if context == 0xffef && (window1&window2&0xff00) == 0xff00 {
 						if state1 := ctxArr[0xffff].state; state1&1 != 0 && a > cLimit {
-							if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+							if qe := uint32(arithStates[state1]); qe <= (a-cLimit-1)>>3 {
 								a -= qe << 3
 								r0[idx] = 0xff
 								continue
@@ -335,14 +332,14 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 						context |= uint32(window1>>15) << 4
 						cx := &ctxArr[context&0xffff]
 						st := cx.state
-						a -= arithQeShifted[st]
+						a -= uint32(arithStates[st])
 						var bVal int
 						if a <= cLimit {
-							bVal, a, c = arithStep(cx, st, a, c)
-							shift := uint32(bits.LeadingZeros32(a)) & 31
-							a <<= shift
+							var shift uint32
+							bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+							a <<= shift & 15
 							if shift <= ct {
-								c <<= shift
+								c <<= shift & 15
 								ct -= shift
 							} else {
 								c, ct = decoder.renormBytes(c, ct, shift)
@@ -363,13 +360,13 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 						if skipByte&0x80 == 0 {
 							cx := &ctxArr[context&0xffff]
 							st := cx.state
-							a -= arithQeShifted[st]
+							a -= uint32(arithStates[st])
 							if a <= cLimit {
-								bVal, a, c = arithStep(cx, st, a, c)
-								shift := uint32(bits.LeadingZeros32(a)) & 31
-								a <<= shift
+								var shift uint32
+								bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+								a <<= shift & 15
 								if shift <= ct {
-									c <<= shift
+									c <<= shift & 15
 									ct -= shift
 								} else {
 									c, ct = decoder.renormBytes(c, ct, shift)
@@ -402,13 +399,13 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 				}
 				cx := &ctxArr[context&0xffff]
 				st := cx.state
-				a -= arithQeShifted[st]
+				a -= uint32(arithStates[st])
 				if a <= cLimit {
-					bVal, a, c = arithStep(cx, st, a, c)
-					shift := uint32(bits.LeadingZeros32(a)) & 31
-					a <<= shift
+					var shift uint32
+					bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+					a <<= shift & 15
 					if shift <= ct {
-						c <<= shift
+						c <<= shift & 15
 						ct -= shift
 					} else {
 						c, ct = decoder.renormBytes(c, ct, shift)
@@ -432,6 +429,11 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 // 入参: state 解码状态
 // 返回: JBig2SegmentState 状态
 func (g *GRDProc) decodeTemplate0Opt3Narrow(state *ProgressiveArithDecodeState) JBig2SegmentState {
+	ctx := g.ctx
+	if err := checkContext(ctx); err != nil {
+		g.err = err
+		return JBig2SegmentError
+	}
 	img := *state.Image
 	ctxArr := (*[65536]ArithCtx)(state.GbContexts)
 	decoder := state.ArithDecoder
@@ -445,7 +447,6 @@ func (g *GRDProc) decodeTemplate0Opt3Narrow(state *ProgressiveArithDecodeState) 
 	loopIndex := g.loopIndex
 	ltp := g.ltp
 	tpgdon := g.TPGDON
-	ctx := g.ctx
 	var r1Bits, r2Bits uint64
 	if loopIndex > 0 {
 		h := int(loopIndex)
@@ -454,9 +455,9 @@ func (g *GRDProc) decodeTemplate0Opt3Narrow(state *ProgressiveArithDecodeState) 
 			r2Bits = binary.BigEndian.Uint64(dstBuf[(h-2)*stride:]) & widthMask
 		}
 	}
-	rowOff := int(loopIndex) * stride
-	for ; loopIndex < gbh; loopIndex, rowOff = loopIndex+1, rowOff+stride {
-		if loopIndex&63 == 0 {
+	dstCur := dstBuf[int(loopIndex)*stride:]
+	for ; loopIndex < gbh; loopIndex, dstCur = loopIndex+1, dstCur[stride:] {
+		if loopIndex&63 == 63 {
 			if err := checkContext(ctx); err != nil {
 				decoder.saveRegs(a, c, ct, cLimit)
 				g.loopIndex = loopIndex
@@ -468,36 +469,34 @@ func (g *GRDProc) decodeTemplate0Opt3Narrow(state *ProgressiveArithDecodeState) 
 		if tpgdon {
 			cx := &ctxArr[0x9b25]
 			st := cx.state
-			a -= arithQeShifted[st]
-			var bit int
+			a -= uint32(arithStates[st])
+			bit := int(st & 1)
 			if a <= cLimit {
-				bit, a, c = arithStep(cx, st, a, c)
-				shift := uint32(bits.LeadingZeros32(a)) & 31
-				a <<= shift
+				var shift uint32
+				bit, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+				a <<= shift & 15
 				if shift <= ct {
-					c <<= shift
+					c <<= shift & 15
 					ct -= shift
 				} else {
 					c, ct = decoder.renormBytes(c, ct, shift)
 				}
 				cLimit = max(uint32(c>>32), defaultAShifted-1)
-			} else {
-				bit = int(st & 1)
 			}
 			if bit != 0 {
 				ltp ^= 1
 			}
 		}
 		if ltp == 1 {
-			binary.BigEndian.PutUint64(dstBuf[rowOff:], r1Bits)
+			binary.BigEndian.PutUint64(dstCur, r1Bits)
 			r2Bits = r1Bits
 			continue
 		}
 		if r1Bits == 0 && r2Bits == 0 {
 			if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-				if qe := arithQeShifted[state0]; uint64(gbw)*uint64(qe) <= uint64(a-cLimit-1) {
+				if qe := uint32(arithStates[state0]); uint64(gbw)*uint64(qe) <= uint64(a-cLimit-1) {
 					a -= uint32(gbw) * qe
-					binary.BigEndian.PutUint64(dstBuf[rowOff:], 0)
+					binary.BigEndian.PutUint64(dstCur, 0)
 					r2Bits = 0
 					r1Bits = 0
 					continue
@@ -509,33 +508,30 @@ func (g *GRDProc) decodeTemplate0Opt3Narrow(state *ProgressiveArithDecodeState) 
 		w2 := r2Bits << 3
 		outBits := uint64(1) << uint(63-gbw)
 		for int64(outBits) >= 0 {
-			idx := context & 0xffff
-			cx := &ctxArr[idx]
+			cx := &ctxArr[context&0xffff]
 			st := cx.state
-			nextBase := (idx<<1)&0xf7ee | uint32(w1>>63)<<4 | uint32(w2>>63)<<11
+			nextBase := (context<<1)&0xf7ee | uint32(w1>>63)<<4 | uint32(w2>>63)<<11
 			w1 <<= 1
 			w2 <<= 1
-			a -= arithQeShifted[st]
-			var bVal int
+			a -= uint32(arithStates[st])
+			bVal := int(st & 1)
 			if a <= cLimit {
-				bVal, a, c = arithStep(cx, st, a, c)
-				shift := uint32(bits.LeadingZeros32(a)) & 31
-				a <<= shift
+				var shift uint32
+				bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+				a <<= shift & 15
 				if shift <= ct {
-					c <<= shift
+					c <<= shift & 15
 					ct -= shift
 				} else {
 					c, ct = decoder.renormBytes(c, ct, shift)
 				}
 				cLimit = max(uint32(c>>32), defaultAShifted-1)
-			} else {
-				bVal = int(st & 1)
 			}
 			outBits = (outBits << 1) | uint64(bVal)
 			context = nextBase | uint32(bVal)
 		}
 		outAligned := outBits << outShift
-		binary.BigEndian.PutUint64(dstBuf[rowOff:], outAligned)
+		binary.BigEndian.PutUint64(dstCur, outAligned)
 		r2Bits = r1Bits
 		r1Bits = outAligned
 	}
@@ -610,14 +606,14 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 		if g.TPGDON {
 			cx := &gbContexts[0x9b25]
 			st := cx.state
-			a -= arithQeShifted[st]
+			a -= uint32(arithStates[st])
 			var bit int
 			if a <= cLimit {
-				bit, a, c = arithStep(cx, st, a, c)
-				shift := uint32(bits.LeadingZeros32(a)) & 31
-				a <<= shift
+				var shift uint32
+				bit, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+				a <<= shift & 15
 				if shift <= ct {
-					c <<= shift
+					c <<= shift & 15
 					ct -= shift
 				} else {
 					c, ct = decoder.renormBytes(c, ct, shift)
@@ -690,13 +686,13 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 				}
 				cx := &gbContexts[context]
 				st := cx.state
-				a -= arithQeShifted[st]
+				a -= uint32(arithStates[st])
 				if a <= cLimit {
-					bVal, a, c = arithStep(cx, st, a, c)
-					shift := uint32(bits.LeadingZeros32(a)) & 31
-					a <<= shift
+					var shift uint32
+					bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+					a <<= shift & 15
 					if shift <= ct {
-						c <<= shift
+						c <<= shift & 15
 						ct -= shift
 					} else {
 						c, ct = decoder.renormBytes(c, ct, shift)
@@ -750,14 +746,14 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 					}
 					cx := &gbContexts[context]
 					st := cx.state
-					a -= arithQeShifted[st]
+					a -= uint32(arithStates[st])
 					var bVal int
 					if a <= cLimit {
-						bVal, a, c = arithStep(cx, st, a, c)
-						shift := uint32(bits.LeadingZeros32(a)) & 31
-						a <<= shift
+						var shift uint32
+						bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+						a <<= shift & 15
 						if shift <= ct {
-							c <<= shift
+							c <<= shift & 15
 							ct -= shift
 						} else {
 							c, ct = decoder.renormBytes(c, ct, shift)
@@ -784,13 +780,13 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 						}
 						cx := &gbContexts[context]
 						st := cx.state
-						a -= arithQeShifted[st]
+						a -= uint32(arithStates[st])
 						if a <= cLimit {
-							bVal, a, c = arithStep(cx, st, a, c)
-							shift := uint32(bits.LeadingZeros32(a)) & 31
-							a <<= shift
+							var shift uint32
+							bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+							a <<= shift & 15
 							if shift <= ct {
-								c <<= shift
+								c <<= shift & 15
 								ct -= shift
 							} else {
 								c, ct = decoder.renormBytes(c, ct, shift)
@@ -826,13 +822,13 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 				}
 				cx := &gbContexts[context]
 				st := cx.state
-				a -= arithQeShifted[st]
+				a -= uint32(arithStates[st])
 				if a <= cLimit {
-					bVal, a, c = arithStep(cx, st, a, c)
-					shift := uint32(bits.LeadingZeros32(a)) & 31
-					a <<= shift
+					var shift uint32
+					bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+					a <<= shift & 15
 					if shift <= ct {
-						c <<= shift
+						c <<= shift & 15
 						ct -= shift
 					} else {
 						c, ct = decoder.renormBytes(c, ct, shift)
@@ -896,14 +892,14 @@ func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2
 		if g.TPGDON {
 			cx := &gbContexts[0x9b25]
 			st := cx.state
-			a -= arithQeShifted[st]
+			a -= uint32(arithStates[st])
 			var bit int
 			if a <= cLimit {
-				bit, a, c = arithStep(cx, st, a, c)
-				shift := uint32(bits.LeadingZeros32(a)) & 31
-				a <<= shift
+				var shift uint32
+				bit, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+				a <<= shift & 15
 				if shift <= ct {
-					c <<= shift
+					c <<= shift & 15
 					ct -= shift
 				} else {
 					c, ct = decoder.renormBytes(c, ct, shift)
@@ -985,13 +981,13 @@ func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2
 					getPixelFromRow(at3Row, w+ax3, width)<<15
 				cx := &gbContexts[context]
 				st := cx.state
-				a -= arithQeShifted[st]
+				a -= uint32(arithStates[st])
 				if a <= cLimit {
-					bVal, a, c = arithStep(cx, st, a, c)
-					shift := uint32(bits.LeadingZeros32(a)) & 31
-					a <<= shift
+					var shift uint32
+					bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+					a <<= shift & 15
 					if shift <= ct {
-						c <<= shift
+						c <<= shift & 15
 						ct -= shift
 					} else {
 						c, ct = decoder.renormBytes(c, ct, shift)
@@ -1051,14 +1047,14 @@ func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2
 							uint32(atW1>>15)<<10 | uint32(atW2>>15)<<11 | uint32(atW3>>15)<<15
 						cx := &gbContexts[context]
 						st := cx.state
-						a -= arithQeShifted[st]
+						a -= uint32(arithStates[st])
 						var bVal int
 						if a <= cLimit {
-							bVal, a, c = arithStep(cx, st, a, c)
-							shift := uint32(bits.LeadingZeros32(a)) & 31
-							a <<= shift
+							var shift uint32
+							bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+							a <<= shift & 15
 							if shift <= ct {
-								c <<= shift
+								c <<= shift & 15
 								ct -= shift
 							} else {
 								c, ct = decoder.renormBytes(c, ct, shift)
@@ -1082,14 +1078,14 @@ func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2
 							uint32(atW1>>15)<<10 | uint32(atW2>>15)<<11 | uint32(atW3>>15)<<15
 						cx := &gbContexts[context]
 						st := cx.state
-						a -= arithQeShifted[st]
+						a -= uint32(arithStates[st])
 						var bVal int
 						if a <= cLimit {
-							bVal, a, c = arithStep(cx, st, a, c)
-							shift := uint32(bits.LeadingZeros32(a)) & 31
-							a <<= shift
+							var shift uint32
+							bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+							a <<= shift & 15
 							if shift <= ct {
-								c <<= shift
+								c <<= shift & 15
 								ct -= shift
 							} else {
 								c, ct = decoder.renormBytes(c, ct, shift)
@@ -1137,13 +1133,13 @@ func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2
 						context := baseCtx | b0<<4 | b1<<10 | b2<<11 | b3<<15
 						cx := &gbContexts[context]
 						st := cx.state
-						a -= arithQeShifted[st]
+						a -= uint32(arithStates[st])
 						if a <= cLimit {
-							bVal, a, c = arithStep(cx, st, a, c)
-							shift := uint32(bits.LeadingZeros32(a)) & 31
-							a <<= shift
+							var shift uint32
+							bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+							a <<= shift & 15
 							if shift <= ct {
-								c <<= shift
+								c <<= shift & 15
 								ct -= shift
 							} else {
 								c, ct = decoder.renormBytes(c, ct, shift)
@@ -1182,13 +1178,13 @@ func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2
 					getPixelFromRow(at3Row, w+ax3, width)<<15
 				cx := &gbContexts[context]
 				st := cx.state
-				a -= arithQeShifted[st]
+				a -= uint32(arithStates[st])
 				if a <= cLimit {
-					bVal, a, c = arithStep(cx, st, a, c)
-					shift := uint32(bits.LeadingZeros32(a)) & 31
-					a <<= shift
+					var shift uint32
+					bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+					a <<= shift & 15
 					if shift <= ct {
-						c <<= shift
+						c <<= shift & 15
 						ct -= shift
 					} else {
 						c, ct = decoder.renormBytes(c, ct, shift)
@@ -1242,14 +1238,14 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 		if g.TPGDON {
 			cx := &ctxArr[0x0795]
 			st := cx.state
-			a -= arithQeShifted[st]
+			a -= uint32(arithStates[st])
 			var bit int
 			if a <= cLimit {
-				bit, a, c = arithStep(cx, st, a, c)
-				shift := uint32(bits.LeadingZeros32(a)) & 31
-				a <<= shift
+				var shift uint32
+				bit, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+				a <<= shift & 15
 				if shift <= ct {
-					c <<= shift
+					c <<= shift & 15
 					ct -= shift
 				} else {
 					c, ct = decoder.renormBytes(c, ct, shift)
@@ -1322,7 +1318,7 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 						cur2 = nextW2
 						if context == 0 && (w1|w2) == 0 {
 							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-								if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>6 {
+								if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>6 {
 									binary.LittleEndian.PutUint64(r0[idx:], 0)
 									a -= qe << 6
 									idx += 8
@@ -1331,7 +1327,7 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 							}
 						} else if context == 0x1ff7 && (w1&w2) == ^uint64(0) {
 							if state1 := ctxArr[0x1fff].state; state1&1 != 0 && a > cLimit {
-								if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>6 {
+								if qe := uint32(arithStates[state1]); qe <= (a-cLimit-1)>>6 {
 									binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
 									a -= qe << 6
 									idx += 8
@@ -1343,7 +1339,7 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 						for range 8 {
 							if context == 0 && (w1|w2)>>56 == 0 {
 								if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-									if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+									if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>3 {
 										a -= qe << 3
 										outWord <<= 8
 										w1 <<= 8
@@ -1353,7 +1349,7 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 								}
 							} else if context == 0x1ff7 && (w1&w2)>>56 == 0xff {
 								if state1 := ctxArr[0x1fff].state; state1&1 != 0 && a > cLimit {
-									if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+									if qe := uint32(arithStates[state1]); qe <= (a-cLimit-1)>>3 {
 										a -= qe << 3
 										outWord = (outWord << 8) | 0xff
 										w1 <<= 8
@@ -1369,14 +1365,14 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 								nextBase := (context<<1)&0x1df6 | uint32(w2>>63)<<9
 								w1 <<= 1
 								w2 <<= 1
-								a -= arithQeShifted[st]
+								a -= uint32(arithStates[st])
 								var bVal int
 								if a <= cLimit {
-									bVal, a, c = arithStep(cx, st, a, c)
-									shift := uint32(bits.LeadingZeros32(a)) & 31
-									a <<= shift
+									var shift uint32
+									bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+									a <<= shift & 15
 									if shift <= ct {
-										c <<= shift
+										c <<= shift & 15
 										ct -= shift
 									} else {
 										c, ct = decoder.renormBytes(c, ct, shift)
@@ -1405,7 +1401,7 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 						b2 = nb2
 						if context == 0 && (window1|window2)&0xff00 == 0 {
 							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-								if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+								if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>3 {
 									r0[idx] = 0
 									a -= qe << 3
 									idx++
@@ -1414,7 +1410,7 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 							}
 						} else if context == 0x1ff7 && (window1&window2&0xff00) == 0xff00 {
 							if state1 := ctxArr[0x1fff].state; state1&1 != 0 && a > cLimit {
-								if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+								if qe := uint32(arithStates[state1]); qe <= (a-cLimit-1)>>3 {
 									r0[idx] = 0xff
 									a -= qe << 3
 									idx++
@@ -1430,14 +1426,14 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 							nextBase := (context<<1)&0x1df6 | uint32(window2>>15)<<9
 							window1 <<= 1
 							window2 <<= 1
-							a -= arithQeShifted[st]
+							a -= uint32(arithStates[st])
 							var bVal int
 							if a <= cLimit {
-								bVal, a, c = arithStep(cx, st, a, c)
-								shift := uint32(bits.LeadingZeros32(a)) & 31
-								a <<= shift
+								var shift uint32
+								bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+								a <<= shift & 15
 								if shift <= ct {
-									c <<= shift
+									c <<= shift & 15
 									ct -= shift
 								} else {
 									c, ct = decoder.renormBytes(c, ct, shift)
@@ -1483,7 +1479,7 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 				if skipByte == 0 {
 					if (context | uint32((window1|window2)&0xff00)) == 0 {
 						if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-							if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+							if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>3 {
 								a -= qe << 3
 								r0[idx] = 0
 								continue
@@ -1491,7 +1487,7 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 						}
 					} else if context == 0x1ff7 && (window1&window2&0xff00) == 0xff00 {
 						if state1 := ctxArr[0x1fff].state; state1&1 != 0 && a > cLimit {
-							if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+							if qe := uint32(arithStates[state1]); qe <= (a-cLimit-1)>>3 {
 								a -= qe << 3
 								r0[idx] = 0xff
 								continue
@@ -1502,14 +1498,14 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 						context |= uint32(window1>>15) << 3
 						cx := &ctxArr[context&0x1fff]
 						st := cx.state
-						a -= arithQeShifted[st]
+						a -= uint32(arithStates[st])
 						var bVal int
 						if a <= cLimit {
-							bVal, a, c = arithStep(cx, st, a, c)
-							shift := uint32(bits.LeadingZeros32(a)) & 31
-							a <<= shift
+							var shift uint32
+							bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+							a <<= shift & 15
 							if shift <= ct {
-								c <<= shift
+								c <<= shift & 15
 								ct -= shift
 							} else {
 								c, ct = decoder.renormBytes(c, ct, shift)
@@ -1530,13 +1526,13 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 						if skipByte&0x80 == 0 {
 							cx := &ctxArr[context&0x1fff]
 							st := cx.state
-							a -= arithQeShifted[st]
+							a -= uint32(arithStates[st])
 							if a <= cLimit {
-								bVal, a, c = arithStep(cx, st, a, c)
-								shift := uint32(bits.LeadingZeros32(a)) & 31
-								a <<= shift
+								var shift uint32
+								bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+								a <<= shift & 15
 								if shift <= ct {
-									c <<= shift
+									c <<= shift & 15
 									ct -= shift
 								} else {
 									c, ct = decoder.renormBytes(c, ct, shift)
@@ -1567,13 +1563,13 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 				}
 				cx := &ctxArr[context&0x1fff]
 				st := cx.state
-				a -= arithQeShifted[st]
+				a -= uint32(arithStates[st])
 				if a <= cLimit {
-					bVal, a, c = arithStep(cx, st, a, c)
-					shift := uint32(bits.LeadingZeros32(a)) & 31
-					a <<= shift
+					var shift uint32
+					bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+					a <<= shift & 15
 					if shift <= ct {
-						c <<= shift
+						c <<= shift & 15
 						ct -= shift
 					} else {
 						c, ct = decoder.renormBytes(c, ct, shift)
@@ -1633,14 +1629,14 @@ func (g *GRDProc) decodeTemplate1Opt3Narrow(state *ProgressiveArithDecodeState) 
 		if tpgdon {
 			cx := &ctxArr[0x0795]
 			st := cx.state
-			a -= arithQeShifted[st]
+			a -= uint32(arithStates[st])
 			var bit int
 			if a <= cLimit {
-				bit, a, c = arithStep(cx, st, a, c)
-				shift := uint32(bits.LeadingZeros32(a)) & 31
-				a <<= shift
+				var shift uint32
+				bit, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+				a <<= shift & 15
 				if shift <= ct {
-					c <<= shift
+					c <<= shift & 15
 					ct -= shift
 				} else {
 					c, ct = decoder.renormBytes(c, ct, shift)
@@ -1660,7 +1656,7 @@ func (g *GRDProc) decodeTemplate1Opt3Narrow(state *ProgressiveArithDecodeState) 
 		}
 		if r1Bits == 0 && r2Bits == 0 {
 			if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-				if qe := arithQeShifted[state0]; uint64(gbw)*uint64(qe) <= uint64(a-cLimit-1) {
+				if qe := uint32(arithStates[state0]); uint64(gbw)*uint64(qe) <= uint64(a-cLimit-1) {
 					a -= uint32(gbw) * qe
 					binary.BigEndian.PutUint64(dstBuf[rowOff:], 0)
 					r2Bits = 0
@@ -1680,14 +1676,14 @@ func (g *GRDProc) decodeTemplate1Opt3Narrow(state *ProgressiveArithDecodeState) 
 			nextBase := (idx<<1)&0x1df6 | uint32(w1>>63)<<3 | uint32(w2>>63)<<9
 			w1 <<= 1
 			w2 <<= 1
-			a -= arithQeShifted[st]
+			a -= uint32(arithStates[st])
 			var bVal int
 			if a <= cLimit {
-				bVal, a, c = arithStep(cx, st, a, c)
-				shift := uint32(bits.LeadingZeros32(a)) & 31
-				a <<= shift
+				var shift uint32
+				bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+				a <<= shift & 15
 				if shift <= ct {
-					c <<= shift
+					c <<= shift & 15
 					ct -= shift
 				} else {
 					c, ct = decoder.renormBytes(c, ct, shift)
@@ -1751,14 +1747,14 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 		if g.TPGDON {
 			cx := &ctxArr[0x00e5]
 			st := cx.state
-			a -= arithQeShifted[st]
+			a -= uint32(arithStates[st])
 			var bit int
 			if a <= cLimit {
-				bit, a, c = arithStep(cx, st, a, c)
-				shift := uint32(bits.LeadingZeros32(a)) & 31
-				a <<= shift
+				var shift uint32
+				bit, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+				a <<= shift & 15
 				if shift <= ct {
-					c <<= shift
+					c <<= shift & 15
 					ct -= shift
 				} else {
 					c, ct = decoder.renormBytes(c, ct, shift)
@@ -1829,7 +1825,7 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 						cur2 = nextW2
 						if context == 0 && (w1|w2) == 0 {
 							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-								if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>6 {
+								if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>6 {
 									binary.LittleEndian.PutUint64(r0[idx:], 0)
 									a -= qe << 6
 									idx += 8
@@ -1838,7 +1834,7 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 							}
 						} else if context == 0x03fb && (w1&w2) == ^uint64(0) {
 							if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
-								if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>6 {
+								if qe := uint32(arithStates[state1]); qe <= (a-cLimit-1)>>6 {
 									binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
 									a -= qe << 6
 									idx += 8
@@ -1850,7 +1846,7 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 						for range 8 {
 							if context == 0 && (w1|w2)>>56 == 0 {
 								if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-									if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+									if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>3 {
 										a -= qe << 3
 										outWord <<= 8
 										w1 <<= 8
@@ -1860,7 +1856,7 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 								}
 							} else if context == 0x03fb && (w1&w2)>>56 == 0xff {
 								if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
-									if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+									if qe := uint32(arithStates[state1]); qe <= (a-cLimit-1)>>3 {
 										a -= qe << 3
 										outWord = (outWord << 8) | 0xff
 										w1 <<= 8
@@ -1876,14 +1872,14 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 								nextBase := (context<<1)&0x037a | uint32(w2>>63)<<7
 								w1 <<= 1
 								w2 <<= 1
-								a -= arithQeShifted[st]
+								a -= uint32(arithStates[st])
 								var bVal int
 								if a <= cLimit {
-									bVal, a, c = arithStep(cx, st, a, c)
-									shift := uint32(bits.LeadingZeros32(a)) & 31
-									a <<= shift
+									var shift uint32
+									bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+									a <<= shift & 15
 									if shift <= ct {
-										c <<= shift
+										c <<= shift & 15
 										ct -= shift
 									} else {
 										c, ct = decoder.renormBytes(c, ct, shift)
@@ -1912,7 +1908,7 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 						b2 = nb2
 						if context == 0 && (window1|window2)&0xff00 == 0 {
 							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-								if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+								if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>3 {
 									r0[idx] = 0
 									a -= qe << 3
 									idx++
@@ -1921,7 +1917,7 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 							}
 						} else if context == 0x03fb && (window1&window2&0xff00) == 0xff00 {
 							if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
-								if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+								if qe := uint32(arithStates[state1]); qe <= (a-cLimit-1)>>3 {
 									r0[idx] = 0xff
 									a -= qe << 3
 									idx++
@@ -1937,14 +1933,14 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 							nextBase := (context<<1)&0x037a | uint32(window2>>15)<<7
 							window1 <<= 1
 							window2 <<= 1
-							a -= arithQeShifted[st]
+							a -= uint32(arithStates[st])
 							var bVal int
 							if a <= cLimit {
-								bVal, a, c = arithStep(cx, st, a, c)
-								shift := uint32(bits.LeadingZeros32(a)) & 31
-								a <<= shift
+								var shift uint32
+								bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+								a <<= shift & 15
 								if shift <= ct {
-									c <<= shift
+									c <<= shift & 15
 									ct -= shift
 								} else {
 									c, ct = decoder.renormBytes(c, ct, shift)
@@ -1990,7 +1986,7 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 				if skipByte == 0 {
 					if (context | uint32((window1|window2)&0xff00)) == 0 {
 						if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-							if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+							if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>3 {
 								a -= qe << 3
 								r0[idx] = 0
 								continue
@@ -1998,7 +1994,7 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 						}
 					} else if context == 0x03fb && (window1&window2&0xff00) == 0xff00 {
 						if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
-							if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+							if qe := uint32(arithStates[state1]); qe <= (a-cLimit-1)>>3 {
 								a -= qe << 3
 								r0[idx] = 0xff
 								continue
@@ -2009,14 +2005,14 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 						context |= uint32(window1>>15) << 2
 						cx := &ctxArr[context&0x03ff]
 						st := cx.state
-						a -= arithQeShifted[st]
+						a -= uint32(arithStates[st])
 						var bVal int
 						if a <= cLimit {
-							bVal, a, c = arithStep(cx, st, a, c)
-							shift := uint32(bits.LeadingZeros32(a)) & 31
-							a <<= shift
+							var shift uint32
+							bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+							a <<= shift & 15
 							if shift <= ct {
-								c <<= shift
+								c <<= shift & 15
 								ct -= shift
 							} else {
 								c, ct = decoder.renormBytes(c, ct, shift)
@@ -2037,13 +2033,13 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 						if skipByte&0x80 == 0 {
 							cx := &ctxArr[context&0x03ff]
 							st := cx.state
-							a -= arithQeShifted[st]
+							a -= uint32(arithStates[st])
 							if a <= cLimit {
-								bVal, a, c = arithStep(cx, st, a, c)
-								shift := uint32(bits.LeadingZeros32(a)) & 31
-								a <<= shift
+								var shift uint32
+								bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+								a <<= shift & 15
 								if shift <= ct {
-									c <<= shift
+									c <<= shift & 15
 									ct -= shift
 								} else {
 									c, ct = decoder.renormBytes(c, ct, shift)
@@ -2074,13 +2070,13 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 				}
 				cx := &ctxArr[context&0x03ff]
 				st := cx.state
-				a -= arithQeShifted[st]
+				a -= uint32(arithStates[st])
 				if a <= cLimit {
-					bVal, a, c = arithStep(cx, st, a, c)
-					shift := uint32(bits.LeadingZeros32(a)) & 31
-					a <<= shift
+					var shift uint32
+					bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+					a <<= shift & 15
 					if shift <= ct {
-						c <<= shift
+						c <<= shift & 15
 						ct -= shift
 					} else {
 						c, ct = decoder.renormBytes(c, ct, shift)
@@ -2140,14 +2136,14 @@ func (g *GRDProc) decodeTemplate2OptNarrow(state *ProgressiveArithDecodeState) J
 		if tpgdon {
 			cx := &ctxArr[0x00e5]
 			st := cx.state
-			a -= arithQeShifted[st]
+			a -= uint32(arithStates[st])
 			var bit int
 			if a <= cLimit {
-				bit, a, c = arithStep(cx, st, a, c)
-				shift := uint32(bits.LeadingZeros32(a)) & 31
-				a <<= shift
+				var shift uint32
+				bit, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+				a <<= shift & 15
 				if shift <= ct {
-					c <<= shift
+					c <<= shift & 15
 					ct -= shift
 				} else {
 					c, ct = decoder.renormBytes(c, ct, shift)
@@ -2167,7 +2163,7 @@ func (g *GRDProc) decodeTemplate2OptNarrow(state *ProgressiveArithDecodeState) J
 		}
 		if r1Bits == 0 && r2Bits == 0 {
 			if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-				if qe := arithQeShifted[state0]; uint64(gbw)*uint64(qe) <= uint64(a-cLimit-1) {
+				if qe := uint32(arithStates[state0]); uint64(gbw)*uint64(qe) <= uint64(a-cLimit-1) {
 					a -= uint32(gbw) * qe
 					binary.BigEndian.PutUint64(dstBuf[rowOff:], 0)
 					r2Bits = 0
@@ -2187,14 +2183,14 @@ func (g *GRDProc) decodeTemplate2OptNarrow(state *ProgressiveArithDecodeState) J
 			nextBase := (idx<<1)&0x037a | uint32(w1>>63)<<2 | uint32(w2>>63)<<7
 			w1 <<= 1
 			w2 <<= 1
-			a -= arithQeShifted[st]
+			a -= uint32(arithStates[st])
 			var bVal int
 			if a <= cLimit {
-				bVal, a, c = arithStep(cx, st, a, c)
-				shift := uint32(bits.LeadingZeros32(a)) & 31
-				a <<= shift
+				var shift uint32
+				bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+				a <<= shift & 15
 				if shift <= ct {
-					c <<= shift
+					c <<= shift & 15
 					ct -= shift
 				} else {
 					c, ct = decoder.renormBytes(c, ct, shift)
@@ -2251,14 +2247,14 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 		if g.TPGDON {
 			cx := &ctxArr[0x0195]
 			st := cx.state
-			a -= arithQeShifted[st]
+			a -= uint32(arithStates[st])
 			var bit int
 			if a <= cLimit {
-				bit, a, c = arithStep(cx, st, a, c)
-				shift := uint32(bits.LeadingZeros32(a)) & 31
-				a <<= shift
+				var shift uint32
+				bit, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+				a <<= shift & 15
 				if shift <= ct {
-					c <<= shift
+					c <<= shift & 15
 					ct -= shift
 				} else {
 					c, ct = decoder.renormBytes(c, ct, shift)
@@ -2318,7 +2314,7 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 						cur1 = nextW1
 						if context == 0 && w1 == 0 {
 							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-								if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>6 {
+								if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>6 {
 									binary.LittleEndian.PutUint64(r0[idx:], 0)
 									a -= qe << 6
 									idx += 8
@@ -2327,7 +2323,7 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 							}
 						} else if context == 0x03ef && w1 == ^uint64(0) {
 							if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
-								if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>6 {
+								if qe := uint32(arithStates[state1]); qe <= (a-cLimit-1)>>6 {
 									binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
 									a -= qe << 6
 									idx += 8
@@ -2339,7 +2335,7 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 						for range 8 {
 							if context == 0 && w1>>56 == 0 {
 								if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-									if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+									if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>3 {
 										a -= qe << 3
 										outWord <<= 8
 										w1 <<= 8
@@ -2348,7 +2344,7 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 								}
 							} else if context == 0x03ef && w1>>56 == 0xff {
 								if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
-									if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+									if qe := uint32(arithStates[state1]); qe <= (a-cLimit-1)>>3 {
 										a -= qe << 3
 										outWord = (outWord << 8) | 0xff
 										w1 <<= 8
@@ -2362,14 +2358,14 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 								st := cx.state
 								nextBase := (context << 1) & 0x03ee
 								w1 <<= 1
-								a -= arithQeShifted[st]
+								a -= uint32(arithStates[st])
 								var bVal int
 								if a <= cLimit {
-									bVal, a, c = arithStep(cx, st, a, c)
-									shift := uint32(bits.LeadingZeros32(a)) & 31
-									a <<= shift
+									var shift uint32
+									bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+									a <<= shift & 15
 									if shift <= ct {
-										c <<= shift
+										c <<= shift & 15
 										ct -= shift
 									} else {
 										c, ct = decoder.renormBytes(c, ct, shift)
@@ -2394,7 +2390,7 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 						b1 = nb1
 						if context == 0 && window1&0xff00 == 0 {
 							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-								if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+								if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>3 {
 									r0[idx] = 0
 									a -= qe << 3
 									idx++
@@ -2403,7 +2399,7 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 							}
 						} else if context == 0x03ef && (window1&0xff00) == 0xff00 {
 							if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
-								if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+								if qe := uint32(arithStates[state1]); qe <= (a-cLimit-1)>>3 {
 									r0[idx] = 0xff
 									a -= qe << 3
 									idx++
@@ -2418,14 +2414,14 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 							st := cx.state
 							nextBase := (context << 1) & 0x03ee
 							window1 <<= 1
-							a -= arithQeShifted[st]
+							a -= uint32(arithStates[st])
 							var bVal int
 							if a <= cLimit {
-								bVal, a, c = arithStep(cx, st, a, c)
-								shift := uint32(bits.LeadingZeros32(a)) & 31
-								a <<= shift
+								var shift uint32
+								bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+								a <<= shift & 15
 								if shift <= ct {
-									c <<= shift
+									c <<= shift & 15
 									ct -= shift
 								} else {
 									c, ct = decoder.renormBytes(c, ct, shift)
@@ -2467,7 +2463,7 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 				if skipByte == 0 {
 					if (context | uint32(window1&0xff00)) == 0 {
 						if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-							if qe := arithQeShifted[state0]; qe <= (a-cLimit-1)>>3 {
+							if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>3 {
 								a -= qe << 3
 								r0[idx] = 0
 								continue
@@ -2475,7 +2471,7 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 						}
 					} else if context == 0x03ef && (window1&0xff00) == 0xff00 {
 						if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
-							if qe := arithQeShifted[state1]; qe <= (a-cLimit-1)>>3 {
+							if qe := uint32(arithStates[state1]); qe <= (a-cLimit-1)>>3 {
 								a -= qe << 3
 								r0[idx] = 0xff
 								continue
@@ -2486,14 +2482,14 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 						context |= uint32(window1>>15) << 4
 						cx := &ctxArr[context&0x03ff]
 						st := cx.state
-						a -= arithQeShifted[st]
+						a -= uint32(arithStates[st])
 						var bVal int
 						if a <= cLimit {
-							bVal, a, c = arithStep(cx, st, a, c)
-							shift := uint32(bits.LeadingZeros32(a)) & 31
-							a <<= shift
+							var shift uint32
+							bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+							a <<= shift & 15
 							if shift <= ct {
-								c <<= shift
+								c <<= shift & 15
 								ct -= shift
 							} else {
 								c, ct = decoder.renormBytes(c, ct, shift)
@@ -2513,13 +2509,13 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 						if skipByte&0x80 == 0 {
 							cx := &ctxArr[context&0x03ff]
 							st := cx.state
-							a -= arithQeShifted[st]
+							a -= uint32(arithStates[st])
 							if a <= cLimit {
-								bVal, a, c = arithStep(cx, st, a, c)
-								shift := uint32(bits.LeadingZeros32(a)) & 31
-								a <<= shift
+								var shift uint32
+								bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+								a <<= shift & 15
 								if shift <= ct {
-									c <<= shift
+									c <<= shift & 15
 									ct -= shift
 								} else {
 									c, ct = decoder.renormBytes(c, ct, shift)
@@ -2549,13 +2545,13 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 				}
 				cx := &ctxArr[context&0x03ff]
 				st := cx.state
-				a -= arithQeShifted[st]
+				a -= uint32(arithStates[st])
 				if a <= cLimit {
-					bVal, a, c = arithStep(cx, st, a, c)
-					shift := uint32(bits.LeadingZeros32(a)) & 31
-					a <<= shift
+					var shift uint32
+					bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+					a <<= shift & 15
 					if shift <= ct {
-						c <<= shift
+						c <<= shift & 15
 						ct -= shift
 					} else {
 						c, ct = decoder.renormBytes(c, ct, shift)
@@ -2612,14 +2608,14 @@ func (g *GRDProc) decodeTemplate3OptNarrow(state *ProgressiveArithDecodeState) J
 		if tpgdon {
 			cx := &ctxArr[0x0195]
 			st := cx.state
-			a -= arithQeShifted[st]
+			a -= uint32(arithStates[st])
 			var bit int
 			if a <= cLimit {
-				bit, a, c = arithStep(cx, st, a, c)
-				shift := uint32(bits.LeadingZeros32(a)) & 31
-				a <<= shift
+				var shift uint32
+				bit, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+				a <<= shift & 15
 				if shift <= ct {
-					c <<= shift
+					c <<= shift & 15
 					ct -= shift
 				} else {
 					c, ct = decoder.renormBytes(c, ct, shift)
@@ -2638,7 +2634,7 @@ func (g *GRDProc) decodeTemplate3OptNarrow(state *ProgressiveArithDecodeState) J
 		}
 		if r1Bits == 0 {
 			if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-				if qe := arithQeShifted[state0]; uint64(gbw)*uint64(qe) <= uint64(a-cLimit-1) {
+				if qe := uint32(arithStates[state0]); uint64(gbw)*uint64(qe) <= uint64(a-cLimit-1) {
 					a -= uint32(gbw) * qe
 					binary.BigEndian.PutUint64(dstBuf[rowOff:], 0)
 					r1Bits = 0
@@ -2655,14 +2651,14 @@ func (g *GRDProc) decodeTemplate3OptNarrow(state *ProgressiveArithDecodeState) J
 			st := cx.state
 			nextBase := (idx<<1)&0x03ee | uint32(w1>>63)<<4
 			w1 <<= 1
-			a -= arithQeShifted[st]
+			a -= uint32(arithStates[st])
 			var bVal int
 			if a <= cLimit {
-				bVal, a, c = arithStep(cx, st, a, c)
-				shift := uint32(bits.LeadingZeros32(a)) & 31
-				a <<= shift
+				var shift uint32
+				bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+				a <<= shift & 15
 				if shift <= ct {
-					c <<= shift
+					c <<= shift & 15
 					ct -= shift
 				} else {
 					c, ct = decoder.renormBytes(c, ct, shift)
@@ -2738,14 +2734,14 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 		if g.TPGDON {
 			cx := &gbContexts[tpgdCtx]
 			st := cx.state
-			a -= arithQeShifted[st]
+			a -= uint32(arithStates[st])
 			var bit int
 			if a <= cLimit {
-				bit, a, c = arithStep(cx, st, a, c)
-				shift := uint32(bits.LeadingZeros32(a)) & 31
-				a <<= shift
+				var shift uint32
+				bit, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+				a <<= shift & 15
 				if shift <= ct {
-					c <<= shift
+					c <<= shift & 15
 					ct -= shift
 				} else {
 					c, ct = decoder.renormBytes(c, ct, shift)
@@ -2815,13 +2811,13 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 				context := baseCtx | getPixelFromRow(at0Row, w+ax0, width)<<atShift
 				cx := &gbContexts[context]
 				st := cx.state
-				a -= arithQeShifted[st]
+				a -= uint32(arithStates[st])
 				if a <= cLimit {
-					bVal, a, c = arithStep(cx, st, a, c)
-					shift := uint32(bits.LeadingZeros32(a)) & 31
-					a <<= shift
+					var shift uint32
+					bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+					a <<= shift & 15
 					if shift <= ct {
-						c <<= shift
+						c <<= shift & 15
 						ct -= shift
 					} else {
 						c, ct = decoder.renormBytes(c, ct, shift)
@@ -2875,14 +2871,14 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 						context := baseCtx | uint32((curHist>>dist0)&1)<<atShift
 						cx := &gbContexts[context]
 						st := cx.state
-						a -= arithQeShifted[st]
+						a -= uint32(arithStates[st])
 						var bVal int
 						if a <= cLimit {
-							bVal, a, c = arithStep(cx, st, a, c)
-							shift := uint32(bits.LeadingZeros32(a)) & 31
-							a <<= shift
+							var shift uint32
+							bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+							a <<= shift & 15
 							if shift <= ct {
-								c <<= shift
+								c <<= shift & 15
 								ct -= shift
 							} else {
 								c, ct = decoder.renormBytes(c, ct, shift)
@@ -2902,14 +2898,14 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 						context := baseCtx | uint32(atW0>>15)<<atShift
 						cx := &gbContexts[context]
 						st := cx.state
-						a -= arithQeShifted[st]
+						a -= uint32(arithStates[st])
 						var bVal int
 						if a <= cLimit {
-							bVal, a, c = arithStep(cx, st, a, c)
-							shift := uint32(bits.LeadingZeros32(a)) & 31
-							a <<= shift
+							var shift uint32
+							bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+							a <<= shift & 15
 							if shift <= ct {
-								c <<= shift
+								c <<= shift & 15
 								ct -= shift
 							} else {
 								c, ct = decoder.renormBytes(c, ct, shift)
@@ -2939,13 +2935,13 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 						context := baseCtx | atBit<<atShift
 						cx := &gbContexts[context]
 						st := cx.state
-						a -= arithQeShifted[st]
+						a -= uint32(arithStates[st])
 						if a <= cLimit {
-							bVal, a, c = arithStep(cx, st, a, c)
-							shift := uint32(bits.LeadingZeros32(a)) & 31
-							a <<= shift
+							var shift uint32
+							bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+							a <<= shift & 15
 							if shift <= ct {
-								c <<= shift
+								c <<= shift & 15
 								ct -= shift
 							} else {
 								c, ct = decoder.renormBytes(c, ct, shift)
@@ -2977,13 +2973,13 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 				context := baseCtx | getPixelFromRow(at0Row, w+ax0, width)<<atShift
 				cx := &gbContexts[context]
 				st := cx.state
-				a -= arithQeShifted[st]
+				a -= uint32(arithStates[st])
 				if a <= cLimit {
-					bVal, a, c = arithStep(cx, st, a, c)
-					shift := uint32(bits.LeadingZeros32(a)) & 31
-					a <<= shift
+					var shift uint32
+					bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+					a <<= shift & 15
 					if shift <= ct {
-						c <<= shift
+						c <<= shift & 15
 						ct -= shift
 					} else {
 						c, ct = decoder.renormBytes(c, ct, shift)
@@ -3035,14 +3031,14 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 		if g.TPGDON {
 			cx := &gbContexts[0x0195]
 			st := cx.state
-			a -= arithQeShifted[st]
+			a -= uint32(arithStates[st])
 			var bit int
 			if a <= cLimit {
-				bit, a, c = arithStep(cx, st, a, c)
-				shift := uint32(bits.LeadingZeros32(a)) & 31
-				a <<= shift
+				var shift uint32
+				bit, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+				a <<= shift & 15
 				if shift <= ct {
-					c <<= shift
+					c <<= shift & 15
 					ct -= shift
 				} else {
 					c, ct = decoder.renormBytes(c, ct, shift)
@@ -3102,13 +3098,13 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 				context := baseCtx | getPixelFromRow(at0Row, w+ax0, width)<<4
 				cx := &gbContexts[context]
 				st := cx.state
-				a -= arithQeShifted[st]
+				a -= uint32(arithStates[st])
 				if a <= cLimit {
-					bVal, a, c = arithStep(cx, st, a, c)
-					shift := uint32(bits.LeadingZeros32(a)) & 31
-					a <<= shift
+					var shift uint32
+					bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+					a <<= shift & 15
 					if shift <= ct {
-						c <<= shift
+						c <<= shift & 15
 						ct -= shift
 					} else {
 						c, ct = decoder.renormBytes(c, ct, shift)
@@ -3155,14 +3151,14 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 						context := baseCtx | uint32((curHist>>dist0)&1)<<4
 						cx := &gbContexts[context]
 						st := cx.state
-						a -= arithQeShifted[st]
+						a -= uint32(arithStates[st])
 						var bVal int
 						if a <= cLimit {
-							bVal, a, c = arithStep(cx, st, a, c)
-							shift := uint32(bits.LeadingZeros32(a)) & 31
-							a <<= shift
+							var shift uint32
+							bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+							a <<= shift & 15
 							if shift <= ct {
-								c <<= shift
+								c <<= shift & 15
 								ct -= shift
 							} else {
 								c, ct = decoder.renormBytes(c, ct, shift)
@@ -3181,14 +3177,14 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 						context := baseCtx | uint32(atW0>>15)<<4
 						cx := &gbContexts[context]
 						st := cx.state
-						a -= arithQeShifted[st]
+						a -= uint32(arithStates[st])
 						var bVal int
 						if a <= cLimit {
-							bVal, a, c = arithStep(cx, st, a, c)
-							shift := uint32(bits.LeadingZeros32(a)) & 31
-							a <<= shift
+							var shift uint32
+							bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+							a <<= shift & 15
 							if shift <= ct {
-								c <<= shift
+								c <<= shift & 15
 								ct -= shift
 							} else {
 								c, ct = decoder.renormBytes(c, ct, shift)
@@ -3217,13 +3213,13 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 						context := baseCtx | atBit<<4
 						cx := &gbContexts[context]
 						st := cx.state
-						a -= arithQeShifted[st]
+						a -= uint32(arithStates[st])
 						if a <= cLimit {
-							bVal, a, c = arithStep(cx, st, a, c)
-							shift := uint32(bits.LeadingZeros32(a)) & 31
-							a <<= shift
+							var shift uint32
+							bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+							a <<= shift & 15
 							if shift <= ct {
-								c <<= shift
+								c <<= shift & 15
 								ct -= shift
 							} else {
 								c, ct = decoder.renormBytes(c, ct, shift)
@@ -3254,13 +3250,13 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 				context := baseCtx | getPixelFromRow(at0Row, w+ax0, width)<<4
 				cx := &gbContexts[context]
 				st := cx.state
-				a -= arithQeShifted[st]
+				a -= uint32(arithStates[st])
 				if a <= cLimit {
-					bVal, a, c = arithStep(cx, st, a, c)
-					shift := uint32(bits.LeadingZeros32(a)) & 31
-					a <<= shift
+					var shift uint32
+					bVal, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+					a <<= shift & 15
 					if shift <= ct {
-						c <<= shift
+						c <<= shift & 15
 						ct -= shift
 					} else {
 						c, ct = decoder.renormBytes(c, ct, shift)

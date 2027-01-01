@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1208,4 +1208,264 @@ wide_rep_next:
 	JNZ wide_rep_row
 	VZEROUPPER
 wide_ret:
+	RET
+
+DATA bitRev256<>+0(SB)/8, $0xe060a020c0408000
+DATA bitRev256<>+8(SB)/8, $0xf070b030d0509010
+DATA bitRev256<>+16(SB)/8, $0xe868a828c8488808
+DATA bitRev256<>+24(SB)/8, $0xf878b838d8589818
+DATA bitRev256<>+32(SB)/8, $0xe464a424c4448404
+DATA bitRev256<>+40(SB)/8, $0xf474b434d4549414
+DATA bitRev256<>+48(SB)/8, $0xec6cac2ccc4c8c0c
+DATA bitRev256<>+56(SB)/8, $0xfc7cbc3cdc5c9c1c
+DATA bitRev256<>+64(SB)/8, $0xe262a222c2428202
+DATA bitRev256<>+72(SB)/8, $0xf272b232d2529212
+DATA bitRev256<>+80(SB)/8, $0xea6aaa2aca4a8a0a
+DATA bitRev256<>+88(SB)/8, $0xfa7aba3ada5a9a1a
+DATA bitRev256<>+96(SB)/8, $0xe666a626c6468606
+DATA bitRev256<>+104(SB)/8, $0xf676b636d6569616
+DATA bitRev256<>+112(SB)/8, $0xee6eae2ece4e8e0e
+DATA bitRev256<>+120(SB)/8, $0xfe7ebe3ede5e9e1e
+DATA bitRev256<>+128(SB)/8, $0xe161a121c1418101
+DATA bitRev256<>+136(SB)/8, $0xf171b131d1519111
+DATA bitRev256<>+144(SB)/8, $0xe969a929c9498909
+DATA bitRev256<>+152(SB)/8, $0xf979b939d9599919
+DATA bitRev256<>+160(SB)/8, $0xe565a525c5458505
+DATA bitRev256<>+168(SB)/8, $0xf575b535d5559515
+DATA bitRev256<>+176(SB)/8, $0xed6dad2dcd4d8d0d
+DATA bitRev256<>+184(SB)/8, $0xfd7dbd3ddd5d9d1d
+DATA bitRev256<>+192(SB)/8, $0xe363a323c3438303
+DATA bitRev256<>+200(SB)/8, $0xf373b333d3539313
+DATA bitRev256<>+208(SB)/8, $0xeb6bab2bcb4b8b0b
+DATA bitRev256<>+216(SB)/8, $0xfb7bbb3bdb5b9b1b
+DATA bitRev256<>+224(SB)/8, $0xe767a727c7478707
+DATA bitRev256<>+232(SB)/8, $0xf777b737d7579717
+DATA bitRev256<>+240(SB)/8, $0xef6faf2fcf4f8f0f
+DATA bitRev256<>+248(SB)/8, $0xff7fbf3fdf5f9f1f
+GLOBL bitRev256<>(SB), (RODATA|NOPTR), $256
+
+DATA rgbaAlphaMask<>+0(SB)/8, $0xff000000ff000000
+DATA rgbaAlphaMask<>+8(SB)/8, $0xff000000ff000000
+DATA rgbaAlphaMask<>+16(SB)/8, $0xff000000ff000000
+DATA rgbaAlphaMask<>+24(SB)/8, $0xff000000ff000000
+GLOBL rgbaAlphaMask<>(SB), (RODATA|NOPTR), $32
+
+DATA rgbaShufRB<>+0(SB)/8, $0x8006800480028000
+DATA rgbaShufRB<>+8(SB)/8, $0x800e800c800a8008
+DATA rgbaShufRB<>+16(SB)/8, $0x8006800480028000
+DATA rgbaShufRB<>+24(SB)/8, $0x800e800c800a8008
+GLOBL rgbaShufRB<>(SB), (RODATA|NOPTR), $32
+
+DATA rgbaShufGG<>+0(SB)/8, $0x8005800580018001
+DATA rgbaShufGG<>+8(SB)/8, $0x800d800d80098009
+DATA rgbaShufGG<>+16(SB)/8, $0x8005800580018001
+DATA rgbaShufGG<>+24(SB)/8, $0x800d800d80098009
+GLOBL rgbaShufGG<>(SB), (RODATA|NOPTR), $32
+
+DATA rgbaCoefRB<>+0(SB)/8, $0x1d2f4c8b1d2f4c8b
+DATA rgbaCoefRB<>+8(SB)/8, $0x1d2f4c8b1d2f4c8b
+DATA rgbaCoefRB<>+16(SB)/8, $0x1d2f4c8b1d2f4c8b
+DATA rgbaCoefRB<>+24(SB)/8, $0x1d2f4c8b1d2f4c8b
+GLOBL rgbaCoefRB<>(SB), (RODATA|NOPTR), $32
+
+DATA rgbaCoefGG<>+0(SB)/8, $0x4b234b234b234b23
+DATA rgbaCoefGG<>+8(SB)/8, $0x4b234b234b234b23
+DATA rgbaCoefGG<>+16(SB)/8, $0x4b234b234b234b23
+DATA rgbaCoefGG<>+24(SB)/8, $0x4b234b234b234b23
+GLOBL rgbaCoefGG<>(SB), (RODATA|NOPTR), $32
+
+TEXT ·binarizeGrayRowAVX2(SB), NOSPLIT, $0-25
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ fullBytes+16(FP), CX
+	MOVBLZX threshold+24(FP), AX
+	ANDQ $-4, CX
+	CMPQ CX, $4
+	JL bin_gray_ret
+	LEAQ bitRev256<>(SB), R12
+	MOVL $0x80, DX
+	VMOVD DX, X4
+	VPBROADCASTB X4, Y4
+	XORL $0x80, AX
+	VMOVD AX, X5
+	VPBROADCASTB X5, Y5
+bin_gray_loop:
+	VMOVDQU (SI), Y0
+	VPXOR Y4, Y0, Y0
+	VPCMPGTB Y0, Y5, Y0
+	VPMOVMSKB Y0, AX
+	MOVBLZX AL, BX
+	MOVB (R12)(BX*1), BL
+	MOVB BL, (DI)
+	SHRL $8, AX
+	MOVBLZX AL, BX
+	MOVB (R12)(BX*1), BL
+	MOVB BL, 1(DI)
+	SHRL $8, AX
+	MOVBLZX AL, BX
+	MOVB (R12)(BX*1), BL
+	MOVB BL, 2(DI)
+	SHRL $8, AX
+	MOVB (R12)(AX*1), AL
+	MOVB AL, 3(DI)
+	ADDQ $32, SI
+	ADDQ $4, DI
+	SUBQ $4, CX
+	JNZ bin_gray_loop
+	VZEROUPPER
+bin_gray_ret:
+	RET
+
+TEXT ·binarizeRGBARowAVX2(SB), NOSPLIT, $0-40
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ fullBytes+16(FP), CX
+	MOVL threshS+24(FP), AX
+	XORQ R8, R8
+	TESTQ CX, CX
+	JLE bin_rgba_ret
+	LEAQ bitRev256<>(SB), R12
+	VMOVD AX, X5
+	VPBROADCASTD X5, Y5
+	VMOVDQU rgbaAlphaMask<>(SB), Y6
+	VPXOR Y7, Y7, Y7
+	VMOVDQU rgbaShufRB<>(SB), Y8
+	VMOVDQU rgbaShufGG<>(SB), Y9
+	VMOVDQU rgbaCoefRB<>(SB), Y10
+	VMOVDQU rgbaCoefGG<>(SB), Y11
+bin_rgba_loop:
+	VMOVDQU (SI), Y0
+	VPAND Y6, Y0, Y1
+	VPCMPEQD Y6, Y1, Y2
+	VPCMPEQD Y7, Y1, Y3
+	VPOR Y2, Y3, Y3
+	VMOVMSKPS Y3, AX
+	CMPL AX, $0xFF
+	JNE bin_rgba_done
+	VPSHUFB Y8, Y0, Y1
+	VPSHUFB Y9, Y0, Y3
+	VPMADDWD Y10, Y1, Y1
+	VPMADDWD Y11, Y3, Y3
+	VPADDD Y3, Y1, Y1
+	VPCMPGTD Y1, Y5, Y1
+	VPAND Y2, Y1, Y1
+	VMOVMSKPS Y1, AX
+	MOVB (R12)(AX*1), AL
+	MOVB AL, (DI)
+	ADDQ $32, SI
+	INCQ DI
+	INCQ R8
+	DECQ CX
+	JNZ bin_rgba_loop
+bin_rgba_done:
+	VZEROUPPER
+bin_rgba_ret:
+	MOVQ R8, ret+32(FP)
+	RET
+
+TEXT ·packRGBARowAVX2(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ fullBytes+16(FP), CX
+	XORQ R8, R8
+	TESTQ CX, CX
+	JLE pack_rgba_ret
+	LEAQ bitRev256<>(SB), R12
+	VMOVDQU rgbaAlphaMask<>(SB), Y6
+	VPCMPEQD Y7, Y7, Y7
+	CMPQ CX, $2
+	JL pack_rgba_1_chk
+pack_rgba_2:
+	VMOVDQU (SI), Y0
+	VMOVDQU 32(SI), Y3
+	VPCMPEQD Y6, Y0, Y1
+	VPCMPEQD Y7, Y0, Y2
+	VPCMPEQD Y6, Y3, Y4
+	VPCMPEQD Y7, Y3, Y5
+	VPOR Y1, Y2, Y2
+	VPOR Y4, Y5, Y5
+	VPAND Y2, Y5, Y5
+	VMOVMSKPS Y5, AX
+	CMPL AX, $0xFF
+	JNE pack_rgba_1_chk
+	VMOVMSKPS Y1, AX
+	VMOVMSKPS Y4, BX
+	MOVB (R12)(AX*1), AL
+	MOVB (R12)(BX*1), BL
+	MOVB AL, (DI)
+	MOVB BL, 1(DI)
+	ADDQ $64, SI
+	ADDQ $2, DI
+	ADDQ $2, R8
+	SUBQ $2, CX
+	CMPQ CX, $2
+	JGE pack_rgba_2
+pack_rgba_1_chk:
+	TESTQ CX, CX
+	JLE pack_rgba_done
+pack_rgba_1:
+	VMOVDQU (SI), Y0
+	VPCMPEQD Y6, Y0, Y1
+	VPCMPEQD Y7, Y0, Y2
+	VPOR Y1, Y2, Y2
+	VMOVMSKPS Y2, AX
+	CMPL AX, $0xFF
+	JNE pack_rgba_done
+	VMOVMSKPS Y1, AX
+	MOVB (R12)(AX*1), AL
+	MOVB AL, (DI)
+	ADDQ $32, SI
+	INCQ DI
+	INCQ R8
+	DECQ CX
+	JNZ pack_rgba_1
+pack_rgba_done:
+	VZEROUPPER
+pack_rgba_ret:
+	MOVQ R8, ret+24(FP)
+	RET
+
+TEXT ·packGrayRowAVX2(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ fullBytes+16(FP), CX
+	XORQ R8, R8
+	ANDQ $-4, CX
+	CMPQ CX, $4
+	JL pack_gray_ret
+	LEAQ bitRev256<>(SB), R12
+	VPXOR Y6, Y6, Y6
+	VPCMPEQD Y7, Y7, Y7
+pack_gray_loop:
+	VMOVDQU (SI), Y0
+	VPCMPEQB Y6, Y0, Y1
+	VPCMPEQB Y7, Y0, Y2
+	VPOR Y1, Y2, Y2
+	VPMOVMSKB Y2, AX
+	CMPL AX, $-1
+	JNE pack_gray_done
+	VPMOVMSKB Y1, AX
+	MOVBLZX AL, BX
+	MOVB (R12)(BX*1), BL
+	MOVB BL, (DI)
+	SHRL $8, AX
+	MOVBLZX AL, BX
+	MOVB (R12)(BX*1), BL
+	MOVB BL, 1(DI)
+	SHRL $8, AX
+	MOVBLZX AL, BX
+	MOVB (R12)(BX*1), BL
+	MOVB BL, 2(DI)
+	SHRL $8, AX
+	MOVB (R12)(AX*1), AL
+	MOVB AL, 3(DI)
+	ADDQ $32, SI
+	ADDQ $4, DI
+	ADDQ $4, R8
+	SUBQ $4, CX
+	JNZ pack_gray_loop
+pack_gray_done:
+	VZEROUPPER
+pack_gray_ret:
+	MOVQ R8, ret+24(FP)
 	RET

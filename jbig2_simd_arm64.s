@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -945,4 +945,170 @@ wide_rep_next:
 	SUBS $1, R5
 	BNE wide_rep_row
 wide_ret:
+	RET
+
+TEXT ·binarizeGrayRowNEON(SB), NOSPLIT, $0-25
+	MOVD dst+0(FP), R0
+	MOVD src+8(FP), R1
+	MOVD fullBytes+16(FP), R2
+	MOVBU threshold+24(FP), R3
+	AND $-2, R2
+	CMP $2, R2
+	BLT bin_gray_ret
+	VDUP R3, V4.B16
+	MOVD $expandBitMask<>(SB), R4
+	VLD1 (R4), [V5.B16]
+bin_gray_loop:
+	VLD1.P 16(R1), [V0.B16]
+	VCMHI V0.B16, V4.B16, V0.B16
+	VAND V5.B16, V0.B16, V0.B16
+	VADDP V0.B16, V0.B16, V0.B16
+	VADDP V0.B16, V0.B16, V0.B16
+	VADDP V0.B16, V0.B16, V0.B16
+	VMOV V0.H[0], R5
+	MOVH.P R5, 2(R0)
+	SUBS $2, R2
+	BNE bin_gray_loop
+bin_gray_ret:
+	RET
+
+TEXT ·binarizeRGBARowNEON(SB), NOSPLIT, $0-40
+	MOVD dst+0(FP), R0
+	MOVD src+8(FP), R1
+	MOVD fullBytes+16(FP), R2
+	MOVWU threshS+24(FP), R3
+	MOVD $0, R8
+	CMP $0, R2
+	BLE bin_rgba_ret
+	MOVD $0xFF, R4
+	VDUP R4, V8.B8
+	VEOR V9.B16, V9.B16, V9.B16
+	MOVD $19595, R4
+	VDUP R4, V10.H8
+	MOVD $38470, R4
+	VDUP R4, V11.H8
+	MOVD $7471, R4
+	VDUP R4, V12.H8
+	VDUP R3, V13.S4
+	MOVD $expandBitMask<>(SB), R4
+	VLD1 (R4), [V14.B16]
+bin_rgba_loop:
+	VLD1.P 32(R1), [V0.B16, V1.B16]
+	VUZP1 V1.B16, V0.B16, V2.B16
+	VUZP2 V1.B16, V0.B16, V3.B16
+	VUZP1 V2.B16, V2.B16, V0.B16
+	VUZP2 V2.B16, V2.B16, V2.B16
+	VUZP1 V3.B16, V3.B16, V1.B16
+	VUZP2 V3.B16, V3.B16, V3.B16
+	VCMEQ V8.B8, V3.B8, V4.B8
+	VCMEQ V9.B8, V3.B8, V5.B8
+	VORR V4.B8, V5.B8, V5.B8
+	VMOV V5.D[0], R6
+	CMP $-1, R6
+	BNE bin_rgba_ret
+	VUSHLL $0, V0.B8, V0.H8
+	VUSHLL $0, V1.B8, V1.H8
+	VUSHLL $0, V2.B8, V2.H8
+	VUMULL V0.H4, V10.H4, V6.S4
+	VUMLAL V1.H4, V11.H4, V6.S4
+	VUMLAL V2.H4, V12.H4, V6.S4
+	VUMULL2 V0.H8, V10.H8, V7.S4
+	VUMLAL2 V1.H8, V11.H8, V7.S4
+	VUMLAL2 V2.H8, V12.H8, V7.S4
+	VCMHI V6.S4, V13.S4, V6.S4
+	VCMHI V7.S4, V13.S4, V7.S4
+	VXTN V6.S4, V6.H4
+	VXTN2 V7.S4, V6.H8
+	VXTN V6.H8, V6.B8
+	VAND V4.B8, V6.B8, V6.B8
+	VAND V14.B8, V6.B8, V6.B8
+	VADDP V6.B8, V6.B8, V6.B8
+	VADDP V6.B8, V6.B8, V6.B8
+	VADDP V6.B8, V6.B8, V6.B8
+	VMOV V6.B[0], R6
+	MOVB.P R6, 1(R0)
+	ADD $1, R8
+	SUBS $1, R2
+	BNE bin_rgba_loop
+bin_rgba_ret:
+	MOVD R8, ret+32(FP)
+	RET
+
+TEXT ·packRGBARowNEON(SB), NOSPLIT, $0-32
+	MOVD dst+0(FP), R0
+	MOVD src+8(FP), R1
+	MOVD fullBytes+16(FP), R2
+	MOVD $0, R8
+	CMP $0, R2
+	BLE pack_rgba_ret
+	MOVW $0xFF000000, R4
+	VDUP R4, V8.S4
+	MOVD $neonAllOnes<>(SB), R4
+	VLD1 (R4), [V9.B16]
+	MOVD $expandBitMask<>(SB), R4
+	VLD1 (R4), [V14.B16]
+pack_rgba_loop:
+	VLD1.P 32(R1), [V0.B16, V1.B16]
+	VCMEQ V8.S4, V0.S4, V2.S4
+	VCMEQ V9.S4, V0.S4, V3.S4
+	VCMEQ V8.S4, V1.S4, V4.S4
+	VCMEQ V9.S4, V1.S4, V5.S4
+	VORR V2.B16, V3.B16, V3.B16
+	VORR V4.B16, V5.B16, V5.B16
+	VAND V3.B16, V5.B16, V5.B16
+	VMOV V5.D[0], R6
+	VMOV V5.D[1], R7
+	AND R6, R7, R6
+	CMP $-1, R6
+	BNE pack_rgba_ret
+	VXTN V2.S4, V2.H4
+	VXTN2 V4.S4, V2.H8
+	VXTN V2.H8, V2.B8
+	VAND V14.B8, V2.B8, V2.B8
+	VADDP V2.B8, V2.B8, V2.B8
+	VADDP V2.B8, V2.B8, V2.B8
+	VADDP V2.B8, V2.B8, V2.B8
+	VMOV V2.B[0], R6
+	MOVB.P R6, 1(R0)
+	ADD $1, R8
+	SUBS $1, R2
+	BNE pack_rgba_loop
+pack_rgba_ret:
+	MOVD R8, ret+24(FP)
+	RET
+
+TEXT ·packGrayRowNEON(SB), NOSPLIT, $0-32
+	MOVD dst+0(FP), R0
+	MOVD src+8(FP), R1
+	MOVD fullBytes+16(FP), R2
+	MOVD $0, R8
+	AND $-2, R2
+	CMP $2, R2
+	BLT pack_gray_ret
+	VEOR V8.B16, V8.B16, V8.B16
+	MOVD $neonAllOnes<>(SB), R4
+	VLD1 (R4), [V9.B16]
+	MOVD $expandBitMask<>(SB), R4
+	VLD1 (R4), [V14.B16]
+pack_gray_loop:
+	VLD1.P 16(R1), [V0.B16]
+	VCMEQ V8.B16, V0.B16, V1.B16
+	VCMEQ V9.B16, V0.B16, V2.B16
+	VORR V1.B16, V2.B16, V2.B16
+	VMOV V2.D[0], R6
+	VMOV V2.D[1], R7
+	AND R6, R7, R6
+	CMP $-1, R6
+	BNE pack_gray_ret
+	VAND V14.B16, V1.B16, V1.B16
+	VADDP V1.B16, V1.B16, V1.B16
+	VADDP V1.B16, V1.B16, V1.B16
+	VADDP V1.B16, V1.B16, V1.B16
+	VMOV V1.H[0], R6
+	MOVH.P R6, 2(R0)
+	ADD $2, R8
+	SUBS $2, R2
+	BNE pack_gray_loop
+pack_gray_ret:
+	MOVD R8, ret+24(FP)
 	RET

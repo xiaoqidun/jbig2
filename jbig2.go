@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -892,6 +892,9 @@ func (d *Decoder) decodeAllParallel(packed bool) ([]image.Image, []PackedBitmap,
 	}
 	releasePlanGlobals := func() {
 		for _, seg := range globalList {
+			if seg.SymbolDict != nil {
+				seg.SymbolDict.releaseSlabs()
+			}
 			releaseSegmentPooledContexts(seg)
 		}
 	}

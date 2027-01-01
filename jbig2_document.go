@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,10 +21,13 @@ import (
 	"image/color"
 	"io"
 	"math"
+	"runtime"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
-// 段头、符号ID霍夫曼表、轻扫条目估算及单页区域并发阈值常量
+// 段头、符号ID霍夫曼表、轻扫条目估算、单页区域并发阈值与复用工作池参数常量
 const (
 	headerEntryBytes        uint64 = 8
 	symbolCodeEntryBytes    uint64 = 20
@@ -32,6 +35,8 @@ const (
 	scannedEntryBaseBytes   uint64 = 128
 	parallelRegionMinPixels uint64 = 4096
 	parallelRegionMaxBatch  int    = 64
+	regionPoolMaxWorkers    int    = 8
+	regionPoolIdleTimeout          = 250 * time.Millisecond
 )
 
 // Result段解析与页面解码状态常量
@@ -46,6 +51,12 @@ const (
 	ResultDecodeToBeContinued Result = 3
 	// ResultPageCompleted 页面完成
 	ResultPageCompleted Result = 4
+)
+
+// 批解码复用的有界小规模区域工作池及完成通道对象池
+var (
+	globalRegionPool   = &regionWorkerPool{ch: make(chan regionPoolTask, parallelRegionMaxBatch)}
+	regionDoneChanPool = sync.Pool{New: func() any { return make(chan int, parallelRegionMaxBatch) }}
 )
 
 // Result 段解析的状态，包括成功、失败、继续解码及页面或数据结束
@@ -140,10 +151,23 @@ type regionBatchItem struct {
 	groupedIdx int
 }
 
-// regionDecodeJob 单页并发区域段解码工作项
-type regionDecodeJob struct {
-	item regionBatchItem
-	slot chan regionDecodeResult
+// regionPoolTask 批解码复用工作池执行的单个区域解码任务
+type regionPoolTask struct {
+	doc          *Document
+	ctx          context.Context
+	item         regionBatchItem
+	limits       Limits
+	baseSegList  []*Segment
+	baseSegIndex map[uint32]*Segment
+	dst          *regionDecodeResult
+	done         chan int
+	idx          int
+}
+
+// regionWorkerPool 批解码复用的有界小规模区域并发工作池
+type regionWorkerPool struct {
+	ch      chan regionPoolTask
+	workers atomic.Int32
 }
 
 // regionDecodeResult 单页并发区域段解码结果
@@ -331,6 +355,63 @@ func refsHitDropped(seg *Segment, dropped map[uint32]bool) bool {
 		}
 	}
 	return false
+}
+
+// ensureWorkers 按目标并发度懒启动工作协程，总数受限于核数与小规模上限
+// 入参: want 目标并发数
+func (p *regionWorkerPool) ensureWorkers(want int) {
+	capWorkers := int32(min(regionPoolMaxWorkers, runtime.GOMAXPROCS(0)))
+	target := min(int32(want), capWorkers)
+	for {
+		cur := p.workers.Load()
+		if cur >= target {
+			return
+		}
+		if p.workers.CompareAndSwap(cur, cur+1) {
+			go p.runWorker()
+		}
+	}
+}
+
+// submit 向有界工作池投递区域解码任务并保证存在活跃消费者
+// 入参: task 区域任务, want 目标并发数
+func (p *regionWorkerPool) submit(task regionPoolTask, want int) {
+	p.ensureWorkers(want)
+	p.ch <- task
+	if p.workers.Load() == 0 {
+		p.ensureWorkers(1)
+	}
+}
+
+// runWorker 循环消费区域解码任务并在空闲超时后安全退出回收协程
+func (p *regionWorkerPool) runWorker() {
+	timer := time.NewTimer(regionPoolIdleTimeout)
+	defer timer.Stop()
+	for {
+		select {
+		case task := <-p.ch:
+			*task.dst = task.doc.decodeImmediateRegionWorker(task.ctx, task.item, task.limits, task.baseSegList, task.baseSegIndex)
+			task.done <- task.idx
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(regionPoolIdleTimeout)
+		case <-timer.C:
+			p.workers.Add(-1)
+			select {
+			case task := <-p.ch:
+				p.workers.Add(1)
+				*task.dst = task.doc.decodeImmediateRegionWorker(task.ctx, task.item, task.limits, task.baseSegList, task.baseSegIndex)
+				task.done <- task.idx
+				timer.Reset(regionPoolIdleTimeout)
+			default:
+				return
+			}
+		}
+	}
 }
 
 // attachDocument 为页面文档构造共享只读全局段索引的轻量外壳
@@ -618,6 +699,9 @@ func (d *Document) releaseSegmentData(seg *Segment) {
 		if d.budget != nil && symReleased > 0 {
 			d.budget.releaseMemory(symReleased)
 		}
+	}
+	if seg.SymbolDict != nil {
+		seg.SymbolDict.releaseSlabs()
 	}
 	seg.symbolsCharged = false
 	seg.Image = nil
@@ -1453,6 +1537,14 @@ func (d *Document) parseSymbolDict(segment *Segment) Result {
 		}
 		return d.fail(err)
 	}
+	if segment.SymbolDict != nil && segment.SymbolDict.inheritedCount > 0 {
+		for _, refNum := range refNumbers {
+			refSeg := d.FindSegmentByNumber(refNum)
+			if refSeg != nil && refSeg.Flags.Type == 0 && refSeg.SymbolDict != nil {
+				segment.SymbolDict.inheritSlabGroups(refSeg.SymbolDict)
+			}
+		}
+	}
 	if contextRetain {
 		segment.GBContexts = gbContexts
 		segment.GRContexts = grContexts
@@ -1571,11 +1663,14 @@ func (d *Document) expandPageForRegion(ri *RegionInfo) error {
 		return errors.New("failed to expand page")
 	}
 	if d.colorPage != nil && int(h32) > d.colorPage.Rect.Dy() {
-		grown := newColorImage(d.page.Width(), h32)
+		var maxCap uint64
+		if d.budget != nil {
+			maxCap = d.budget.limits.MaxMemoryBytes
+		}
+		grown := expandColorImage(d.colorPage, d.page.Width(), h32, maxCap)
 		if grown == nil {
 			return errors.New("failed to expand color page")
 		}
-		copy(grown.Pix, d.colorPage.Pix)
 		d.colorPage = grown
 	}
 	return nil
@@ -2757,11 +2852,14 @@ func (d *Document) parseEndOfStripe() Result {
 	d.page.data = d.page.data[:int(d.page.stride)*int(height)]
 	if d.colorPage != nil {
 		if int(height) > d.colorPage.Rect.Dy() {
-			grown := newColorImage(d.page.Width(), height)
+			var maxCap uint64
+			if d.budget != nil {
+				maxCap = d.budget.limits.MaxMemoryBytes
+			}
+			grown := expandColorImage(d.colorPage, d.page.Width(), height, maxCap)
 			if grown == nil {
 				return ResultFailure
 			}
-			copy(grown.Pix, d.colorPage.Pix)
 			d.colorPage = grown
 		} else {
 			d.colorPage.Rect.Max.Y = int(height)
@@ -3008,7 +3106,7 @@ func (d *Document) scanMultiPagePlan(packed bool) (*multiPagePlan, error) {
 				maxPageEst = est
 			}
 		} else if segType == 49 {
-			if !inPage || seg.DataLength != 0 || (assoc != 0 && assoc != curAssoc) {
+			if !inPage || seg.DataLength != 0 || len(seg.ReferredToSegmentNumbers) != 0 {
 				return nil, nil
 			}
 			inPage = false
@@ -3226,7 +3324,7 @@ func (d *Document) decodePlanPage(ctx context.Context, sharedGlobals *Globals, p
 	defer func() {
 		pdoc.releaseCurrentPage()
 		for _, seg := range pdoc.segmentList {
-			releaseSegmentPooledContexts(seg)
+			pdoc.releaseSegmentData(seg)
 		}
 	}()
 	for idx := 0; idx < len(pageSegs); {
@@ -3669,21 +3767,11 @@ func (d *Document) decodeImmediateRegionBatch(batch []regionBatchItem, workers i
 	perWorkerLimits := limits
 	perWorkerLimits.MaxMemoryBytes = max(uint64(1), avail/uint64(active))
 	workCtx, cancel := context.WithCancel(d.ctx)
-	jobs := make(chan regionDecodeJob, active)
-	slots := make([]chan regionDecodeResult, active)
-	for i := range slots {
-		slots[i] = make(chan regionDecodeResult, 1)
-	}
-	var wg sync.WaitGroup
-	wg.Add(active)
-	for range active {
-		go func() {
-			defer wg.Done()
-			for job := range jobs {
-				job.slot <- d.decodeImmediateRegionWorker(workCtx, job.item, perWorkerLimits, baseSegList, baseSegIndex)
-			}
-		}()
-	}
+	doneCh := regionDoneChanPool.Get().(chan int)
+	var resBuf [parallelRegionMaxBatch]regionDecodeResult
+	var ready [parallelRegionMaxBatch]bool
+	var consumed [parallelRegionMaxBatch]bool
+	inFlight := 0
 	workersStopped := false
 	stopWorkers := func() {
 		if workersStopped {
@@ -3691,17 +3779,18 @@ func (d *Document) decodeImmediateRegionBatch(batch []regionBatchItem, workers i
 		}
 		workersStopped = true
 		cancel()
-		close(jobs)
-		wg.Wait()
-		for i := range slots {
-			select {
-			case left := <-slots[i]:
-				if left.img != nil {
-					releasePooledImage(left.img)
-				}
-			default:
+		for inFlight > 0 {
+			idx := <-doneCh
+			inFlight--
+			ready[idx] = true
+		}
+		for k := 0; k < len(batch); k++ {
+			if ready[k] && !consumed[k] && resBuf[k].img != nil {
+				releasePooledImage(resBuf[k].img)
+				resBuf[k].img = nil
 			}
 		}
+		regionDoneChanPool.Put(doneCh)
 	}
 	committed := 0
 	completed := 0
@@ -3717,7 +3806,18 @@ func (d *Document) decodeImmediateRegionBatch(batch []regionBatchItem, workers i
 	}()
 	nextSubmit := 0
 	for ; nextSubmit < active; nextSubmit++ {
-		jobs <- regionDecodeJob{item: batch[nextSubmit], slot: slots[nextSubmit]}
+		globalRegionPool.submit(regionPoolTask{
+			doc:          d,
+			ctx:          workCtx,
+			item:         batch[nextSubmit],
+			limits:       perWorkerLimits,
+			baseSegList:  baseSegList,
+			baseSegIndex: baseSegIndex,
+			dst:          &resBuf[nextSubmit],
+			done:         doneCh,
+			idx:          nextSubmit,
+		}, active)
+		inFlight++
 	}
 	for i := 0; i < len(batch); i++ {
 		item := batch[i]
@@ -3729,7 +3829,14 @@ func (d *Document) decodeImmediateRegionBatch(batch []regionBatchItem, workers i
 			completed = i + 1
 			continue
 		}
-		res := <-slots[i%active]
+		for !ready[i] {
+			idx := <-doneCh
+			inFlight--
+			ready[idx] = true
+		}
+		consumed[i] = true
+		res := resBuf[i]
+		resBuf[i].img = nil
 		if ctxErr := checkContext(d.ctx); ctxErr != nil {
 			if res.img != nil {
 				releasePooledImage(res.img)
@@ -3816,7 +3923,18 @@ func (d *Document) decodeImmediateRegionBatch(batch []regionBatchItem, workers i
 		} else {
 			completed = i + 1
 			if nextSubmit < len(batch) {
-				jobs <- regionDecodeJob{item: batch[nextSubmit], slot: slots[i%active]}
+				globalRegionPool.submit(regionPoolTask{
+					doc:          d,
+					ctx:          workCtx,
+					item:         batch[nextSubmit],
+					limits:       perWorkerLimits,
+					baseSegList:  baseSegList,
+					baseSegIndex: baseSegIndex,
+					dst:          &resBuf[nextSubmit],
+					done:         doneCh,
+					idx:          nextSubmit,
+				}, active)
+				inFlight++
 				nextSubmit++
 			}
 		}

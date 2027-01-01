@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -152,10 +152,11 @@ func EncodeEmbeddedContext(ctx context.Context, w io.Writer, src image.Image, op
 	if err := enc.checkState(); err != nil {
 		return err
 	}
-	page, err := prepareEncodedPage(ctx, src, opts, 1, false)
+	page, err := prepareEncodedPage(ctx, src, opts, 1, false, true)
 	if err != nil {
 		return err
 	}
+	defer page.release()
 	return enc.writePage(ctx, page, 1, false)
 }
 
@@ -183,9 +184,14 @@ func (e *Encoder) EncodeContext(ctx context.Context, src image.Image, opts *Opti
 		return ErrLimitExceeded
 	}
 	pageNumber := e.pageIndex + 1
-	page, err := prepareEncodedPage(ctx, src, opts, pageNumber, true)
+	page, err := prepareEncodedPage(ctx, src, opts, pageNumber, true, true)
 	if err != nil {
 		return fmt.Errorf("page %d: %w", pageNumber, err)
+	}
+	defer page.release()
+	segCount := uint64(len(page.stripes)) + 2
+	if e.segmentNumber+segCount > uint64(^uint32(0)) {
+		return ErrLimitExceeded
 	}
 	if !e.started {
 		if err := e.writeFileHeader(ctx); err != nil {
@@ -197,7 +203,7 @@ func (e *Encoder) EncodeContext(ctx context.Context, src image.Image, opts *Opti
 		return err
 	}
 	e.pageIndex = pageNumber
-	e.segmentNumber += 3
+	e.segmentNumber += segCount
 	return nil
 }
 
@@ -268,7 +274,7 @@ func (e *Encoder) EncodeAllContext(ctx context.Context, images []image.Image, op
 		go func() {
 			defer wg.Done()
 			for job := range jobs {
-				page, err := prepareEncodedPage(workCtx, job.src, &optVal, job.pageNumber, true)
+				page, err := prepareEncodedPage(workCtx, job.src, &optVal, job.pageNumber, true, false)
 				job.done <- encodePageResult{page: page, err: err}
 			}
 		}()
@@ -292,6 +298,7 @@ func (e *Encoder) EncodeAllContext(ctx context.Context, images []image.Image, op
 			break
 		}
 		if err := ctx.Err(); err != nil {
+			res.page.release()
 			retErr = err
 			break
 		}
@@ -303,23 +310,39 @@ func (e *Encoder) EncodeAllContext(ctx context.Context, images []image.Image, op
 			}
 			nextSubmit++
 		}
+		segCount := uint64(len(res.page.stripes)) + 2
+		if e.segmentNumber+segCount > uint64(^uint32(0)) {
+			res.page.release()
+			retErr = ErrLimitExceeded
+			break
+		}
 		if !e.started {
 			if err := e.writeFileHeader(ctx); err != nil {
+				res.page.release()
 				retErr = err
 				break
 			}
 			e.started = true
 		}
 		if err := e.writePage(ctx, res.page, pageNumber, true); err != nil {
+			res.page.release()
 			retErr = err
 			break
 		}
+		res.page.release()
 		e.pageIndex = pageNumber
-		e.segmentNumber += 3
+		e.segmentNumber += segCount
 	}
 	cancel()
 	close(jobs)
 	wg.Wait()
+	for i := range slots {
+		select {
+		case rem := <-slots[i]:
+			rem.page.release()
+		default:
+		}
+	}
 	if retErr != nil {
 		return retErr
 	}
@@ -441,28 +464,34 @@ func (e *Encoder) writePage(ctx context.Context, page *encodedPage, number uint3
 	binary.BigEndian.PutUint32(info[8:12], page.resolutionX)
 	binary.BigEndian.PutUint32(info[12:16], page.resolutionY)
 	info[16] = 1
-	if err := e.writeSegmentHeader(ctx, 48, number, uint32(len(info)), e.segmentNumber); err != nil {
+	segNum := e.segmentNumber
+	if err := e.writeSegmentHeader(ctx, 48, number, uint32(len(info)), segNum); err != nil {
 		return err
 	}
 	if err := e.write(ctx, info[:]); err != nil {
 		return err
 	}
+	segNum++
 	var region [26]byte
 	binary.BigEndian.PutUint32(region[:4], uint32(page.width))
-	binary.BigEndian.PutUint32(region[4:8], uint32(page.height))
 	region[17] = 0x08
 	copy(region[18:], []byte{3, 0xff, 0xfd, 0xff, 2, 0xfe, 0xfe, 0xfe})
-	if err := e.writeSegmentHeader(ctx, 39, number, uint32(len(region)+len(page.data)), e.segmentNumber+1); err != nil {
-		return err
-	}
-	if err := e.write(ctx, region[:]); err != nil {
-		return err
-	}
-	if err := e.write(ctx, page.data); err != nil {
-		return err
+	for _, st := range page.stripes {
+		binary.BigEndian.PutUint32(region[4:8], uint32(st.height))
+		binary.BigEndian.PutUint32(region[12:16], uint32(st.y))
+		if err := e.writeSegmentHeader(ctx, 39, number, uint32(len(region)+len(st.data)), segNum); err != nil {
+			return err
+		}
+		if err := e.write(ctx, region[:]); err != nil {
+			return err
+		}
+		if err := e.write(ctx, st.data); err != nil {
+			return err
+		}
+		segNum++
 	}
 	if endPage {
-		return e.writeSegmentHeader(ctx, 49, number, 0, e.segmentNumber+2)
+		return e.writeSegmentHeader(ctx, 49, number, 0, segNum)
 	}
 	return nil
 }

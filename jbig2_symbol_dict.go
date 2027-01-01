@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,6 +20,7 @@ type SymbolDict struct {
 	inheritedCount     int
 	gbContexts         []ArithCtx
 	grContexts         []ArithCtx
+	slabGroups         []*symbolSlabGroup
 	Images             []*Image
 }
 
@@ -98,4 +99,48 @@ func (s *SymbolDict) SetGbContexts(contexts []ArithCtx) {
 // 入参: contexts 上下文切片
 func (s *SymbolDict) SetGrContexts(contexts []ArithCtx) {
 	s.grContexts = contexts
+}
+
+// attachSlabGroup 为符号字典挂接其自有的池化64KiB像素块组
+// 入参: g 像素块组
+func (s *SymbolDict) attachSlabGroup(g *symbolSlabGroup) {
+	if s == nil || g == nil {
+		return
+	}
+	s.slabGroups = append(s.slabGroups, g)
+}
+
+// inheritSlabGroups 递增并关联输入符号字典持有的池化像素块组，确保继承符号不被提前回池
+// 入参: src 输入符号字典
+func (s *SymbolDict) inheritSlabGroups(src *SymbolDict) {
+	if s == nil || src == nil || len(src.slabGroups) == 0 {
+		return
+	}
+	for _, g := range src.slabGroups {
+		if g == nil {
+			continue
+		}
+		exists := false
+		for _, own := range s.slabGroups {
+			if own == g {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			g.retain()
+			s.slabGroups = append(s.slabGroups, g)
+		}
+	}
+}
+
+// releaseSlabs 释放符号字典关联的全部池化像素块组引用
+func (s *SymbolDict) releaseSlabs() {
+	if s == nil || len(s.slabGroups) == 0 {
+		return
+	}
+	for _, g := range s.slabGroups {
+		g.release()
+	}
+	s.slabGroups = nil
 }

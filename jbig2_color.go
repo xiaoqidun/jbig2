@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -69,6 +69,53 @@ func newZeroHeightColorImage(width int32) *image.NRGBA64 {
 		return nil
 	}
 	return image.NewNRGBA64(image.Rect(0, 0, int(width), 0))
+}
+
+// expandColorImage 按几何倍增容量扩展彩色页面高度，避免条带模式反复整图拷贝
+// 入参: img 原彩色图像, width 目标宽度, height 目标高度, maxCapBytes 允许预分配容量上限，为0时不限
+// 返回: *image.NRGBA64 扩展后的彩色图像
+func expandColorImage(img *image.NRGBA64, width, height int32, maxCapBytes uint64) *image.NRGBA64 {
+	if width <= 0 || height <= 0 || uint64(width)*uint64(height) > uint64(math.MaxInt)/8 {
+		return nil
+	}
+	stride := int(width) * 8
+	newLen := int(height) * stride
+	if img != nil && img.Rect.Min.X == 0 && img.Rect.Min.Y == 0 && img.Rect.Dx() == int(width) && img.Stride == stride {
+		if newLen <= cap(img.Pix) {
+			if newLen > len(img.Pix) {
+				clear(img.Pix[len(img.Pix):newLen])
+			}
+			img.Pix = img.Pix[:newLen]
+			img.Rect.Max.Y = int(height)
+			return img
+		}
+		newCap := newLen
+		if cap(img.Pix) > 0 && cap(img.Pix) <= math.MaxInt/2 {
+			if doubled := cap(img.Pix) * 2; doubled > newCap {
+				newCap = doubled
+			}
+		}
+		if maxCapBytes > 0 && uint64(newCap) > maxCapBytes {
+			if uint64(newLen) <= maxCapBytes {
+				newCap = int(maxCapBytes)
+			} else {
+				newCap = newLen
+			}
+		}
+		if newCap < newLen {
+			newCap = newLen
+		}
+		pix := make([]byte, newLen, newCap)
+		copy(pix, img.Pix)
+		img.Pix = pix
+		img.Rect.Max.Y = int(height)
+		return img
+	}
+	grown := newColorImage(width, height)
+	if grown != nil && img != nil {
+		draw.Draw(grown, img.Bounds(), img, image.Point{}, draw.Src)
+	}
+	return grown
 }
 
 // readColorComponent 读取颜色分量
@@ -367,11 +414,14 @@ func (d *Document) composeColorRegion(segment *Segment, ri *RegionInfo) Result {
 			if err := d.resizePageMemory(d.page.Width(), d.page.Height(), true); err != nil {
 				return d.fail(err)
 			}
-			grown := newColorImage(d.page.Width(), d.page.Height())
+			var maxCap uint64
+			if d.budget != nil {
+				maxCap = d.budget.limits.MaxMemoryBytes
+			}
+			grown := expandColorImage(d.colorPage, d.page.Width(), d.page.Height(), maxCap)
 			if grown == nil {
 				return ResultFailure
 			}
-			draw.Draw(grown, d.colorPage.Bounds(), d.colorPage, image.Point{}, draw.Src)
 			d.colorPage = grown
 		}
 	}

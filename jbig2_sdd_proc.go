@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -152,6 +152,7 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 	}
 	copy(allSyms, s.SDINSYMS[:s.SDNUMINSYMS])
 	var arena imageArena
+	defer arena.release()
 	arena.hint(s.SDNUMNEWSYMS)
 	grd := GRDProc{
 		GBTEMPLATE: s.SDTEMPLATE,
@@ -371,7 +372,9 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 	if num_ex_syms > s.SDNUMEXSYMS {
 		return nil, errors.New("too many exported symbols")
 	}
-	return s.exportSymbols(SDNEWSYMS, EXFLAGS, num_ex_syms, implicit), nil
+	dict := s.exportSymbols(SDNEWSYMS, EXFLAGS, num_ex_syms, implicit)
+	dict.attachSlabGroup(arena.detachSlabGroup())
+	return dict, nil
 }
 
 // exportSymbols 构建导出符号字典，直接共享只读输入符号位图指针
@@ -425,6 +428,7 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 	var subStream BitStream
 	var arithDecoder ArithDecoder
 	var arena imageArena
+	defer arena.release()
 	arena.hint(s.SDNUMNEWSYMS)
 	SBSYMCODELEN := max(uint32(ceilLog2(totalSyms)), 1)
 	individualMMR := false
@@ -702,6 +706,7 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 			if BHC != nil {
 				nTmp := uint32(0)
 				currentSym := HCFIRSTSYM
+				bhcPadded := cap(BHC.data) >= len(BHC.data)+imageTailPadding
 				for i := uint32(0); i < NSYMSDECODED-HCFIRSTSYM; i++ {
 					idx := currentSym + i
 					w := int32(SDNEWSYMWIDTHS[idx])
@@ -710,7 +715,11 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 					if w > 0 && h > 0 {
 						sub = arena.alloc(w, h)
 						if sub != nil {
-							BHC.ComposeTo(sub, -int32(nTmp), 0, ComposeReplace)
+							if bhcPadded && uint64(nTmp)+uint64(w) <= uint64(BHC.width) && h <= BHC.height && cap(sub.data) >= len(sub.data)+imageTailPadding {
+								BHC.composeClipped64To(sub, int32(nTmp), 0, 0, 0, w, h, ComposeReplace)
+							} else {
+								BHC.ComposeTo(sub, -int32(nTmp), 0, ComposeReplace)
+							}
 						}
 					}
 					SDNEWSYMS[idx] = sub
@@ -775,5 +784,7 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 	if num_ex_syms > s.SDNUMEXSYMS {
 		return nil, errors.New("too many exported symbols")
 	}
-	return s.exportSymbols(SDNEWSYMS, EXFLAGS, num_ex_syms, implicit), nil
+	dict := s.exportSymbols(SDNEWSYMS, EXFLAGS, num_ex_syms, implicit)
+	dict.attachSlabGroup(arena.detachSlabGroup())
+	return dict, nil
 }

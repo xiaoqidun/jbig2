@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -62,8 +62,8 @@ var kQeTable = [128]ArithQe{
 	{0x0001, 45, 43, false}, {0x5601, 46, 46, false},
 }
 
-// arithDecodeStates 按概率状态和MPS位预计算的打包解码状态表
-var arithDecodeStates = func() (table [256]uint64) {
+// arithStates 按概率状态和MPS位预计算的64位单次访存状态与归一化表
+var arithStates = func() (table [256]uint64) {
 	for state := range table {
 		qe := kQeTable[state>>1]
 		mps := uint8(state & 1)
@@ -72,15 +72,11 @@ var arithDecodeStates = func() (table [256]uint64) {
 		if qe.Switch {
 			nlps ^= 1
 		}
-		table[state] = uint64(qe.Qe)<<48 | uint64(nlps)<<8 | uint64(nmps)
-	}
-	return
-}()
-
-// arithQeShifted 按概率状态和MPS位预计算的左移16位概率估计表
-var arithQeShifted = func() (table [256]uint32) {
-	for state := range table {
-		table[state] = uint32(kQeTable[state>>1].Qe) << 16
+		var qeShift uint8
+		if qe.Qe != 0 {
+			qeShift = uint8(bits.LeadingZeros16(qe.Qe))
+		}
+		table[state] = uint64(qeShift)<<48 | uint64(nlps)<<40 | uint64(nmps)<<32 | uint64(qe.Qe)<<16
 	}
 	return
 }()
@@ -190,24 +186,27 @@ func NewArithIaidDecoder(sbsymCodeLen uint8) (*ArithIaidDecoder, error) {
 	return &ArithIaidDecoder{iaid: make([]ArithCtx, 1<<sbsymCodeLen), sbsymCodeLen: sbsymCodeLen}, nil
 }
 
-// arithStep 在区间低于快速阈值时更新概率状态并返回归一化前的区间A与码字C
-// 入参: cx 上下文, st 上下文原状态, a 预减后的区间寄存器值, c 码字寄存器值
-// 返回: int 解码位值, uint32 区间寄存器A, uint64 扣除后的码字寄存器C
-func arithStep(cx *ArithCtx, st uint8, a uint32, c uint64) (int, uint32, uint64) {
-	packed := arithDecodeStates[st]
-	qe := uint32(packed >> 32)
+// arithStep 在区间低于快速阈值时更新概率状态并返回归一化前的区间A、码字C及无LZCNT移位量
+// 入参: cx 上下文, st 上下文原状态, packed 打包状态表项, a 预减后的区间寄存器值, c 码字寄存器值
+// 返回: int 解码位值, uint32 区间寄存器A, uint64 扣除后的码字C, uint32 需左移位数
+func arithStep(cx *ArithCtx, st uint8, packed uint64, a uint32, c uint64) (int, uint32, uint64, uint32) {
+	qe := uint32(packed)
 	a64 := uint64(a) << 32
 	cGeA := c >= a64
-	var diff uint32
+	var diff uint8
 	if cGeA != (a < qe) {
 		diff = 1
 	}
+	shift := 2 - a>>30
 	if cGeA {
 		c -= a64
 		a = qe
 	}
-	cx.state = uint8(packed >> (diff << 3))
-	return int(st&1) ^ int(diff), a, c
+	if cGeA {
+		shift = uint32(packed >> 48)
+	}
+	cx.state = uint8(packed >> (32 + diff<<3))
+	return int(st&1 ^ diff), a, c, shift
 }
 
 // advancePastArithTerminator 将位流定位到算术编码终止标记之后
@@ -340,14 +339,14 @@ func (c *ArithCtx) I() uint8 {
 // 返回: int 解码后的位值
 func (ad *ArithDecoder) Decode(cx *ArithCtx) int {
 	st := cx.state
-	a := ad.a - arithQeShifted[st]
+	a := ad.a - uint32(arithStates[st])
 	if a <= ad.cLimit {
-		bVal, na, c := arithStep(cx, st, a, ad.c)
-		shift := uint32(bits.LeadingZeros32(na)) & 31
-		na <<= shift
+		bVal, na, c, shift := arithStep(cx, st, arithStates[st], a, ad.c)
+		s := shift & 15
+		na <<= s
 		ct := ad.ct
 		if shift <= ct {
-			c <<= shift
+			c <<= s
 			ct -= shift
 		} else {
 			c, ct = ad.renormBytes(c, ct, shift)
@@ -539,14 +538,14 @@ func (aid *ArithIntDecoder) Decode(decoder *ArithDecoder) (int32, bool) {
 	prev := 1
 	cx := &aid.iax[prev]
 	st := cx.state
-	a -= arithQeShifted[st]
+	a -= uint32(arithStates[st])
 	var s int
 	if a <= cLimit {
-		s, a, c = arithStep(cx, st, a, c)
-		shift := uint32(bits.LeadingZeros32(a)) & 31
-		a <<= shift
+		var shift uint32
+		s, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+		a <<= shift & 15
 		if shift <= ct {
-			c <<= shift
+			c <<= shift & 15
 			ct -= shift
 		} else {
 			c, ct = decoder.renormBytes(c, ct, shift)
@@ -560,14 +559,14 @@ func (aid *ArithIntDecoder) Decode(decoder *ArithDecoder) (int32, bool) {
 	for depth := 0; depth < idx; depth++ {
 		cx = &aid.iax[prev&511]
 		st = cx.state
-		a -= arithQeShifted[st]
+		a -= uint32(arithStates[st])
 		var d int
 		if a <= cLimit {
-			d, a, c = arithStep(cx, st, a, c)
-			shift := uint32(bits.LeadingZeros32(a)) & 31
-			a <<= shift
+			var shift uint32
+			d, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+			a <<= shift & 15
 			if shift <= ct {
-				c <<= shift
+				c <<= shift & 15
 				ct -= shift
 			} else {
 				c, ct = decoder.renormBytes(c, ct, shift)
@@ -586,14 +585,14 @@ func (aid *ArithIntDecoder) Decode(decoder *ArithDecoder) (int32, bool) {
 	for i := 0; i < kArithIntDecodeData[idx].nNeedBits; i++ {
 		cx = &aid.iax[prev&511]
 		st = cx.state
-		a -= arithQeShifted[st]
+		a -= uint32(arithStates[st])
 		var d int
 		if a <= cLimit {
-			d, a, c = arithStep(cx, st, a, c)
-			shift := uint32(bits.LeadingZeros32(a)) & 31
-			a <<= shift
+			var shift uint32
+			d, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+			a <<= shift & 15
 			if shift <= ct {
-				c <<= shift
+				c <<= shift & 15
 				ct -= shift
 			} else {
 				c, ct = decoder.renormBytes(c, ct, shift)
@@ -632,14 +631,14 @@ func (aid *ArithIaidDecoder) Decode(decoder *ArithDecoder) (uint32, error) {
 	for i := uint8(0); i < aid.sbsymCodeLen; i++ {
 		cx := &iaid[prev]
 		st := cx.state
-		a -= arithQeShifted[st]
+		a -= uint32(arithStates[st])
 		var d int
 		if a <= cLimit {
-			d, a, c = arithStep(cx, st, a, c)
-			shift := uint32(bits.LeadingZeros32(a)) & 31
-			a <<= shift
+			var shift uint32
+			d, a, c, shift = arithStep(cx, st, arithStates[st], a, c)
+			a <<= shift & 15
 			if shift <= ct {
-				c <<= shift
+				c <<= shift & 15
 				ct -= shift
 			} else {
 				c, ct = decoder.renormBytes(c, ct, shift)
