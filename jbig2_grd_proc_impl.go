@@ -152,19 +152,56 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 						cur2 = nextW2
 						if context == 0 && (w1|w2) == 0 {
 							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-								if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>6 {
-									binary.LittleEndian.PutUint64(r0[idx:], 0)
-									a -= qe << 6
+								if maxWords := uint32((uint64((a-cLimit-1)>>16)*uint64(arithQeRecip[state0>>1]))>>31) >> 6; maxWords > 0 {
+									skipped := uint32(1)
 									idx += 8
+									for skipped < maxWords && idx+16 <= end {
+										nn1 := binary.BigEndian.Uint64(r1[idx+8:])
+										nn2 := binary.BigEndian.Uint64(r2[idx+8:])
+										if ((cur1|cur2)<<3)|((nn1|nn2)>>61) != 0 {
+											break
+										}
+										cur1 = nn1
+										cur2 = nn2
+										idx += 8
+										skipped++
+									}
+									if skipped < maxWords && idx+8 <= end && idx+16 > end {
+										if ((cur1|cur2)<<3)|uint64((r1[idx+8]|r2[idx+8])>>5) == 0 {
+											idx += 8
+											skipped++
+										}
+									}
+									a -= (skipped << 6) * uint32(arithStates[state0])
 									continue
 								}
 							}
 						} else if context == 0xffef && (w1&w2) == ^uint64(0) {
 							if state1 := ctxArr[0xffff].state; state1&1 != 0 && a > cLimit {
-								if qe := uint32(arithStates[state1]); qe <= (a-cLimit-1)>>6 {
+								if maxWords := uint32((uint64((a-cLimit-1)>>16)*uint64(arithQeRecip[state1>>1]))>>31) >> 6; maxWords > 0 {
 									binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
-									a -= qe << 6
+									skipped := uint32(1)
 									idx += 8
+									for skipped < maxWords && idx+16 <= end {
+										nn1 := binary.BigEndian.Uint64(r1[idx+8:])
+										nn2 := binary.BigEndian.Uint64(r2[idx+8:])
+										if ((cur1&cur2)<<3)|((nn1&nn2)>>61) != ^uint64(0) {
+											break
+										}
+										binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
+										cur1 = nn1
+										cur2 = nn2
+										idx += 8
+										skipped++
+									}
+									if skipped < maxWords && idx+8 <= end && idx+16 > end {
+										if ((cur1&cur2)<<3)|uint64((r1[idx+8]&r2[idx+8])>>5) == ^uint64(0) {
+											binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
+											idx += 8
+											skipped++
+										}
+									}
+									a -= (skipped << 6) * uint32(arithStates[state1])
 									continue
 								}
 							}
@@ -219,7 +256,9 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 								context = nextBase | uint32(bVal)
 							}
 						}
-						binary.BigEndian.PutUint64(r0[idx:], outWord)
+						if outWord != 0 {
+							binary.BigEndian.PutUint64(r0[idx:], outWord)
+						}
 						idx += 8
 					}
 				}
@@ -236,7 +275,6 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 						if context == 0 && (window1|window2)&0xff00 == 0 {
 							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
 								if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>3 {
-									r0[idx] = 0
 									a -= qe << 3
 									idx++
 									continue
@@ -279,7 +317,9 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 							outByte = (outByte << 1) | byte(bVal)
 							context = nextBase | uint32(bVal)
 						}
-						r0[idx] = outByte
+						if outByte != 0 {
+							r0[idx] = outByte
+						}
 						idx++
 					}
 				}
@@ -315,7 +355,6 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 						if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
 							if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>3 {
 								a -= qe << 3
-								r0[idx] = 0
 								continue
 							}
 						}
@@ -383,7 +422,9 @@ func (g *GRDProc) decodeTemplate0Opt3(state *ProgressiveArithDecodeState) JBig2S
 						skipByte <<= 1
 					}
 				}
-				r0[idx] = outByte
+				if outByte != 0 {
+					r0[idx] = outByte
+				}
 			}
 			w = interiorBytes << 3
 		}
@@ -488,7 +529,9 @@ func (g *GRDProc) decodeTemplate0Opt3Narrow(state *ProgressiveArithDecodeState) 
 			}
 		}
 		if ltp == 1 {
-			binary.BigEndian.PutUint64(dstCur, r1Bits)
+			if r1Bits != 0 {
+				binary.BigEndian.PutUint64(dstCur, r1Bits)
+			}
 			r2Bits = r1Bits
 			continue
 		}
@@ -496,7 +539,6 @@ func (g *GRDProc) decodeTemplate0Opt3Narrow(state *ProgressiveArithDecodeState) 
 			if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
 				if qe := uint32(arithStates[state0]); uint64(gbw)*uint64(qe) <= uint64(a-cLimit-1) {
 					a -= uint32(gbw) * qe
-					binary.BigEndian.PutUint64(dstCur, 0)
 					r2Bits = 0
 					r1Bits = 0
 					continue
@@ -531,7 +573,9 @@ func (g *GRDProc) decodeTemplate0Opt3Narrow(state *ProgressiveArithDecodeState) 
 			context = nextBase | uint32(bVal)
 		}
 		outAligned := outBits << outShift
-		binary.BigEndian.PutUint64(dstCur, outAligned)
+		if outAligned != 0 {
+			binary.BigEndian.PutUint64(dstCur, outAligned)
+		}
 		r2Bits = r1Bits
 		r1Bits = outAligned
 	}
@@ -806,7 +850,9 @@ func (g *GRDProc) decodeTemplate0Extended(state *ProgressiveArithDecodeState) JB
 					skipByte <<= 1
 				}
 			}
-			row[index] = outByte
+			if outByte != 0 {
+				row[index] = outByte
+			}
 			w += 8
 		}
 		for ; w < gbw; w++ {
@@ -1161,7 +1207,9 @@ func (g *GRDProc) decodeTemplate0Unopt(state *ProgressiveArithDecodeState) JBig2
 					skipByte <<= 1
 				}
 			}
-			row[index] = outByte
+			if outByte != 0 {
+				row[index] = outByte
+			}
 			w += 8
 		}
 		for ; w < gbw; w++ {
@@ -1318,19 +1366,56 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 						cur2 = nextW2
 						if context == 0 && (w1|w2) == 0 {
 							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-								if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>6 {
-									binary.LittleEndian.PutUint64(r0[idx:], 0)
-									a -= qe << 6
+								if maxWords := uint32((uint64((a-cLimit-1)>>16)*uint64(arithQeRecip[state0>>1]))>>31) >> 6; maxWords > 0 {
+									skipped := uint32(1)
 									idx += 8
+									for skipped < maxWords && idx+16 <= end {
+										nn1 := binary.BigEndian.Uint64(r1[idx+8:])
+										nn2 := binary.BigEndian.Uint64(r2[idx+8:])
+										if ((cur1|cur2)<<3)|((nn1|nn2)>>61) != 0 {
+											break
+										}
+										cur1 = nn1
+										cur2 = nn2
+										idx += 8
+										skipped++
+									}
+									if skipped < maxWords && idx+8 <= end && idx+16 > end {
+										if ((cur1|cur2)<<3)|uint64((r1[idx+8]|r2[idx+8])>>5) == 0 {
+											idx += 8
+											skipped++
+										}
+									}
+									a -= (skipped << 6) * uint32(arithStates[state0])
 									continue
 								}
 							}
 						} else if context == 0x1ff7 && (w1&w2) == ^uint64(0) {
 							if state1 := ctxArr[0x1fff].state; state1&1 != 0 && a > cLimit {
-								if qe := uint32(arithStates[state1]); qe <= (a-cLimit-1)>>6 {
+								if maxWords := uint32((uint64((a-cLimit-1)>>16)*uint64(arithQeRecip[state1>>1]))>>31) >> 6; maxWords > 0 {
 									binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
-									a -= qe << 6
+									skipped := uint32(1)
 									idx += 8
+									for skipped < maxWords && idx+16 <= end {
+										nn1 := binary.BigEndian.Uint64(r1[idx+8:])
+										nn2 := binary.BigEndian.Uint64(r2[idx+8:])
+										if ((cur1&cur2)<<3)|((nn1&nn2)>>61) != ^uint64(0) {
+											break
+										}
+										binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
+										cur1 = nn1
+										cur2 = nn2
+										idx += 8
+										skipped++
+									}
+									if skipped < maxWords && idx+8 <= end && idx+16 > end {
+										if ((cur1&cur2)<<3)|uint64((r1[idx+8]&r2[idx+8])>>5) == ^uint64(0) {
+											binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
+											idx += 8
+											skipped++
+										}
+									}
+									a -= (skipped << 6) * uint32(arithStates[state1])
 									continue
 								}
 							}
@@ -1385,7 +1470,9 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 								context = nextBase | uint32(bVal)
 							}
 						}
-						binary.BigEndian.PutUint64(r0[idx:], outWord)
+						if outWord != 0 {
+							binary.BigEndian.PutUint64(r0[idx:], outWord)
+						}
 						idx += 8
 					}
 				}
@@ -1402,7 +1489,6 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 						if context == 0 && (window1|window2)&0xff00 == 0 {
 							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
 								if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>3 {
-									r0[idx] = 0
 									a -= qe << 3
 									idx++
 									continue
@@ -1445,7 +1531,9 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 							outByte = (outByte << 1) | byte(bVal)
 							context = nextBase | uint32(bVal)
 						}
-						r0[idx] = outByte
+						if outByte != 0 {
+							r0[idx] = outByte
+						}
 						idx++
 					}
 				}
@@ -1481,7 +1569,6 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 						if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
 							if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>3 {
 								a -= qe << 3
-								r0[idx] = 0
 								continue
 							}
 						}
@@ -1549,7 +1636,9 @@ func (g *GRDProc) decodeTemplate1Opt3(state *ProgressiveArithDecodeState) JBig2S
 						skipByte <<= 1
 					}
 				}
-				r0[idx] = outByte
+				if outByte != 0 {
+					r0[idx] = outByte
+				}
 			}
 			w = interiorBytes << 3
 		}
@@ -1650,7 +1739,9 @@ func (g *GRDProc) decodeTemplate1Opt3Narrow(state *ProgressiveArithDecodeState) 
 			}
 		}
 		if ltp == 1 {
-			binary.BigEndian.PutUint64(dstBuf[rowOff:], r1Bits)
+			if r1Bits != 0 {
+				binary.BigEndian.PutUint64(dstBuf[rowOff:], r1Bits)
+			}
 			r2Bits = r1Bits
 			continue
 		}
@@ -1658,7 +1749,6 @@ func (g *GRDProc) decodeTemplate1Opt3Narrow(state *ProgressiveArithDecodeState) 
 			if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
 				if qe := uint32(arithStates[state0]); uint64(gbw)*uint64(qe) <= uint64(a-cLimit-1) {
 					a -= uint32(gbw) * qe
-					binary.BigEndian.PutUint64(dstBuf[rowOff:], 0)
 					r2Bits = 0
 					r1Bits = 0
 					continue
@@ -1696,7 +1786,9 @@ func (g *GRDProc) decodeTemplate1Opt3Narrow(state *ProgressiveArithDecodeState) 
 			context = nextBase | uint32(bVal)
 		}
 		outAligned := outBits << outShift
-		binary.BigEndian.PutUint64(dstBuf[rowOff:], outAligned)
+		if outAligned != 0 {
+			binary.BigEndian.PutUint64(dstBuf[rowOff:], outAligned)
+		}
 		r2Bits = r1Bits
 		r1Bits = outAligned
 	}
@@ -1825,19 +1917,56 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 						cur2 = nextW2
 						if context == 0 && (w1|w2) == 0 {
 							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-								if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>6 {
-									binary.LittleEndian.PutUint64(r0[idx:], 0)
-									a -= qe << 6
+								if maxWords := uint32((uint64((a-cLimit-1)>>16)*uint64(arithQeRecip[state0>>1]))>>31) >> 6; maxWords > 0 {
+									skipped := uint32(1)
 									idx += 8
+									for skipped < maxWords && idx+16 <= end {
+										nn1 := binary.BigEndian.Uint64(r1[idx+8:])
+										nn2 := binary.BigEndian.Uint64(r2[idx+8:])
+										if ((cur1|cur2)<<2)|((nn1|nn2)>>62) != 0 {
+											break
+										}
+										cur1 = nn1
+										cur2 = nn2
+										idx += 8
+										skipped++
+									}
+									if skipped < maxWords && idx+8 <= end && idx+16 > end {
+										if ((cur1|cur2)<<2)|uint64((r1[idx+8]|r2[idx+8])>>6) == 0 {
+											idx += 8
+											skipped++
+										}
+									}
+									a -= (skipped << 6) * uint32(arithStates[state0])
 									continue
 								}
 							}
 						} else if context == 0x03fb && (w1&w2) == ^uint64(0) {
 							if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
-								if qe := uint32(arithStates[state1]); qe <= (a-cLimit-1)>>6 {
+								if maxWords := uint32((uint64((a-cLimit-1)>>16)*uint64(arithQeRecip[state1>>1]))>>31) >> 6; maxWords > 0 {
 									binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
-									a -= qe << 6
+									skipped := uint32(1)
 									idx += 8
+									for skipped < maxWords && idx+16 <= end {
+										nn1 := binary.BigEndian.Uint64(r1[idx+8:])
+										nn2 := binary.BigEndian.Uint64(r2[idx+8:])
+										if ((cur1&cur2)<<2)|((nn1&nn2)>>62) != ^uint64(0) {
+											break
+										}
+										binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
+										cur1 = nn1
+										cur2 = nn2
+										idx += 8
+										skipped++
+									}
+									if skipped < maxWords && idx+8 <= end && idx+16 > end {
+										if ((cur1&cur2)<<2)|uint64((r1[idx+8]&r2[idx+8])>>6) == ^uint64(0) {
+											binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
+											idx += 8
+											skipped++
+										}
+									}
+									a -= (skipped << 6) * uint32(arithStates[state1])
 									continue
 								}
 							}
@@ -1892,7 +2021,9 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 								context = nextBase | uint32(bVal)
 							}
 						}
-						binary.BigEndian.PutUint64(r0[idx:], outWord)
+						if outWord != 0 {
+							binary.BigEndian.PutUint64(r0[idx:], outWord)
+						}
 						idx += 8
 					}
 				}
@@ -1909,7 +2040,6 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 						if context == 0 && (window1|window2)&0xff00 == 0 {
 							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
 								if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>3 {
-									r0[idx] = 0
 									a -= qe << 3
 									idx++
 									continue
@@ -1952,7 +2082,9 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 							outByte = (outByte << 1) | byte(bVal)
 							context = nextBase | uint32(bVal)
 						}
-						r0[idx] = outByte
+						if outByte != 0 {
+							r0[idx] = outByte
+						}
 						idx++
 					}
 				}
@@ -1988,7 +2120,6 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 						if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
 							if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>3 {
 								a -= qe << 3
-								r0[idx] = 0
 								continue
 							}
 						}
@@ -2056,7 +2187,9 @@ func (g *GRDProc) decodeTemplate2Opt(state *ProgressiveArithDecodeState) JBig2Se
 						skipByte <<= 1
 					}
 				}
-				r0[idx] = outByte
+				if outByte != 0 {
+					r0[idx] = outByte
+				}
 			}
 			w = interiorBytes << 3
 		}
@@ -2157,7 +2290,9 @@ func (g *GRDProc) decodeTemplate2OptNarrow(state *ProgressiveArithDecodeState) J
 			}
 		}
 		if ltp == 1 {
-			binary.BigEndian.PutUint64(dstBuf[rowOff:], r1Bits)
+			if r1Bits != 0 {
+				binary.BigEndian.PutUint64(dstBuf[rowOff:], r1Bits)
+			}
 			r2Bits = r1Bits
 			continue
 		}
@@ -2165,7 +2300,6 @@ func (g *GRDProc) decodeTemplate2OptNarrow(state *ProgressiveArithDecodeState) J
 			if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
 				if qe := uint32(arithStates[state0]); uint64(gbw)*uint64(qe) <= uint64(a-cLimit-1) {
 					a -= uint32(gbw) * qe
-					binary.BigEndian.PutUint64(dstBuf[rowOff:], 0)
 					r2Bits = 0
 					r1Bits = 0
 					continue
@@ -2203,7 +2337,9 @@ func (g *GRDProc) decodeTemplate2OptNarrow(state *ProgressiveArithDecodeState) J
 			context = nextBase | uint32(bVal)
 		}
 		outAligned := outBits << outShift
-		binary.BigEndian.PutUint64(dstBuf[rowOff:], outAligned)
+		if outAligned != 0 {
+			binary.BigEndian.PutUint64(dstBuf[rowOff:], outAligned)
+		}
 		r2Bits = r1Bits
 		r1Bits = outAligned
 	}
@@ -2314,19 +2450,52 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 						cur1 = nextW1
 						if context == 0 && w1 == 0 {
 							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
-								if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>6 {
-									binary.LittleEndian.PutUint64(r0[idx:], 0)
-									a -= qe << 6
+								if maxWords := uint32((uint64((a-cLimit-1)>>16)*uint64(arithQeRecip[state0>>1]))>>31) >> 6; maxWords > 0 {
+									skipped := uint32(1)
 									idx += 8
+									for skipped < maxWords && idx+16 <= end {
+										nn1 := binary.BigEndian.Uint64(r1[idx+8:])
+										if (cur1<<2)|(nn1>>62) != 0 {
+											break
+										}
+										cur1 = nn1
+										idx += 8
+										skipped++
+									}
+									if skipped < maxWords && idx+8 <= end && idx+16 > end {
+										if (cur1<<2)|uint64(r1[idx+8]>>6) == 0 {
+											idx += 8
+											skipped++
+										}
+									}
+									a -= (skipped << 6) * uint32(arithStates[state0])
 									continue
 								}
 							}
 						} else if context == 0x03ef && w1 == ^uint64(0) {
 							if state1 := ctxArr[0x03ff].state; state1&1 != 0 && a > cLimit {
-								if qe := uint32(arithStates[state1]); qe <= (a-cLimit-1)>>6 {
+								if maxWords := uint32((uint64((a-cLimit-1)>>16)*uint64(arithQeRecip[state1>>1]))>>31) >> 6; maxWords > 0 {
 									binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
-									a -= qe << 6
+									skipped := uint32(1)
 									idx += 8
+									for skipped < maxWords && idx+16 <= end {
+										nn1 := binary.BigEndian.Uint64(r1[idx+8:])
+										if (cur1<<2)|(nn1>>62) != ^uint64(0) {
+											break
+										}
+										binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
+										cur1 = nn1
+										idx += 8
+										skipped++
+									}
+									if skipped < maxWords && idx+8 <= end && idx+16 > end {
+										if (cur1<<2)|uint64(r1[idx+8]>>6) == ^uint64(0) {
+											binary.LittleEndian.PutUint64(r0[idx:], ^uint64(0))
+											idx += 8
+											skipped++
+										}
+									}
+									a -= (skipped << 6) * uint32(arithStates[state1])
 									continue
 								}
 							}
@@ -2378,7 +2547,9 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 								context = nextBase | uint32(bVal)
 							}
 						}
-						binary.BigEndian.PutUint64(r0[idx:], outWord)
+						if outWord != 0 {
+							binary.BigEndian.PutUint64(r0[idx:], outWord)
+						}
 						idx += 8
 					}
 				}
@@ -2391,7 +2562,6 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 						if context == 0 && window1&0xff00 == 0 {
 							if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
 								if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>3 {
-									r0[idx] = 0
 									a -= qe << 3
 									idx++
 									continue
@@ -2433,7 +2603,9 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 							outByte = (outByte << 1) | byte(bVal)
 							context = nextBase | uint32(bVal)
 						}
-						r0[idx] = outByte
+						if outByte != 0 {
+							r0[idx] = outByte
+						}
 						idx++
 					}
 				}
@@ -2465,7 +2637,6 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 						if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
 							if qe := uint32(arithStates[state0]); qe <= (a-cLimit-1)>>3 {
 								a -= qe << 3
-								r0[idx] = 0
 								continue
 							}
 						}
@@ -2531,7 +2702,9 @@ func (g *GRDProc) decodeTemplate3Opt(state *ProgressiveArithDecodeState) JBig2Se
 						skipByte <<= 1
 					}
 				}
-				r0[idx] = outByte
+				if outByte != 0 {
+					r0[idx] = outByte
+				}
 			}
 			w = interiorBytes << 3
 		}
@@ -2629,14 +2802,15 @@ func (g *GRDProc) decodeTemplate3OptNarrow(state *ProgressiveArithDecodeState) J
 			}
 		}
 		if ltp == 1 {
-			binary.BigEndian.PutUint64(dstBuf[rowOff:], r1Bits)
+			if r1Bits != 0 {
+				binary.BigEndian.PutUint64(dstBuf[rowOff:], r1Bits)
+			}
 			continue
 		}
 		if r1Bits == 0 {
 			if state0 := ctxArr[0].state; state0&1 == 0 && a > cLimit {
 				if qe := uint32(arithStates[state0]); uint64(gbw)*uint64(qe) <= uint64(a-cLimit-1) {
 					a -= uint32(gbw) * qe
-					binary.BigEndian.PutUint64(dstBuf[rowOff:], 0)
 					r1Bits = 0
 					continue
 				}
@@ -2671,7 +2845,9 @@ func (g *GRDProc) decodeTemplate3OptNarrow(state *ProgressiveArithDecodeState) J
 			context = nextBase | uint32(bVal)
 		}
 		outAligned := outBits << outShift
-		binary.BigEndian.PutUint64(dstBuf[rowOff:], outAligned)
+		if outAligned != 0 {
+			binary.BigEndian.PutUint64(dstBuf[rowOff:], outAligned)
+		}
 		r1Bits = outAligned
 	}
 	g.loopIndex = loopIndex
@@ -2960,7 +3136,9 @@ func (g *GRDProc) decodeTemplateUnopt(state *ProgressiveArithDecodeState, opt in
 					skipByte <<= 1
 				}
 			}
-			row[index] = outByte
+			if outByte != 0 {
+				row[index] = outByte
+			}
 			w += 8
 		}
 		for ; w < gbw; w++ {
@@ -3237,7 +3415,9 @@ func (g *GRDProc) decodeTemplate3Unopt(state *ProgressiveArithDecodeState) JBig2
 					skipByte <<= 1
 				}
 			}
-			row[index] = outByte
+			if outByte != 0 {
+				row[index] = outByte
+			}
 			w += 8
 		}
 		for ; w < gbw; w++ {

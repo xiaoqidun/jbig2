@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"math"
 )
 
 // bitPlaneExpandTable 将1字节的8个高位优先像素位展开至uint64的8个字节最低位
@@ -49,7 +50,6 @@ type HTRDProc struct {
 	HRX, HRY    uint16
 	HPW, HPH    uint8
 	ctx         context.Context
-	budget      *decodeBudget
 }
 
 // NewHTRDProc 创建半色调区域解码器
@@ -238,7 +238,7 @@ func (h *HTRDProc) decodeArithInto(arithDecoder *ArithDecoder, gbContexts []Arit
 	if err := checkContext(h.ctx); err != nil {
 		return nil, err
 	}
-	if h.HGW > JBig2MaxImageSize || h.HGH > JBig2MaxImageSize || h.HBW > JBig2MaxImageSize || h.HBH > JBig2MaxImageSize {
+	if h.HGW > math.MaxInt32 || h.HGH > math.MaxInt32 || h.HBW > math.MaxInt32 || h.HBH > math.MaxInt32 {
 		return nil, errors.New("image size too large")
 	}
 	if arithDecoder == nil {
@@ -247,14 +247,6 @@ func (h *HTRDProc) decodeArithInto(arithDecoder *ArithDecoder, gbContexts []Arit
 	defer arithDecoder.syncStream()
 	var hSkip *Image
 	if h.HENABLESKIP {
-		skipBytes, err := h.budget.imageBytes(int32(h.HGW), int32(h.HGH), false)
-		if err != nil {
-			return nil, err
-		}
-		if err := h.budget.reserveMemory(skipBytes); err != nil {
-			return nil, err
-		}
-		defer h.budget.releaseMemory(skipBytes)
 		hSkip = acquirePooledImage(int32(h.HGW), int32(h.HGH))
 		if hSkip == nil {
 			return nil, errors.New("failed to create skip image")
@@ -293,7 +285,6 @@ func (h *HTRDProc) decodeArithInto(arithDecoder *ArithDecoder, gbContexts []Arit
 	grd.USESKIP = h.HENABLESKIP
 	grd.SKIP = hSkip
 	grd.ctx = h.ctx
-	grd.budget = h.budget
 	if h.HTEMPLATE <= 1 {
 		grd.GBAT[0] = 3
 	} else {
@@ -309,38 +300,16 @@ func (h *HTRDProc) decodeArithInto(arithDecoder *ArithDecoder, gbContexts []Arit
 		grd.GBAT[7] = -2
 	}
 	gsbpp := int(hbpp)
-	planeBytes, err := h.budget.imageBytes(int32(h.HGW), int32(h.HGH), false)
-	if err != nil {
-		return nil, err
-	}
-	if h.budget != nil {
-		totalPlanesBytes, err := checkProduct("memory", planeBytes, uint64(gsbpp), h.budget.limits.MaxMemoryBytes)
-		if err != nil {
-			return nil, err
-		}
-		if err := h.budget.checkAddMemory(totalPlanesBytes); err != nil {
-			return nil, err
-		}
-	}
 	gsplanes := make([]*Image, gsbpp)
-	var planesMem uint64
 	defer func() {
 		for _, p := range gsplanes {
 			releasePooledImage(p)
 		}
-		h.budget.releaseMemory(planesMem)
 	}()
 	for i := gsbpp - 1; i >= 0; i-- {
 		if err := checkContext(h.ctx); err != nil {
 			return nil, err
 		}
-		if h.HGW > JBig2MaxImageSize || h.HGH > JBig2MaxImageSize {
-			return nil, errors.New("arith decoding failure")
-		}
-		if err := h.budget.reserveMemory(planeBytes); err != nil {
-			return nil, err
-		}
-		planesMem += planeBytes
 		pImage := acquirePooledImage(int32(h.HGW), int32(h.HGH))
 		if pImage == nil {
 			return nil, errors.New("failed to decode plane")
@@ -373,40 +342,21 @@ func (h *HTRDProc) decodeMMRInto(stream *BitStream, dst *Image) (*Image, error) 
 	if err := checkContext(h.ctx); err != nil {
 		return nil, err
 	}
-	if h.HGW > JBig2MaxImageSize || h.HGH > JBig2MaxImageSize || h.HBW > JBig2MaxImageSize || h.HBH > JBig2MaxImageSize {
+	if h.HGW > math.MaxInt32 || h.HGH > math.MaxInt32 || h.HBW > math.MaxInt32 || h.HBH > math.MaxInt32 {
 		return nil, errors.New("image size too large")
 	}
 	hbpp := max(ceilLog2(h.HNUMPATS), 1)
 	gsbpp := int(hbpp)
-	planeBytes, err := h.budget.imageBytes(int32(h.HGW), int32(h.HGH), false)
-	if err != nil {
-		return nil, err
-	}
-	if h.budget != nil {
-		totalPlanesBytes, err := checkProduct("memory", planeBytes, uint64(gsbpp), h.budget.limits.MaxMemoryBytes)
-		if err != nil {
-			return nil, err
-		}
-		if err := h.budget.checkAddMemory(totalPlanesBytes); err != nil {
-			return nil, err
-		}
-	}
 	gsplanes := make([]*Image, gsbpp)
-	var planesMem uint64
 	defer func() {
 		for _, p := range gsplanes {
 			releasePooledImage(p)
 		}
-		h.budget.releaseMemory(planesMem)
 	}()
 	for j := gsbpp - 1; j >= 0; j-- {
 		if err := checkContext(h.ctx); err != nil {
 			return nil, err
 		}
-		if err := h.budget.reserveMemory(planeBytes); err != nil {
-			return nil, err
-		}
-		planesMem += planeBytes
 		pImg := acquirePooledImage(int32(h.HGW), int32(h.HGH))
 		if pImg == nil {
 			return nil, errors.New("failed to create image")
@@ -414,7 +364,6 @@ func (h *HTRDProc) decodeMMRInto(stream *BitStream, dst *Image) (*Image, error) 
 		gsplanes[j] = pImg
 		decoder := NewMMRDecompressor(int(h.HGW), int(h.HGH), stream)
 		decoder.ctx = h.ctx
-		decoder.budget = h.budget
 		if err := decoder.uncompressInto(pImg, false); err != nil {
 			return nil, err
 		}
@@ -616,9 +565,6 @@ func (h *HTRDProc) decodeImageInto(gsplanes []*Image, htReg *Image) (*Image, err
 		return nil, err
 	}
 	if htReg == nil {
-		if _, err := h.budget.checkImage(int32(h.HBW), int32(h.HBH), false); err != nil {
-			return nil, err
-		}
 		htReg = NewImage(int32(h.HBW), int32(h.HBH))
 		if htReg == nil {
 			return nil, errors.New("failed to create target image")

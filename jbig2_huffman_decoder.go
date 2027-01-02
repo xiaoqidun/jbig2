@@ -16,18 +16,17 @@ package jbig2
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"math"
 	"sync"
 )
 
-// 霍夫曼解码常量与内存估算常量
+// 霍夫曼解码常量
 const (
-	maxHuffmanCodeLength   = 32
-	huffmanLUTBits         = 9
-	huffmanLUTSize         = 1 << huffmanLUTBits
-	huffmanTableBaseBytes  = 2560
-	huffmanTableEntryBytes = 32
+	maxHuffmanCodeLength = 32
+	huffmanLUTBits       = 9
+	huffmanLUTSize       = 1 << huffmanLUTBits
 )
 
 // kHuffmanTables 标准霍夫曼表集
@@ -50,10 +49,12 @@ var kHuffmanTables = []standardTableDef{
 	{false, []TableLine{{7, 4, -24}, {6, 2, -8}, {5, 1, -4}, {4, 0, -2}, {3, 0, -1}, {1, 0, 0}, {3, 0, 1}, {4, 0, 2}, {5, 1, 3}, {6, 2, 5}, {7, 4, 9}, {7, 32, -25}, {7, 32, 25}}},
 }
 
-// standardHuffmanOnce与standardHuffmanTables缓存只读标准霍夫曼表单例
+// standardHuffmanOnce与standardHuffmanTables缓存只读标准霍夫曼表单例及错误哨兵
 var (
 	standardHuffmanOnce   sync.Once
 	standardHuffmanTables [16]*HuffmanTable
+	errHuffmanOOB         = errors.New("out of bounds")
+	errHuffmanInvalid     = errors.New("invalid huffman code")
 )
 
 // TableLine 霍夫曼表条目的前缀长度、范围位数及基值
@@ -91,6 +92,14 @@ type HuffmanDecoder struct {
 	stream *BitStream
 }
 
+// huffBitReader 面向霍夫曼热循环的64位寄存器顺向位缓存
+type huffBitReader struct {
+	data    []byte
+	bytePos uint32
+	bitBuf  uint64
+	bitCnt  uint32
+}
+
 // standardTableDef 标准表定义
 type standardTableDef struct {
 	HTOOB bool
@@ -123,12 +132,12 @@ func NewTableFromStream(stream *BitStream) *HuffmanTable {
 	return ht
 }
 
-// newTableFromStreamContext 在上下文与内存预算约束内从流创建自定义霍夫曼表
-// 入参: ctx 上下文, budget 内存预算, stream 位流
-// 返回: *HuffmanTable 霍夫曼表, error 取消或超限错误
-func newTableFromStreamContext(ctx context.Context, budget *decodeBudget, stream *BitStream) (*HuffmanTable, error) {
+// newTableFromStreamContext 在上下文约束内从流创建自定义霍夫曼表
+// 入参: ctx 上下文, stream 位流
+// 返回: *HuffmanTable 霍夫曼表, error 取消错误
+func newTableFromStreamContext(ctx context.Context, stream *BitStream) (*HuffmanTable, error) {
 	ht := &HuffmanTable{}
-	_, err := ht.parseFromCodedBufferContext(ctx, budget, stream)
+	_, err := ht.parseFromCodedBufferContext(ctx, stream)
 	return ht, err
 }
 
@@ -150,26 +159,6 @@ func HuffmanAssignCode(symcodes []HuffmanCode) error {
 	}
 	assignHuffmanCodes(symcodes, firstCodes)
 	return nil
-}
-
-// huffmanTableEstimateMemory 估算指定条目数的霍夫曼表内存字节数
-// 入参: count 条目数量
-// 返回: uint64 估算字节数
-func huffmanTableEstimateMemory(count uint64) uint64 {
-	if count > (math.MaxUint64-huffmanTableBaseBytes)/huffmanTableEntryBytes {
-		return math.MaxUint64
-	}
-	return huffmanTableBaseBytes + count*huffmanTableEntryBytes
-}
-
-// huffmanTableMemory 估算霍夫曼表长期保留的内存字节数
-// 入参: h 霍夫曼表
-// 返回: uint64 估算字节数
-func huffmanTableMemory(h *HuffmanTable) uint64 {
-	if h == nil {
-		return 0
-	}
-	return huffmanTableEstimateMemory(uint64(len(h.CODES)))
 }
 
 // initStandardHuffmanTables 预构建ITU-T T.88标准霍夫曼表1至15
@@ -351,18 +340,15 @@ func (h *HuffmanTable) parseFromStandardTable(idx int) bool {
 // 入参: stream 位流
 // 返回: bool 是否成功
 func (h *HuffmanTable) parseFromCodedBuffer(stream *BitStream) bool {
-	ok, _ := h.parseFromCodedBufferContext(nil, nil, stream)
+	ok, _ := h.parseFromCodedBufferContext(nil, stream)
 	return ok
 }
 
-// parseFromCodedBufferContext 在上下文与内存预算约束内从位流读取自定义表参数并构建解码表
-// 入参: ctx 上下文, budget 内存预算, stream 位流
-// 返回: bool 是否构建成功, error 取消或超限错误
-func (h *HuffmanTable) parseFromCodedBufferContext(ctx context.Context, budget *decodeBudget, stream *BitStream) (bool, error) {
+// parseFromCodedBufferContext 在上下文约束内从位流读取自定义表参数并构建解码表
+// 入参: ctx 上下文, stream 位流
+// 返回: bool 是否构建成功, error 取消错误
+func (h *HuffmanTable) parseFromCodedBufferContext(ctx context.Context, stream *BitStream) (bool, error) {
 	if err := checkContext(ctx); err != nil {
-		return false, err
-	}
-	if err := budget.checkAddMemory(huffmanTableBaseBytes); err != nil {
 		return false, err
 	}
 	flags, err := stream.Read1Byte()
@@ -385,31 +371,6 @@ func (h *HuffmanTable) parseFromCodedBufferContext(ctx context.Context, budget *
 	if lowestValue > highestValue {
 		return false, nil
 	}
-	appendCode := func(code HuffmanCode) error {
-		nextLen := uint64(len(h.CODES)) + 1
-		if budget != nil {
-			need := huffmanTableEstimateMemory(nextLen)
-			if len(h.CODES) == cap(h.CODES) && cap(h.CODES) > 0 {
-				nextCap := max(nextLen, uint64(cap(h.CODES))*2)
-				growPeak := huffmanTableBaseBytes + (uint64(cap(h.CODES))+nextCap)*16
-				if growPeak > need {
-					if err := budget.checkAddMemory(growPeak); err != nil {
-						if err := budget.checkAddMemory(need); err != nil {
-							return err
-						}
-						grown := make([]HuffmanCode, len(h.CODES), int(nextLen))
-						copy(grown, h.CODES)
-						h.CODES = grown
-					}
-				}
-			}
-			if err := budget.checkAddMemory(need); err != nil {
-				return err
-			}
-		}
-		h.CODES = append(h.CODES, code)
-		return nil
-	}
 	currentRangeLow := int64(lowestValue)
 	for currentRangeLow < int64(highestValue) {
 		if len(h.CODES)&63 == 0 {
@@ -428,13 +389,11 @@ func (h *HuffmanTable) parseFromCodedBufferContext(ctx context.Context, budget *
 		if prefixLength > maxHuffmanCodeLength || rangeLength > maxHuffmanCodeLength {
 			return false, nil
 		}
-		if err := appendCode(HuffmanCode{
+		h.CODES = append(h.CODES, HuffmanCode{
 			Codelen: int32(prefixLength),
 			Val1:    int32(rangeLength),
 			Val2:    int32(currentRangeLow),
-		}); err != nil {
-			return false, err
-		}
+		})
 		currentRangeLow += int64(1) << rangeLength
 	}
 	if err := checkContext(ctx); err != nil {
@@ -447,40 +406,31 @@ func (h *HuffmanTable) parseFromCodedBufferContext(ctx context.Context, budget *
 	if err != nil || prefixLength > maxHuffmanCodeLength {
 		return false, nil
 	}
-	if err := appendCode(HuffmanCode{
+	h.CODES = append(h.CODES, HuffmanCode{
 		Codelen:    int32(prefixLength),
 		Val1:       32,
 		Val2:       lowestValue - 1,
 		LowerRange: true,
-	}); err != nil {
-		return false, err
-	}
+	})
 	prefixLength, err = stream.ReadNBits(prefixSizeBits)
 	if err != nil || prefixLength > maxHuffmanCodeLength {
 		return false, nil
 	}
-	if err := appendCode(HuffmanCode{
+	h.CODES = append(h.CODES, HuffmanCode{
 		Codelen: int32(prefixLength),
 		Val1:    32,
 		Val2:    int32(currentRangeLow),
-	}); err != nil {
-		return false, err
-	}
+	})
 	if h.HTOOB {
 		prefixLength, err = stream.ReadNBits(prefixSizeBits)
 		if err != nil || prefixLength > maxHuffmanCodeLength {
 			return false, nil
 		}
-		if err := appendCode(HuffmanCode{
+		h.CODES = append(h.CODES, HuffmanCode{
 			Codelen: int32(prefixLength),
-		}); err != nil {
-			return false, err
-		}
+		})
 	}
 	if err := checkContext(ctx); err != nil {
-		return false, err
-	}
-	if err := budget.checkAddMemory(huffmanTableEstimateMemory(uint64(len(h.CODES)))); err != nil {
 		return false, err
 	}
 	h.NTEMP = uint32(len(h.CODES))
@@ -570,6 +520,186 @@ func (h *HuffmanDecoder) DecodeAValue(table *HuffmanTable, result *int32) int {
 	return 0
 }
 
+// init 从底层位流初始化64位顺向位缓存
+// 入参: stream 位流
+func (r *huffBitReader) init(stream *BitStream) {
+	r.bitBuf = 0
+	r.bitCnt = 0
+	if stream == nil {
+		r.data = nil
+		r.bytePos = 0
+		return
+	}
+	r.data = stream.data
+	r.bytePos = stream.byteIdx
+	if r.bytePos < uint32(len(r.data)) && stream.bitIdx != 0 {
+		r.bitBuf = uint64(r.data[r.bytePos]) << (56 + stream.bitIdx)
+		r.bitCnt = 8 - stream.bitIdx
+		r.bytePos++
+	}
+	r.refill()
+}
+
+// refill 按4字节顺向增量补充64位位缓存，尾部不足4字节时按字节补齐
+func (r *huffBitReader) refill() {
+	dataLen := uint64(len(r.data))
+	for r.bitCnt <= 32 && uint64(r.bytePos)+4 <= dataLen {
+		r.bitBuf |= uint64(binary.BigEndian.Uint32(r.data[r.bytePos:])) << (32 - r.bitCnt)
+		r.bytePos += 4
+		r.bitCnt += 32
+	}
+	if r.bitCnt <= 56 && uint64(r.bytePos)+4 > dataLen {
+		for r.bitCnt <= 56 && uint64(r.bytePos) < dataLen {
+			r.bitBuf |= uint64(r.data[r.bytePos]) << (56 - r.bitCnt)
+			r.bytePos++
+			r.bitCnt += 8
+		}
+	}
+}
+
+// sync 将64位位缓存的已消费位位置写回底层位流
+// 入参: stream 位流
+func (r *huffBitReader) sync(stream *BitStream) {
+	if stream == nil {
+		return
+	}
+	bitPos := uint64(r.bytePos)*8 - uint64(r.bitCnt)
+	stream.byteIdx = uint32(bitPos >> 3)
+	stream.bitIdx = uint32(bitPos & 7)
+}
+
+// read1Bit 从位缓存读取1位
+// 返回: uint32 位值, bool 是否读取成功
+func (r *huffBitReader) read1Bit() (uint32, bool) {
+	if r.bitCnt == 0 {
+		r.refill()
+		if r.bitCnt == 0 {
+			return 0, false
+		}
+	}
+	val := uint32(r.bitBuf >> 63)
+	r.bitBuf <<= 1
+	r.bitCnt--
+	return val, true
+}
+
+// readBits 从位缓存读取n位（n<=32）
+// 入参: n 位数
+// 返回: uint32 位值, bool 是否读取成功
+func (r *huffBitReader) readBits(n uint32) (uint32, bool) {
+	if n == 0 {
+		return 0, true
+	}
+	if r.bitCnt < n {
+		r.refill()
+		if r.bitCnt < n {
+			return 0, false
+		}
+	}
+	val := uint32(r.bitBuf >> (64 - n))
+	r.bitBuf <<= n
+	r.bitCnt -= n
+	return val, true
+}
+
+// decodeIndex 使用64位位缓存解码规范霍夫曼条目索引
+// 入参: dec 规范霍夫曼解码索引
+// 返回: int 条目索引, error 错误信息
+func (r *huffBitReader) decodeIndex(dec *huffmanCodeIndex) (int, error) {
+	if r.bitCnt <= 32 {
+		r.refill()
+	}
+	if dec.lutBits > 0 {
+		entry := dec.lut[r.bitBuf>>(64-dec.lutBits)]
+		if bitLen := entry & 0x0f; bitLen != 0 && bitLen <= r.bitCnt {
+			r.bitBuf <<= bitLen
+			r.bitCnt -= bitLen
+			return int(entry >> 4), nil
+		}
+	}
+	i, bitLen, err := dec.decodeSlow(r.bitBuf, r.bitCnt)
+	if err != nil {
+		return 0, err
+	}
+	r.bitBuf <<= bitLen
+	r.bitCnt -= bitLen
+	return i, nil
+}
+
+// decodeValue 使用64位位缓存解码一个霍夫曼数值
+// 入参: table 霍夫曼表, result 解码数值接收地址
+// 返回: int 状态码，0表示成功，JBig2OOB表示越界符，-1表示解码失败
+func (r *huffBitReader) decodeValue(table *HuffmanTable, result *int32) int {
+	dec := table.decoder
+	if dec == nil {
+		var err error
+		dec, err = newHuffmanCodeIndex(table.CODES)
+		if err != nil {
+			return -1
+		}
+		table.decoder = dec
+	}
+	if r.bitCnt <= 32 {
+		r.refill()
+	}
+	var i int
+	var bitLen uint32
+	if dec.lutBits > 0 {
+		entry := dec.lut[r.bitBuf>>(64-dec.lutBits)]
+		if bl := entry & 0x0f; bl != 0 && bl <= r.bitCnt {
+			i = int(entry >> 4)
+			bitLen = bl
+		}
+	}
+	if bitLen == 0 {
+		var err error
+		i, bitLen, err = dec.decodeSlow(r.bitBuf, r.bitCnt)
+		if err != nil {
+			return -1
+		}
+	}
+	if table.HTOOB && i == len(table.CODES)-1 {
+		r.bitBuf <<= bitLen
+		r.bitCnt -= bitLen
+		return JBig2OOB
+	}
+	code := table.CODES[i]
+	rlen := code.Val1
+	rlow := code.Val2
+	if rlen < 0 {
+		r.bitBuf <<= bitLen
+		r.bitCnt -= bitLen
+		return JBig2OOB
+	}
+	if rlen > 0 {
+		need := uint32(rlen)
+		if need > maxHuffmanCodeLength {
+			return -1
+		}
+		r.bitBuf <<= bitLen
+		r.bitCnt -= bitLen
+		if r.bitCnt < need {
+			r.refill()
+			if r.bitCnt < need {
+				return -1
+			}
+		}
+		offset := uint32(r.bitBuf >> (64 - need))
+		r.bitBuf <<= need
+		r.bitCnt -= need
+		if code.LowerRange {
+			*result = rlow - int32(offset)
+		} else {
+			*result = rlow + int32(offset)
+		}
+	} else {
+		r.bitBuf <<= bitLen
+		r.bitCnt -= bitLen
+		*result = rlow
+	}
+	return 0
+}
+
 // Decode 读取一个霍夫曼码字并返回对应条目索引
 // 入参: stream 位流
 // 返回: int 编码索引, error 错误信息
@@ -583,32 +713,41 @@ func (h *huffmanCodeIndex) Decode(stream *BitStream) (int, error) {
 	return i, nil
 }
 
-// decodeFromBits 使用首级直查表和局部64位缓冲解码规范霍夫曼码字
+// decodeFromBits 使用首级直查表快速解码规范霍夫曼码字，长码回退到慢路径
 // 入参: buf 高位对齐的位窗口, avail 有效位数
 // 返回: int 条目索引, uint32 消耗位数, error 错误信息
 func (h *huffmanCodeIndex) decodeFromBits(buf uint64, avail uint32) (int, uint32, error) {
-	if h.maxCodeLen == 0 {
-		return 0, 0, errors.New("invalid huffman code")
-	}
-	if avail == 0 {
-		return 0, 0, errors.New("out of bounds")
-	}
 	if h.lutBits > 0 {
 		entry := h.lut[buf>>(64-h.lutBits)]
-		if bitLen := entry & 0x0f; bitLen != 0 {
-			if bitLen > avail {
-				return 0, 0, errors.New("out of bounds")
-			}
+		if bitLen := entry & 0x0f; bitLen != 0 && bitLen <= avail {
 			return int(entry >> 4), bitLen, nil
+		}
+	}
+	return h.decodeSlow(buf, avail)
+}
+
+// decodeSlow 按规范霍夫曼码长逐位查找超长码字
+// 入参: buf 高位对齐的位窗口, avail 有效位数
+// 返回: int 条目索引, uint32 消耗位数, error 错误信息
+func (h *huffmanCodeIndex) decodeSlow(buf uint64, avail uint32) (int, uint32, error) {
+	if h.maxCodeLen == 0 {
+		return 0, 0, errHuffmanInvalid
+	}
+	if avail == 0 {
+		return 0, 0, errHuffmanOOB
+	}
+	if h.lutBits > 0 {
+		if entry := h.lut[buf>>(64-h.lutBits)]; entry&0x0f != 0 {
+			return 0, 0, errHuffmanOOB
 		}
 		if h.maxCodeLen <= h.lutBits {
 			if avail < h.maxCodeLen {
-				return 0, 0, errors.New("out of bounds")
+				return 0, 0, errHuffmanOOB
 			}
-			return 0, 0, errors.New("invalid huffman code")
+			return 0, 0, errHuffmanInvalid
 		}
 		if avail <= h.lutBits {
-			return 0, 0, errors.New("out of bounds")
+			return 0, 0, errHuffmanOOB
 		}
 		code := uint32(buf >> (64 - h.lutBits))
 		limit := min(h.maxCodeLen, avail)
@@ -621,9 +760,9 @@ func (h *huffmanCodeIndex) decodeFromBits(buf uint64, avail uint32) (int, uint32
 			}
 		}
 		if limit < h.maxCodeLen {
-			return 0, 0, errors.New("out of bounds")
+			return 0, 0, errHuffmanOOB
 		}
-		return 0, 0, errors.New("invalid huffman code")
+		return 0, 0, errHuffmanInvalid
 	}
 	var code uint32
 	limit := min(h.maxCodeLen, avail)
@@ -636,7 +775,7 @@ func (h *huffmanCodeIndex) decodeFromBits(buf uint64, avail uint32) (int, uint32
 		}
 	}
 	if limit < h.maxCodeLen {
-		return 0, 0, errors.New("out of bounds")
+		return 0, 0, errHuffmanOOB
 	}
-	return 0, 0, errors.New("invalid huffman code")
+	return 0, 0, errHuffmanInvalid
 }

@@ -30,8 +30,6 @@ var (
 	ErrInvalidImage = errors.New("invalid image")
 	// ErrNonBinaryImage 图像包含非黑白或非完全不透明像素
 	ErrNonBinaryImage = errors.New("image is not binary")
-	// ErrLimitExceeded 编解码超过尺寸或资源限制
-	ErrLimitExceeded = errors.New("limit exceeded")
 	// ErrClosed 编码器已关闭
 	ErrClosed = errors.New("encoder is closed")
 	// ErrNoPages 未提供可编码的页面
@@ -40,13 +38,9 @@ var (
 
 // Options 单页无损编码参数
 // 零值使用默认设置，ResolutionX和ResolutionY的单位为像素每米，0表示未知
-// MaxPixels限制每页像素数，0表示64Mi像素，尺寸另受JBig2MaxImageSize限制
-// MaxPageBytes限制每页编码数据及段头的总字节数，0表示128MiB，不包含文件头及文件结束段
 type Options struct {
-	ResolutionX  uint32
-	ResolutionY  uint32
-	MaxPixels    uint64
-	MaxPageBytes uint64
+	ResolutionX uint32
+	ResolutionY uint32
 }
 
 // Encoder JBIG2编码器
@@ -124,7 +118,7 @@ func EncodeAllContext(ctx context.Context, w io.Writer, images []image.Image, op
 		return ErrNoPages
 	}
 	if uint64(len(images))*3+1 > uint64(^uint32(0))+1 {
-		return ErrLimitExceeded
+		return errors.New("segment number overflow")
 	}
 	enc := NewEncoder(w)
 	enc.expectedPages = uint32(len(images))
@@ -152,7 +146,7 @@ func EncodeEmbeddedContext(ctx context.Context, w io.Writer, src image.Image, op
 	if err := enc.checkState(); err != nil {
 		return err
 	}
-	page, err := prepareEncodedPage(ctx, src, opts, 1, false, true)
+	page, err := prepareEncodedPage(ctx, src, opts, true)
 	if err != nil {
 		return err
 	}
@@ -181,17 +175,17 @@ func (e *Encoder) EncodeContext(ctx context.Context, src image.Image, opts *Opti
 		return err
 	}
 	if e.pageIndex == ^uint32(0) || e.segmentNumber+3 > uint64(^uint32(0)) {
-		return ErrLimitExceeded
+		return errors.New("segment number overflow")
 	}
 	pageNumber := e.pageIndex + 1
-	page, err := prepareEncodedPage(ctx, src, opts, pageNumber, true, true)
+	page, err := prepareEncodedPage(ctx, src, opts, true)
 	if err != nil {
 		return fmt.Errorf("page %d: %w", pageNumber, err)
 	}
 	defer page.release()
 	segCount := uint64(len(page.stripes)) + 2
 	if e.segmentNumber+segCount > uint64(^uint32(0)) {
-		return ErrLimitExceeded
+		return errors.New("segment number overflow")
 	}
 	if !e.started {
 		if err := e.writeFileHeader(ctx); err != nil {
@@ -246,7 +240,7 @@ func (e *Encoder) EncodeAllContext(ctx context.Context, images []image.Image, op
 	}
 	limitCount := min(maxByPage, maxBySeg)
 	if limitCount == 0 {
-		return ErrLimitExceeded
+		return errors.New("segment number overflow")
 	}
 	validCount := len(images)
 	if uint64(validCount) > limitCount {
@@ -274,7 +268,7 @@ func (e *Encoder) EncodeAllContext(ctx context.Context, images []image.Image, op
 		go func() {
 			defer wg.Done()
 			for job := range jobs {
-				page, err := prepareEncodedPage(workCtx, job.src, &optVal, job.pageNumber, true, false)
+				page, err := prepareEncodedPage(workCtx, job.src, &optVal, false)
 				job.done <- encodePageResult{page: page, err: err}
 			}
 		}()
@@ -313,7 +307,7 @@ func (e *Encoder) EncodeAllContext(ctx context.Context, images []image.Image, op
 		segCount := uint64(len(res.page.stripes)) + 2
 		if e.segmentNumber+segCount > uint64(^uint32(0)) {
 			res.page.release()
-			retErr = ErrLimitExceeded
+			retErr = errors.New("segment number overflow")
 			break
 		}
 		if !e.started {
@@ -350,7 +344,7 @@ func (e *Encoder) EncodeAllContext(ctx context.Context, images []image.Image, op
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return ErrLimitExceeded
+		return errors.New("segment number overflow")
 	}
 	return nil
 }
@@ -477,9 +471,13 @@ func (e *Encoder) writePage(ctx context.Context, page *encodedPage, number uint3
 	region[17] = 0x08
 	copy(region[18:], []byte{3, 0xff, 0xfd, 0xff, 2, 0xfe, 0xfe, 0xfe})
 	for _, st := range page.stripes {
+		segLen := uint64(len(region)) + uint64(len(st.data))
+		if segLen >= uint64(^uint32(0)) {
+			return errors.New("segment data length overflow")
+		}
 		binary.BigEndian.PutUint32(region[4:8], uint32(st.height))
 		binary.BigEndian.PutUint32(region[12:16], uint32(st.y))
-		if err := e.writeSegmentHeader(ctx, 39, number, uint32(len(region)+len(st.data)), segNum); err != nil {
+		if err := e.writeSegmentHeader(ctx, 39, number, uint32(segLen), segNum); err != nil {
 			return err
 		}
 		if err := e.write(ctx, region[:]); err != nil {

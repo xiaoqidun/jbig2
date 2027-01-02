@@ -161,26 +161,14 @@ func planEncodeStripes(img *Image) []encodeStripeRange {
 }
 
 // prepareEncodedPage 准备页面并在写入前完成编码
-// 入参: ctx 取消上下文, src 图像, opts 编码参数, number 页号, endPage 是否包含页结束段, parallelStripes 是否允许单页条带多核并行
+// 入参: ctx 取消上下文, src 图像, opts 编码参数, parallelStripes 是否允许单页条带多核并行
 // 返回: *encodedPage 页面数据, error 错误信息
-func prepareEncodedPage(ctx context.Context, src image.Image, opts *Options, number uint32, endPage bool, parallelStripes bool) (*encodedPage, error) {
+func prepareEncodedPage(ctx context.Context, src image.Image, opts *Options, parallelStripes bool) (*encodedPage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	options := normalizeEncodeOptions(opts)
-	headerSize := uint64(11)
-	if number > 255 {
-		headerSize = 14
-	}
-	baseOverhead := 19 + headerSize
-	if endPage {
-		baseOverhead += headerSize
-	}
-	stripeOverhead := 26 + headerSize
-	if options.MaxPageBytes <= baseOverhead+stripeOverhead {
-		return nil, ErrLimitExceeded
-	}
-	img, owned, err := packEncodeImage(ctx, src, options.MaxPixels)
+	img, owned, err := packEncodeImage(ctx, src)
 	if err != nil {
 		return nil, err
 	}
@@ -188,14 +176,8 @@ func prepareEncodedPage(ctx context.Context, src image.Image, opts *Options, num
 		defer releasePooledImage(img)
 	}
 	ranges := planEncodeStripes(img)
-	totalOverhead := baseOverhead + uint64(len(ranges))*stripeOverhead
-	if totalOverhead >= options.MaxPageBytes {
-		ranges = []encodeStripeRange{{y: 0, height: img.height}}
-		totalOverhead = baseOverhead + stripeOverhead
-	}
-	dataLimit := int(options.MaxPageBytes - totalOverhead)
 	if len(ranges) == 1 {
-		data, err := encodeGenericRegionPooled(ctx, img, dataLimit)
+		data, err := encodeGenericRegionPooled(ctx, img)
 		if err != nil {
 			return nil, err
 		}
@@ -214,7 +196,6 @@ func prepareEncodedPage(ctx context.Context, src image.Image, opts *Options, num
 	}
 	stride := int(img.stride)
 	if workers <= 1 {
-		used := 0
 		for i, r := range ranges {
 			sub := Image{
 				width:  img.width,
@@ -222,25 +203,22 @@ func prepareEncodedPage(ctx context.Context, src image.Image, opts *Options, num
 				stride: img.stride,
 				data:   img.data[int(r.y)*stride : int(r.y+r.height)*stride],
 			}
-			data, err := encodeGenericRegionPooled(ctx, &sub, dataLimit-used)
+			data, err := encodeGenericRegionPooled(ctx, &sub)
 			if err != nil {
 				for j := 0; j < i; j++ {
 					releaseEncodeStripeBuf(stripes[j].data)
 				}
 				return nil, err
 			}
-			used += len(data)
 			stripes[i] = encodedStripe{y: r.y, height: r.height, data: data}
 		}
 	} else {
 		var errs [encodeMaxStripes]error
 		var nextIdx atomic.Int32
 		var failed atomic.Bool
-		var remaining atomic.Int64
-		remaining.Store(int64(dataLimit))
 		runWorker := func() {
 			for {
-				if failed.Load() || remaining.Load() < 0 {
+				if failed.Load() {
 					return
 				}
 				i := int(nextIdx.Add(1) - 1)
@@ -254,7 +232,7 @@ func prepareEncodedPage(ctx context.Context, src image.Image, opts *Options, num
 					stride: img.stride,
 					data:   img.data[int(r.y)*stride : int(r.y+r.height)*stride],
 				}
-				data, err := encodeGenericRegionWithPool(ctx, &sub, dataLimit, true, &remaining, &failed)
+				data, err := encodeGenericRegionWithPool(ctx, &sub, true, &failed)
 				if err != nil {
 					errs[i] = err
 					failed.Store(true)
@@ -282,16 +260,10 @@ func prepareEncodedPage(ctx context.Context, src image.Image, opts *Options, num
 			releaseAll()
 			return nil, err
 		}
-		used := 0
 		for i := range ranges {
 			if errs[i] != nil {
 				releaseAll()
 				return nil, errs[i]
-			}
-			used += len(stripes[i].data)
-			if used > dataLimit {
-				releaseAll()
-				return nil, ErrLimitExceeded
 			}
 		}
 	}
@@ -305,48 +277,37 @@ func prepareEncodedPage(ctx context.Context, src image.Image, opts *Options, num
 }
 
 // encodeGenericRegion 使用模板0和典型行预测编码通用区域
-// 入参: ctx 取消上下文, img 打包位图, limit 最大编码字节数
+// 入参: ctx 取消上下文, img 打包位图
 // 返回: []byte 算术编码数据, error 错误信息
-func encodeGenericRegion(ctx context.Context, img *Image, limit int) ([]byte, error) {
-	return encodeGenericRegionWithPool(ctx, img, limit, false, nil, nil)
+func encodeGenericRegion(ctx context.Context, img *Image) ([]byte, error) {
+	return encodeGenericRegionWithPool(ctx, img, false, nil)
 }
 
 // encodeGenericRegionPooled 使用对象池复用的输出缓冲编码通用区域
-// 入参: ctx 取消上下文, img 打包位图, limit 最大编码字节数
+// 入参: ctx 取消上下文, img 打包位图
 // 返回: []byte 算术编码数据, error 错误信息
-func encodeGenericRegionPooled(ctx context.Context, img *Image, limit int) ([]byte, error) {
-	return encodeGenericRegionWithPool(ctx, img, limit, true, nil, nil)
+func encodeGenericRegionPooled(ctx context.Context, img *Image) ([]byte, error) {
+	return encodeGenericRegionWithPool(ctx, img, true, nil)
 }
 
-// encodeGenericRegionWithPool 使用模板0和典型行预测编码通用区域，支持复用缓冲及多条带共享字节配额早退
-// 入参: ctx 取消上下文, img 打包位图, limit 最大编码字节数, usePool 是否从对象池借用输出缓冲, sharedRem 可选多条带共享剩余字节配额, failed 可选并发失败早退标记
+// encodeGenericRegionWithPool 使用模板0和典型行预测编码通用区域，支持复用缓冲及并发失败早退
+// 入参: ctx 取消上下文, img 打包位图, usePool 是否从对象池借用输出缓冲, failed 可选并发失败早退标记
 // 返回: []byte 算术编码数据, error 错误信息
-func encodeGenericRegionWithPool(ctx context.Context, img *Image, limit int, usePool bool, sharedRem *atomic.Int64, failed *atomic.Bool) ([]byte, error) {
+func encodeGenericRegionWithPool(ctx context.Context, img *Image, usePool bool, failed *atomic.Bool) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-	effLimit := limit
-	if sharedRem != nil {
-		rem := sharedRem.Load()
-		if rem <= 0 {
-			return nil, ErrLimitExceeded
-		}
-		if rem < int64(effLimit) {
-			effLimit = int(rem)
-		}
 	}
 	contexts, pooled := acquireArithCtx(1 << 16)
 	defer releaseArithCtx(pooled)
 	ctxArr := (*[65536]ArithCtx)(contexts)
 	rawBytes := int64(img.stride) * int64(img.height)
-	initialCap := int(min(int64(effLimit), max(int64(256), min(rawBytes>>4, int64(1<<20)))))
+	initialCap := int(max(int64(256), min(rawBytes>>4, int64(1<<20))))
 	var encoder *arithEncoder
 	if usePool {
-		encoder = newArithEncoderWithBuf(limit, acquireEncodeStripeBuf(initialCap))
+		encoder = newArithEncoderWithBuf(acquireEncodeStripeBuf(initialCap))
 	} else {
-		encoder = newArithEncoderWithCap(limit, initialCap)
+		encoder = newArithEncoderWithCap(initialCap)
 	}
-	encoder.sharedRem = sharedRem
 	encodedOK := false
 	defer func() {
 		if usePool && !encodedOK {
@@ -361,7 +322,7 @@ func encodeGenericRegionWithPool(ctx context.Context, img *Image, limit int, use
 				return nil, err
 			}
 			if failed != nil && failed.Load() {
-				return nil, ErrLimitExceeded
+				return nil, context.Canceled
 			}
 		}
 		row := img.row(y)
@@ -381,9 +342,6 @@ func encodeGenericRegionWithPool(ctx context.Context, img *Image, limit int, use
 			a, c, ct = encoder.encodeSlowReg(ltpCx, ltpState, ltpBit, a, c, ct)
 		}
 		ltp = predicted
-		if encoder.err != nil {
-			return nil, encoder.err
-		}
 		if ltp != 0 {
 			continue
 		}
@@ -635,9 +593,6 @@ func encodeGenericRegionWithPool(ctx context.Context, img *Image, limit int, use
 			}
 			context = (context<<1)&0xf7ee | bit |
 				getPixelFromRow(previous, x+4, img.width)<<4 | getPixelFromRow(older, x+3, img.width)<<11
-		}
-		if encoder.err != nil {
-			return nil, encoder.err
 		}
 	}
 	encoder.a = a

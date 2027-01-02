@@ -20,9 +20,6 @@ import (
 	"math"
 )
 
-// symbolSliceEntryBytes 定义符号指针切片估算单条目字节数
-const symbolSliceEntryBytes uint64 = 8
-
 // SDDProc 符号字典的解码参数
 type SDDProc struct {
 	implicitRefinement bool
@@ -41,7 +38,6 @@ type SDDProc struct {
 	SDAT               [8]int8
 	SDRAT              [4]int8
 	ctx                context.Context
-	budget             *decodeBudget
 }
 
 // NewSDDProc 创建符号字典解码器
@@ -50,57 +46,14 @@ func NewSDDProc() *SDDProc {
 	return &SDDProc{}
 }
 
-// checkSymbolSliceBudget 校验符号字典工作切片与可选IAID上下文表的整型范围和内存预算
-// 入参: budget 内存预算, totalSyms 总符号数, newSyms 新符号数, exSyms 导出符号数, refAgg 是否聚合细化, arith 是否算术编码
-// 返回: uint64 需预留的工作内存字节数, error 错误信息
-func checkSymbolSliceBudget(budget *decodeBudget, totalSyms, newSyms, exSyms uint64, refAgg, arith bool) (uint64, error) {
-	maxMem := uint64(math.MaxInt)
-	if budget != nil {
-		maxMem = min(maxMem, budget.limits.MaxMemoryBytes)
+// checkSymbolCounts 校验符号数量是否在uint32与平台切片索引范围内
+// 入参: totalSyms 总符号数, exSyms 导出符号数
+// 返回: error 错误信息
+func checkSymbolCounts(totalSyms, exSyms uint64) error {
+	if totalSyms > math.MaxUint32 || exSyms > totalSyms || totalSyms > uint64(math.MaxInt)/8 {
+		return errors.New("symbol count overflow")
 	}
-	if totalSyms > uint64(math.MaxInt)/symbolSliceEntryBytes || exSyms > uint64(math.MaxInt)/symbolSliceEntryBytes {
-		return 0, &LimitError{Resource: "memory", Limit: maxMem, Required: math.MaxUint64}
-	}
-	var workMem uint64
-	if arith || refAgg {
-		if totalSyms > 64 {
-			workMem += totalSyms * symbolSliceEntryBytes
-		}
-	} else {
-		need, err := checkProduct("memory", newSyms, symbolSliceEntryBytes+4, maxMem)
-		if err != nil {
-			return 0, err
-		}
-		workMem += need
-	}
-	if totalSyms > 256 {
-		if totalSyms > math.MaxUint64-workMem {
-			return 0, &LimitError{Resource: "memory", Limit: maxMem, Required: math.MaxUint64}
-		}
-		workMem += totalSyms
-	}
-	if exSyms > 0 {
-		exBytes := exSyms * symbolSliceEntryBytes
-		if exBytes > math.MaxUint64-workMem {
-			return 0, &LimitError{Resource: "memory", Limit: maxMem, Required: math.MaxUint64}
-		}
-		workMem += exBytes
-	}
-	if arith {
-		codeLen := ceilLog2(uint32(totalSyms))
-		iaidBytes := uint64(1) << codeLen
-		if iaidBytes > math.MaxUint64-workMem {
-			return 0, &LimitError{Resource: "memory", Limit: maxMem, Required: math.MaxUint64}
-		}
-		workMem += iaidBytes
-	}
-	if workMem > maxMem {
-		return 0, &LimitError{Resource: "memory", Limit: maxMem, Required: workMem}
-	}
-	if err := budget.checkAddMemory(workMem); err != nil {
-		return 0, err
-	}
-	return workMem, nil
+	return nil
 }
 
 // DecodeArith 使用算术编码解码符号字典
@@ -117,17 +70,9 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 		return nil, errors.New("input symbols count mismatch")
 	}
 	totalSyms64 := uint64(s.SDNUMINSYMS) + uint64(s.SDNUMNEWSYMS)
-	if totalSyms64 > math.MaxUint32 || uint64(s.SDNUMEXSYMS) > totalSyms64 {
-		return nil, errors.New("symbol count overflow")
-	}
-	workMem, err := checkSymbolSliceBudget(s.budget, totalSyms64, uint64(s.SDNUMNEWSYMS), uint64(s.SDNUMEXSYMS), s.SDREFAGG, true)
-	if err != nil {
+	if err := checkSymbolCounts(totalSyms64, uint64(s.SDNUMEXSYMS)); err != nil {
 		return nil, err
 	}
-	if err := s.budget.reserveMemory(workMem); err != nil {
-		return nil, err
-	}
-	defer s.budget.releaseMemory(workMem)
 	defer arithDecoder.syncStream()
 	intDec := acquireSDDArithIntDecoders()
 	defer releaseSDDArithIntDecoders(intDec)
@@ -157,7 +102,6 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 	grd := GRDProc{
 		GBTEMPLATE: s.SDTEMPLATE,
 		ctx:        s.ctx,
-		budget:     s.budget,
 	}
 	for i, v := range s.SDAT {
 		grd.GBAT[i] = int32(v)
@@ -166,7 +110,6 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 		GRTEMPLATE: s.SDRTEMPLATE,
 		GRAT:       s.SDRAT,
 		ctx:        s.ctx,
-		budget:     s.budget,
 	}
 	trd := TRDProc{
 		SBHUFF:      s.SDHUFF,
@@ -177,7 +120,6 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 		SBRTEMPLATE: s.SDRTEMPLATE,
 		SBRAT:       s.SDRAT,
 		ctx:         s.ctx,
-		budget:      s.budget,
 	}
 	ids := IntDecoderState{
 		IADT: &intDec.iadt, IAFS: &intDec.iafs, IADS: &intDec.iads, IAIT: &intDec.iait,
@@ -186,8 +128,6 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 	}
 	HCHEIGHT := uint32(0)
 	NSYMSDECODED := uint32(0)
-	var symMem uint64
-	defer func() { s.budget.releaseMemory(symMem) }()
 	for NSYMSDECODED < s.SDNUMNEWSYMS {
 		if err := checkContext(s.ctx); err != nil {
 			return nil, err
@@ -199,7 +139,7 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 			return nil, errors.New("failed to decode hcdh")
 		}
 		nextHeight := int64(HCHEIGHT) + int64(HCDH)
-		if nextHeight < 0 || nextHeight > JBig2MaxImageSize {
+		if nextHeight < 0 || nextHeight > math.MaxInt32 {
 			return nil, errors.New("image height too large")
 		}
 		HCHEIGHT = uint32(nextHeight)
@@ -218,7 +158,7 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 				return nil, errors.New("too many symbols decoded")
 			}
 			nextWidth := int64(SYMWIDTH) + int64(DW)
-			if nextWidth < 0 || nextWidth > JBig2MaxImageSize {
+			if nextWidth < 0 || nextWidth > math.MaxInt32 {
 				return nil, errors.New("image width too large")
 			}
 			SYMWIDTH = uint32(nextWidth)
@@ -229,9 +169,6 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 			}
 			BS = nil
 			if !s.SDREFAGG {
-				if _, err := s.budget.checkImage(int32(SYMWIDTH), int32(HCHEIGHT), false); err != nil {
-					return nil, err
-				}
 				dst := arena.alloc(int32(SYMWIDTH), int32(HCHEIGHT))
 				if dst == nil {
 					return nil, errors.New("decoding error")
@@ -248,9 +185,6 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 					return nil, errors.New("failed to decode refaggninst")
 				}
 				if REFAGGNINST > 1 {
-					if _, err := s.budget.checkImage(int32(SYMWIDTH), int32(HCHEIGHT), false); err != nil {
-						return nil, err
-					}
 					dst := arena.alloc(int32(SYMWIDTH), int32(HCHEIGHT))
 					if dst == nil {
 						return nil, errors.New("failed to create text region image")
@@ -287,9 +221,6 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 					if !ok {
 						return nil, errors.New("failed to decode refinement y")
 					}
-					if _, err := s.budget.checkImage(int32(SYMWIDTH), int32(HCHEIGHT), false); err != nil {
-						return nil, err
-					}
 					dst := arena.alloc(int32(SYMWIDTH), int32(HCHEIGHT))
 					if dst == nil {
 						return nil, errors.New("failed to create image")
@@ -308,13 +239,6 @@ func (s *SDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts, grContexts
 						return nil, err
 					}
 				}
-			}
-			if BS != nil {
-				addBytes := uint64(len(BS.data))
-				if err := s.budget.reserveMemory(addBytes); err != nil {
-					return nil, err
-				}
-				symMem += addBytes
 			}
 			allSyms = append(allSyms, BS)
 			NSYMSDECODED++
@@ -412,17 +336,9 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 		return nil, errors.New("input symbols count mismatch")
 	}
 	totalSyms64 := uint64(s.SDNUMINSYMS) + uint64(s.SDNUMNEWSYMS)
-	if totalSyms64 > math.MaxUint32 || uint64(s.SDNUMEXSYMS) > totalSyms64 {
-		return nil, errors.New("symbol count overflow")
-	}
-	workMem, err := checkSymbolSliceBudget(s.budget, totalSyms64, uint64(s.SDNUMNEWSYMS), uint64(s.SDNUMEXSYMS), s.SDREFAGG, false)
-	if err != nil {
+	if err := checkSymbolCounts(totalSyms64, uint64(s.SDNUMEXSYMS)); err != nil {
 		return nil, err
 	}
-	if err := s.budget.reserveMemory(workMem); err != nil {
-		return nil, err
-	}
-	defer s.budget.releaseMemory(workMem)
 	totalSyms := uint32(totalSyms64)
 	huffmanDecoder := HuffmanDecoder{stream: stream}
 	var subStream BitStream
@@ -439,9 +355,8 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 	var trd TRDProc
 	var grrd GRRDProc
 	grd := GRDProc{
-		MMR:    true,
-		ctx:    s.ctx,
-		budget: s.budget,
+		MMR: true,
+		ctx: s.ctx,
 	}
 	if s.SDREFAGG {
 		allSyms = make([]*Image, s.SDNUMINSYMS, totalSyms)
@@ -469,13 +384,11 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 			SBRAT:           s.SDRAT,
 			fixedSymCodeLen: uint8(SBSYMCODELEN),
 			ctx:             s.ctx,
-			budget:          s.budget,
 		}
 		grrd = GRRDProc{
 			GRTEMPLATE: s.SDRTEMPLATE,
 			GRAT:       s.SDRAT,
 			ctx:        s.ctx,
-			budget:     s.budget,
 		}
 	} else {
 		SDNEWSYMS = make([]*Image, s.SDNUMNEWSYMS)
@@ -483,8 +396,6 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 	}
 	HCHEIGHT := uint32(0)
 	NSYMSDECODED := uint32(0)
-	var symMem uint64
-	defer func() { s.budget.releaseMemory(symMem) }()
 	var pooledBHC *Image
 	defer func() { releasePooledImage(pooledBHC) }()
 	for NSYMSDECODED < s.SDNUMNEWSYMS {
@@ -496,7 +407,7 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 			return nil, errors.New("failed to decode hcdh")
 		}
 		nextHeight := int64(HCHEIGHT) + int64(HCDH)
-		if nextHeight < 0 || nextHeight > JBig2MaxImageSize {
+		if nextHeight < 0 || nextHeight > math.MaxInt32 {
 			return nil, errors.New("image height too large")
 		}
 		HCHEIGHT = uint32(nextHeight)
@@ -521,12 +432,12 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 				return nil, errors.New("too many symbols decoded")
 			}
 			nextWidth := int64(SYMWIDTH) + int64(DW)
-			if nextWidth < 0 || nextWidth > JBig2MaxImageSize {
+			if nextWidth < 0 || nextWidth > math.MaxInt32 {
 				return nil, errors.New("image width too large")
 			}
 			SYMWIDTH = uint32(nextWidth)
 			if !s.SDREFAGG {
-				if TOTWIDTH > 2147483647-SYMWIDTH {
+				if TOTWIDTH > math.MaxInt32-SYMWIDTH {
 					return nil, errors.New("total width too large")
 				}
 				TOTWIDTH += SYMWIDTH
@@ -545,9 +456,6 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 					return nil, errors.New("failed to decode refaggninst")
 				}
 				if REFAGGNINST > 1 {
-					if _, err := s.budget.checkImage(int32(SYMWIDTH), int32(HCHEIGHT), false); err != nil {
-						return nil, err
-					}
 					dst := arena.alloc(int32(SYMWIDTH), int32(HCHEIGHT))
 					if dst == nil {
 						return nil, errors.New("failed to create text region image")
@@ -586,9 +494,6 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 					if nVal < 0 || uint64(nVal) > uint64(stream.GetByteLeft()) {
 						return nil, errors.New("invalid refinement size")
 					}
-					if _, err := s.budget.checkImage(int32(SYMWIDTH), int32(HCHEIGHT), false); err != nil {
-						return nil, err
-					}
 					dst := arena.alloc(int32(SYMWIDTH), int32(HCHEIGHT))
 					if dst == nil {
 						return nil, errors.New("failed to create image")
@@ -606,13 +511,6 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 					}
 					stream.AddOffset(uint32(nVal))
 				}
-				if BS != nil {
-					addBytes := uint64(len(BS.data))
-					if err := s.budget.reserveMemory(addBytes); err != nil {
-						return nil, err
-					}
-					symMem += addBytes
-				}
 				allSyms = append(allSyms, BS)
 			}
 			if !s.SDREFAGG {
@@ -628,9 +526,6 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 			stream.AlignByte()
 			var BHC *Image
 			if BMSIZE == 0 {
-				if _, err := s.budget.checkImage(int32(TOTWIDTH), int32(HCHEIGHT), false); err != nil {
-					return nil, err
-				}
 				stride := (uint64(TOTWIDTH) + 7) / 8
 				dataSize := stride * uint64(HCHEIGHT)
 				if uint64(stream.GetByteLeft()) < dataSize {
@@ -654,9 +549,6 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 				subStream.reset(mmrData, 0, false)
 				var mmrFailed bool
 				var mmrErr error
-				if _, err := s.budget.checkImage(int32(TOTWIDTH), int32(HCHEIGHT), false); err != nil {
-					return nil, err
-				}
 				nextBHC := reusePooledImage(pooledBHC, int32(TOTWIDTH), int32(HCHEIGHT))
 				if nextBHC == nil {
 					mmrFailed = true
@@ -669,7 +561,7 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 					mmrErr = grd.err
 				}
 				if mmrFailed || BHC == nil {
-					if mmrErr != nil && (errors.Is(mmrErr, ErrLimitExceeded) || checkContext(s.ctx) != nil) {
+					if mmrErr != nil && checkContext(s.ctx) != nil {
 						return nil, mmrErr
 					}
 					if BMSIZE != 1 {
@@ -679,25 +571,16 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 					for i := HCFIRSTSYM; i < NSYMSDECODED; i++ {
 						w := int32(SDNEWSYMWIDTHS[i])
 						h := int32(HCHEIGHT)
-						if _, err := s.budget.checkImage(w, h, false); err != nil {
-							return nil, err
-						}
 						sub := arena.alloc(w, h)
 						if sub == nil {
 							return nil, errors.New("failed to create image")
 						}
 						mmrDec := NewMMRDecompressor(int(SDNEWSYMWIDTHS[i]), int(HCHEIGHT), stream)
 						mmrDec.ctx = s.ctx
-						mmrDec.budget = s.budget
 						if err := mmrDec.uncompressInto(sub, false); err != nil {
 							return nil, err
 						}
 						SDNEWSYMS[i] = sub
-						addBytes := uint64(len(sub.data))
-						if err := s.budget.reserveMemory(addBytes); err != nil {
-							return nil, err
-						}
-						symMem += addBytes
 					}
 					individualMMR = true
 					continue
@@ -723,13 +606,6 @@ func (s *SDDProc) DecodeHuffman(stream *BitStream, gbContexts, grContexts []Arit
 						}
 					}
 					SDNEWSYMS[idx] = sub
-					if sub != nil {
-						addBytes := uint64(len(sub.data))
-						if err := s.budget.reserveMemory(addBytes); err != nil {
-							return nil, err
-						}
-						symMem += addBytes
-					}
 					nTmp += SDNEWSYMWIDTHS[idx]
 				}
 			}

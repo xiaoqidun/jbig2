@@ -23,13 +23,13 @@ import (
 // 入参: stream 位流, image 目标图像
 // 返回: error 错误信息
 func DecodeG4(stream *BitStream, image *Image) error {
-	return decodeG4Context(nil, nil, stream, image, true)
+	return decodeG4Context(nil, stream, image, true)
 }
 
-// decodeG4Context 在上下文与内存预算约束内将CCITT Group4数据解码到目标位图
-// 入参: ctx 上下文, budget 内存预算, stream 位流, image 目标图像, needClear 是否先清空目标位图
+// decodeG4Context 在上下文约束内将CCITT Group4数据解码到目标位图
+// 入参: ctx 上下文, stream 位流, image 目标图像, needClear 是否先清空目标位图
 // 返回: error 错误信息
-func decodeG4Context(ctx context.Context, budget *decodeBudget, stream *BitStream, image *Image, needClear bool) error {
+func decodeG4Context(ctx context.Context, stream *BitStream, image *Image, needClear bool) error {
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
@@ -42,6 +42,5 @@ func decodeG4Context(ctx context.Context, budget *decodeBudget, stream *BitStrea
 	}
 	dec := NewMMRDecompressor(int(image.Width()), int(image.Height()), stream)
 	dec.ctx = ctx
-	dec.budget = budget
 	return dec.uncompressInto(image, needClear)
 }

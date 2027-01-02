@@ -19,16 +19,11 @@ import (
 	"encoding/binary"
 	"fmt"
 	"image"
+	"math"
 	"reflect"
 )
 
-// 编码时每页的默认像素数和输出字节数上限
-const (
-	defaultEncodeMaxPixels    = 64 << 20
-	defaultEncodeMaxPageBytes = 128 << 20
-)
-
-// normalizeEncodeOptions 复制编码选项并应用默认限制
+// normalizeEncodeOptions 复制编码选项
 // 入参: opts 编码参数
 // 返回: Options 生效参数
 func normalizeEncodeOptions(opts *Options) Options {
@@ -36,42 +31,13 @@ func normalizeEncodeOptions(opts *Options) Options {
 	if opts != nil {
 		result = *opts
 	}
-	if result.MaxPixels == 0 {
-		result.MaxPixels = defaultEncodeMaxPixels
-	}
-	if result.MaxPageBytes == 0 {
-		result.MaxPageBytes = defaultEncodeMaxPageBytes
-	}
-	result.MaxPageBytes = min(result.MaxPageBytes, uint64(^uint32(0))-1, uint64(^uint(0)>>1))
 	return result
 }
 
-// encodeImageBounds 检查输入图像及像素上限
-// 入参: src 图像, maxPixels 像素上限
-// 返回: image.Rectangle 图像边界, error 错误信息
-func encodeImageBounds(src image.Image, maxPixels uint64) (image.Rectangle, error) {
-	if src == nil {
-		return image.Rectangle{}, ErrInvalidImage
-	}
-	value := reflect.ValueOf(src)
-	if value.Kind() == reflect.Pointer && value.IsNil() {
-		return image.Rectangle{}, ErrInvalidImage
-	}
-	bounds := src.Bounds()
-	w, h := bounds.Dx(), bounds.Dy()
-	if bounds.Empty() || w <= 0 || h <= 0 {
-		return image.Rectangle{}, ErrInvalidImage
-	}
-	if w > JBig2MaxImageSize || h > JBig2MaxImageSize || uint64(w)*uint64(h) > maxPixels {
-		return image.Rectangle{}, ErrLimitExceeded
-	}
-	return bounds, nil
-}
-
-// binarizeImageBounds 检查二值化输入图像尺寸与平台切片可寻址范围
+// encodeImageBounds 检查输入图像尺寸与平台切片可寻址范围
 // 入参: src 图像
 // 返回: image.Rectangle 图像边界, error 错误信息
-func binarizeImageBounds(src image.Image) (image.Rectangle, error) {
+func encodeImageBounds(src image.Image) (image.Rectangle, error) {
 	if src == nil {
 		return image.Rectangle{}, ErrInvalidImage
 	}
@@ -84,24 +50,24 @@ func binarizeImageBounds(src image.Image) (image.Rectangle, error) {
 	if bounds.Empty() || w <= 0 || h <= 0 {
 		return image.Rectangle{}, ErrInvalidImage
 	}
-	if w > JBig2MaxImageSize || h > JBig2MaxImageSize {
-		return image.Rectangle{}, ErrLimitExceeded
+	if w > math.MaxInt32 || h > math.MaxInt32 {
+		return image.Rectangle{}, ErrInvalidImage
 	}
 	if _, _, ok := imageDataSize(int32(w), int32(h)); !ok {
-		return image.Rectangle{}, ErrLimitExceeded
+		return image.Rectangle{}, ErrInvalidImage
 	}
 	return bounds, nil
 }
 
 // packEncodeImage 获取只读二值位图
 // 打包图像借用原数据，其他图像验证全部像素后转换，不修改输入
-// 入参: ctx 取消上下文, src 图像, maxPixels 像素上限
+// 入参: ctx 取消上下文, src 图像
 // 返回: *Image 位图, bool 是否为内部池化分配, error 错误信息
-func packEncodeImage(ctx context.Context, src image.Image, maxPixels uint64) (*Image, bool, error) {
+func packEncodeImage(ctx context.Context, src image.Image) (*Image, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	bounds, err := encodeImageBounds(src, maxPixels)
+	bounds, err := encodeImageBounds(src)
 	if err != nil {
 		return nil, false, err
 	}
@@ -467,7 +433,7 @@ func packPalettedPixels(ctx context.Context, dst *Image, src *image.Paletted) (*
 // 入参: src 图像, threshold 灰度阈值
 // 返回: *Image 黑白位图, error 错误信息
 func Binarize(src image.Image, threshold uint8) (*Image, error) {
-	bounds, err := binarizeImageBounds(src)
+	bounds, err := encodeImageBounds(src)
 	if err != nil {
 		return nil, err
 	}

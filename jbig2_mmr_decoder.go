@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"math"
 	"math/bits"
 	"sync"
 )
@@ -76,7 +77,6 @@ type MMRDecompressor struct {
 	height  int
 	stream  *BitStream
 	ctx     context.Context
-	budget  *decodeBudget
 	data    []byte
 	bytePos uint32
 	bitBuf  uint64
@@ -265,21 +265,20 @@ func (m *MMRDecompressor) initBitCache() {
 	m.refill()
 }
 
-// refill 向64位本地位缓存批量重装载字节
+// refill 向64位本地位缓存顺向增量装载字节
 func (m *MMRDecompressor) refill() {
-	absBit := uint64(m.bytePos)*8 - uint64(m.bitCnt)
-	nextByte := uint32(absBit >> 3)
-	if uint64(nextByte)+8 <= uint64(len(m.data)) {
-		subBit := uint8(absBit & 7)
-		m.bitBuf = binary.BigEndian.Uint64(m.data[nextByte:]) << subBit
-		m.bitCnt = 64 - subBit
-		m.bytePos = nextByte + 8
-		return
+	dataLen := uint64(len(m.data))
+	for m.bitCnt <= 32 && uint64(m.bytePos)+4 <= dataLen {
+		m.bitBuf |= uint64(binary.BigEndian.Uint32(m.data[m.bytePos:])) << (32 - m.bitCnt)
+		m.bytePos += 4
+		m.bitCnt += 32
 	}
-	for m.bitCnt <= 56 && m.bytePos < uint32(len(m.data)) {
-		m.bitBuf |= uint64(m.data[m.bytePos]) << (56 - m.bitCnt)
-		m.bytePos++
-		m.bitCnt += 8
+	if m.bitCnt <= 56 && uint64(m.bytePos)+4 > dataLen {
+		for m.bitCnt <= 56 && uint64(m.bytePos) < dataLen {
+			m.bitBuf |= uint64(m.data[m.bytePos]) << (56 - m.bitCnt)
+			m.bytePos++
+			m.bitCnt += 8
+		}
 	}
 }
 
@@ -327,9 +326,6 @@ func (m *MMRDecompressor) Uncompress() (*Image, error) {
 	if m.width <= 0 || m.height <= 0 {
 		return nil, errors.New("failed to create image")
 	}
-	if _, err := m.budget.checkImage(int32(m.width), int32(m.height), false); err != nil {
-		return nil, err
-	}
 	img := NewImage(int32(m.width), int32(m.height))
 	if img == nil {
 		return nil, errors.New("failed to create image")
@@ -360,7 +356,7 @@ func (m *MMRDecompressor) uncompressInto(img *Image, needClear bool) error {
 	if err := checkContext(m.ctx); err != nil {
 		return err
 	}
-	if m.width <= 0 || m.height <= 0 || uint64(m.width) > JBig2MaxImageSize-5 || uint64(m.height) > JBig2MaxImageSize {
+	if m.width <= 0 || m.height <= 0 || uint64(m.width) > math.MaxInt32-5 || uint64(m.height) > math.MaxInt32 {
 		return errors.New("invalid mmr dimensions")
 	}
 	stride := int64(m.width) + 5
@@ -368,9 +364,6 @@ func (m *MMRDecompressor) uncompressInto(img *Image, needClear bool) error {
 	maxInt := int64(^uint(0) >> 1)
 	if count > maxInt/4 {
 		return errors.New("mmr buffer too large")
-	}
-	if err := m.budget.checkAddMemory(uint64(count) * 4); err != nil {
-		return err
 	}
 	if needClear {
 		clear(img.Data())
@@ -389,6 +382,7 @@ func (m *MMRDecompressor) uncompressInto(img *Image, needClear bool) error {
 	refOffsets := offsets[int(stride):]
 	refOffsets[0] = int32(m.width)
 	refRunLength := 1
+	refStrict := true
 	for y := 0; y < m.height; y++ {
 		if y&63 == 0 {
 			if err := checkContext(m.ctx); err != nil {
@@ -396,16 +390,23 @@ func (m *MMRDecompressor) uncompressInto(img *Image, needClear bool) error {
 				return err
 			}
 		}
-		count, err := m.uncompress2D(refOffsets, refRunLength, currOffsets)
+		count, sameAsRef, nextStrict, err := m.uncompress2D(refOffsets, refRunLength, refStrict, currOffsets)
 		if err != nil {
 			m.syncBitStream()
 			return err
 		}
-		if count > 0 {
+		if sameAsRef {
+			if refRunLength > 1 && y > 0 {
+				img.CopyLine(int32(y), int32(y-1))
+			}
+			continue
+		}
+		if count > 1 {
 			m.fillBitmap(img, y, currOffsets, count)
 		}
 		refOffsets, currOffsets = currOffsets, refOffsets
 		refRunLength = count
+		refStrict = nextStrict
 	}
 	m.detectAndSkipEOL()
 	m.syncBitStream()
@@ -416,9 +417,9 @@ func (m *MMRDecompressor) uncompressInto(img *Image, needClear bool) error {
 }
 
 // uncompress2D 根据参考行使用64位寄存器位缓存解码当前行的像素转换位置
-// 入参: refOffsets 参考行像素转换位置, refRunLength 参考行转换位置数量, currOffsets 当前行像素转换位置
-// 返回: int 当前行转换位置数量, error 错误信息
-func (m *MMRDecompressor) uncompress2D(refOffsets []int32, refRunLength int, currOffsets []int32) (int, error) {
+// 入参: refOffsets 参考行像素转换位置, refRunLength 参考行转换位置数量, refStrict 参考行是否严格递增, currOffsets 当前行像素转换位置
+// 返回: int 当前行转换位置数量, bool 是否与参考行完全相同, bool 当前行是否严格递增, error 错误信息
+func (m *MMRDecompressor) uncompress2D(refOffsets []int32, refRunLength int, refStrict bool, currOffsets []int32) (int, bool, bool, error) {
 	width := int32(m.width)
 	data := m.data
 	dataLen := uint64(len(data))
@@ -429,19 +430,73 @@ func (m *MMRDecompressor) uncompress2D(refOffsets []int32, refRunLength int, cur
 	currIdx := 0
 	var bitPos int32
 	whiteRun := true
+	strict := true
+	if refStrict {
+		v0Count := 0
+		for v0Count < refRunLength {
+			if bitCnt <= 32 {
+				if uint64(bytePos)+4 <= dataLen {
+					bitBuf |= uint64(binary.BigEndian.Uint32(data[bytePos:])) << (32 - bitCnt)
+					bytePos += 4
+					bitCnt += 32
+				} else {
+					for bitCnt <= 56 && uint64(bytePos) < dataLen {
+						bitBuf |= uint64(data[bytePos]) << (56 - bitCnt)
+						bytePos++
+						bitCnt += 8
+					}
+				}
+			}
+			if bitCnt == 0 {
+				if v0Count == 0 {
+					m.bitBuf, m.bitCnt, m.bytePos = bitBuf, bitCnt, bytePos
+					return 0, false, false, errInsufficientMMR
+				}
+				break
+			}
+			ones := bits.LeadingZeros64(^bitBuf)
+			if ones == 0 {
+				break
+			}
+			rem := refRunLength - v0Count
+			if ones >= rem {
+				if rem == 64 {
+					bitBuf = 0
+					bitCnt = 0
+				} else {
+					bitBuf <<= uint(rem)
+					bitCnt -= uint8(rem)
+				}
+				m.bitBuf, m.bitCnt, m.bytePos = bitBuf, bitCnt, bytePos
+				return refRunLength, true, true, nil
+			}
+			if ones == 64 {
+				bitBuf = 0
+				bitCnt = 0
+			} else {
+				bitBuf <<= uint(ones)
+				bitCnt -= uint8(ones)
+			}
+			v0Count += ones
+		}
+		if v0Count > 0 {
+			copy(currOffsets[:v0Count], refOffsets[:v0Count])
+			currIdx = v0Count
+			refIdx = v0Count
+			bitPos = refOffsets[v0Count-1]
+			whiteRun = (v0Count & 1) == 0
+		}
+	}
 	refOffsets[refRunLength] = width
 	refOffsets[refRunLength+1] = width
 	refOffsets[refRunLength+2] = width + 1
 	refOffsets[refRunLength+3] = width + 1
 	for bitPos < width {
-		if bitCnt < firstLevelTableSize+secondLevelTableSize {
-			absBit := uint64(bytePos)*8 - uint64(bitCnt)
-			nextByte := uint32(absBit >> 3)
-			if uint64(nextByte)+8 <= dataLen {
-				subBit := uint8(absBit & 7)
-				bitBuf = binary.BigEndian.Uint64(data[nextByte:]) << subBit
-				bitCnt = 64 - subBit
-				bytePos = nextByte + 8
+		if bitCnt <= 32 {
+			if uint64(bytePos)+4 <= dataLen {
+				bitBuf |= uint64(binary.BigEndian.Uint32(data[bytePos:])) << (32 - bitCnt)
+				bytePos += 4
+				bitCnt += 32
 			} else {
 				for bitCnt <= 56 && uint64(bytePos) < dataLen {
 					bitBuf |= uint64(data[bytePos]) << (56 - bitCnt)
@@ -452,14 +507,38 @@ func (m *MMRDecompressor) uncompress2D(refOffsets []int32, refRunLength int, cur
 		}
 		if bitCnt == 0 {
 			m.bitBuf, m.bitCnt, m.bytePos = bitBuf, bitCnt, bytePos
-			return 0, errInsufficientMMR
+			return 0, false, false, errInsufficientMMR
 		}
 		if int64(bitBuf) < 0 {
+			if refStrict && refIdx < refRunLength && (currIdx == 0 || refOffsets[refIdx] > currOffsets[currIdx-1]) {
+				maxN := min(refRunLength-refIdx, m.width+1-currIdx)
+				if maxN > 1 {
+					ones := bits.LeadingZeros64(^bitBuf)
+					if ones > 1 {
+						n := min(ones, maxN)
+						if n == 64 {
+							bitBuf = 0
+							bitCnt = 0
+						} else {
+							bitBuf <<= uint(n)
+							bitCnt -= uint8(n)
+						}
+						copy(currOffsets[currIdx:currIdx+n], refOffsets[refIdx:refIdx+n])
+						currIdx += n
+						refIdx += n
+						bitPos = currOffsets[currIdx-1]
+						if n&1 != 0 {
+							whiteRun = !whiteRun
+						}
+						continue
+					}
+				}
+			}
 			bitBuf <<= 1
 			bitCnt--
 			if refIdx >= len(refOffsets) {
 				m.bitBuf, m.bitCnt, m.bytePos = bitBuf, bitCnt, bytePos
-				return 0, errors.New("mmr offset out of bounds")
+				return 0, false, false, errors.New("mmr offset out of bounds")
 			}
 			bitPos = refOffsets[refIdx]
 		} else {
@@ -470,12 +549,12 @@ func (m *MMRDecompressor) uncompress2D(refOffsets []int32, refRunLength int, cur
 			}
 			if entry == 0 {
 				m.bitBuf, m.bitCnt, m.bytePos = bitBuf, bitCnt, bytePos
-				return 0, errors.New("invalid mmr mode")
+				return 0, false, false, errors.New("invalid mmr mode")
 			}
 			bitLen := uint8((entry >> mmrLenShift) & mmrLenMask)
 			if bitLen > bitCnt {
 				m.bitBuf, m.bitCnt, m.bytePos = bitBuf, bitCnt, bytePos
-				return 0, errInsufficientMMR
+				return 0, false, false, errInsufficientMMR
 			}
 			bitBuf <<= bitLen
 			bitCnt -= bitLen
@@ -485,12 +564,12 @@ func (m *MMRDecompressor) uncompress2D(refOffsets []int32, refRunLength int, cur
 				refIdx++
 				if refIdx >= len(refOffsets) {
 					m.bitBuf, m.bitCnt, m.bytePos = bitBuf, bitCnt, bytePos
-					return 0, errors.New("mmr pass out of bounds")
+					return 0, false, false, errors.New("mmr pass out of bounds")
 				}
 				bitPos = refOffsets[refIdx]
 				if bitPos > width {
 					m.bitBuf, m.bitCnt, m.bytePos = bitBuf, bitCnt, bytePos
-					return 0, errors.New("mmr pass out of bounds")
+					return 0, false, false, errors.New("mmr pass out of bounds")
 				}
 				refIdx++
 				continue
@@ -503,14 +582,11 @@ func (m *MMRDecompressor) uncompress2D(refOffsets []int32, refRunLength int, cur
 					}
 					var run int32
 					for {
-						if bitCnt < firstLevelTableSize+secondLevelTableSize {
-							absBit := uint64(bytePos)*8 - uint64(bitCnt)
-							nextByte := uint32(absBit >> 3)
-							if uint64(nextByte)+8 <= dataLen {
-								subBit := uint8(absBit & 7)
-								bitBuf = binary.BigEndian.Uint64(data[nextByte:]) << subBit
-								bitCnt = 64 - subBit
-								bytePos = nextByte + 8
+						if bitCnt <= 32 {
+							if uint64(bytePos)+4 <= dataLen {
+								bitBuf |= uint64(binary.BigEndian.Uint32(data[bytePos:])) << (32 - bitCnt)
+								bytePos += 4
+								bitCnt += 32
 							} else {
 								for bitCnt <= 56 && uint64(bytePos) < dataLen {
 									bitBuf |= uint64(data[bytePos]) << (56 - bitCnt)
@@ -521,7 +597,7 @@ func (m *MMRDecompressor) uncompress2D(refOffsets []int32, refRunLength int, cur
 						}
 						if bitCnt == 0 {
 							m.bitBuf, m.bitCnt, m.bytePos = bitBuf, bitCnt, bytePos
-							return 0, errInsufficientMMR
+							return 0, false, false, errInsufficientMMR
 						}
 						cEntry := table.l1[bitBuf>>(64-firstLevelTableSize)]
 						if cEntry&mmrSubTableFlag != 0 {
@@ -530,19 +606,19 @@ func (m *MMRDecompressor) uncompress2D(refOffsets []int32, refRunLength int, cur
 						}
 						if cEntry == 0 {
 							m.bitBuf, m.bitCnt, m.bytePos = bitBuf, bitCnt, bytePos
-							return 0, errors.New("invalid code in horiz run")
+							return 0, false, false, errors.New("invalid code in horiz run")
 						}
 						cLen := uint8((cEntry >> mmrLenShift) & mmrLenMask)
 						if cLen > bitCnt {
 							m.bitBuf, m.bitCnt, m.bytePos = bitBuf, bitCnt, bytePos
-							return 0, errInsufficientMMR
+							return 0, false, false, errInsufficientMMR
 						}
 						bitBuf <<= cLen
 						bitCnt -= cLen
 						cRun := int32(int16(cEntry))
 						if cRun < 0 || cRun > width-bitPos-run {
 							m.bitBuf, m.bitCnt, m.bytePos = bitBuf, bitCnt, bytePos
-							return 0, errors.New("mmr error in horiz run")
+							return 0, false, false, errors.New("mmr error in horiz run")
 						}
 						run += cRun
 						if cRun < 64 {
@@ -555,14 +631,17 @@ func (m *MMRDecompressor) uncompress2D(refOffsets []int32, refRunLength int, cur
 					}
 					if currIdx >= m.width+1 {
 						m.bitBuf, m.bitCnt, m.bytePos = bitBuf, bitCnt, bytePos
-						return 0, errors.New("mmr run exceeds width")
+						return 0, false, false, errors.New("mmr run exceeds width")
+					}
+					if currIdx > 0 && bitPos <= currOffsets[currIdx-1] {
+						strict = false
 					}
 					currOffsets[currIdx] = bitPos
 					currIdx++
 				}
 				if bitPos <= start {
 					m.bitBuf, m.bitCnt, m.bytePos = bitBuf, bitCnt, bytePos
-					return 0, errors.New("mmr run does not advance")
+					return 0, false, false, errors.New("mmr run does not advance")
 				}
 				for bitPos < width && refIdx+2 < len(refOffsets) && refOffsets[refIdx] <= bitPos {
 					refIdx += 2
@@ -571,7 +650,7 @@ func (m *MMRDecompressor) uncompress2D(refOffsets []int32, refRunLength int, cur
 			case mmrV0, mmrVR1, mmrVR2, mmrVR3, mmrVL1, mmrVL2, mmrVL3:
 				if refIdx >= len(refOffsets) {
 					m.bitBuf, m.bitCnt, m.bytePos = bitBuf, bitCnt, bytePos
-					return 0, errors.New("mmr offset out of bounds")
+					return 0, false, false, errors.New("mmr offset out of bounds")
 				}
 				bitPos = refOffsets[refIdx]
 				switch runVal {
@@ -590,13 +669,13 @@ func (m *MMRDecompressor) uncompress2D(refOffsets []int32, refRunLength int, cur
 				}
 			default:
 				m.bitBuf, m.bitCnt, m.bytePos = bitBuf, bitCnt, bytePos
-				return 0, errors.New("unsupported mmr mode")
+				return 0, false, false, errors.New("unsupported mmr mode")
 			}
 		}
 		if bitPos < 0 || bitPos > width || currIdx >= m.width+1 ||
 			(currIdx > 0 && bitPos <= currOffsets[currIdx-1]) {
 			m.bitBuf, m.bitCnt, m.bytePos = bitBuf, bitCnt, bytePos
-			return 0, errors.New("mmr offset out of bounds")
+			return 0, false, false, errors.New("mmr offset out of bounds")
 		}
 		currOffsets[currIdx] = bitPos
 		currIdx++
@@ -613,13 +692,13 @@ func (m *MMRDecompressor) uncompress2D(refOffsets []int32, refRunLength int, cur
 	if currIdx == 0 || currOffsets[currIdx-1] != width {
 		if currIdx >= m.width+1 {
 			m.bitBuf, m.bitCnt, m.bytePos = bitBuf, bitCnt, bytePos
-			return 0, errors.New("mmr run exceeds width")
+			return 0, false, false, errors.New("mmr run exceeds width")
 		}
 		currOffsets[currIdx] = width
 		currIdx++
 	}
 	m.bitBuf, m.bitCnt, m.bytePos = bitBuf, bitCnt, bytePos
-	return currIdx, nil
+	return currIdx, false, strict, nil
 }
 
 // fillBitmap 根据像素转换位置填充当前行的黑色游程

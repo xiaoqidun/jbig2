@@ -873,21 +873,118 @@ func (i *Image) composeAlignedTo(dst *Image, xByte, y int32, op ComposeOp) {
 	composeMaskedColumn(dst.data[yInt*dstStride+xByteInt+fullBytes:], i.data[fullBytes:], dstStride, srcStride, int(i.height), tailMask, op)
 }
 
-// composeNarrowTo 使用单次uint64移位合成宽度不超过56像素的非对齐位图
+// composeNarrowTo 按字形宽度与组合操作分派单字节、16位、32位及64位快路径合成宽度不超过56像素的非对齐位图
 // 入参: dst 目标图像, xByte 目标字节横偏移, y 目标纵坐标, shift 位右移量, op 组合操作
 func (i *Image) composeNarrowTo(dst *Image, xByte, y int32, shift uint, op ComposeOp) {
-	if cap(i.data) < len(i.data)+imageTailPadding || cap(dst.data) < len(dst.data)+imageTailPadding {
+	srcStride := int(i.stride)
+	dstStride := int(dst.stride)
+	srcOff := 0
+	dstOff := int(y)*dstStride + int(xByte)
+	lastRow := int(i.height) - 1
+	if op == ComposeOr {
+		if i.width <= 8 {
+			srcMask := byte(0xff << uint(8-i.width))
+			srcEnd := lastRow*srcStride + 1
+			if uint(i.width)+shift <= 8 {
+				dstEnd := (int(y)+lastRow)*dstStride + int(xByte) + 1
+				srcBuf := i.data[:srcEnd]
+				dstBuf := dst.data[:dstEnd]
+				_ = srcBuf[srcEnd-1]
+				_ = dstBuf[dstEnd-1]
+				if shift == 0 {
+					for range i.height {
+						dstBuf[dstOff] |= srcBuf[srcOff] & srcMask
+						srcOff += srcStride
+						dstOff += dstStride
+					}
+				} else {
+					for range i.height {
+						dstBuf[dstOff] |= (srcBuf[srcOff] & srcMask) >> shift
+						srcOff += srcStride
+						dstOff += dstStride
+					}
+				}
+				return
+			}
+			dstEnd := (int(y)+lastRow)*dstStride + int(xByte) + 2
+			srcBuf := i.data[:srcEnd]
+			dstBuf := dst.data[:dstEnd]
+			_ = srcBuf[srcEnd-1]
+			_ = dstBuf[dstEnd-1]
+			invShift := 8 - shift
+			for range i.height {
+				raw := srcBuf[srcOff] & srcMask
+				dstBuf[dstOff] |= raw >> shift
+				dstBuf[dstOff+1] |= raw << invShift
+				srcOff += srcStride
+				dstOff += dstStride
+			}
+			return
+		}
+		if uint(i.width)+shift <= 16 {
+			srcMask := ^uint16(0) << uint(16-i.width)
+			srcEnd := lastRow*srcStride + 2
+			dstEnd := (int(y)+lastRow)*dstStride + int(xByte) + 2
+			srcBuf := i.data[:srcEnd]
+			dstBuf := dst.data[:dstEnd]
+			_ = srcBuf[srcEnd-1]
+			_ = dstBuf[dstEnd-1]
+			for range i.height {
+				shifted := (binary.BigEndian.Uint16(srcBuf[srcOff:]) & srcMask) >> shift
+				d := dstBuf[dstOff : dstOff+2]
+				binary.BigEndian.PutUint16(d, binary.BigEndian.Uint16(d)|shifted)
+				srcOff += srcStride
+				dstOff += dstStride
+			}
+			return
+		}
+		if uint(i.width)+shift <= 32 {
+			dstEnd := (int(y)+lastRow)*dstStride + int(xByte) + 4
+			if i.width <= 16 {
+				if dstEnd <= cap(dst.data) {
+					srcMask := ^uint32(0) << uint(32-i.width)
+					srcEnd := lastRow*srcStride + 2
+					srcBuf := i.data[:srcEnd]
+					dstBuf := dst.data[:dstEnd]
+					_ = srcBuf[srcEnd-1]
+					_ = dstBuf[dstEnd-1]
+					for range i.height {
+						shifted := ((uint32(binary.BigEndian.Uint16(srcBuf[srcOff:])) << 16) & srcMask) >> shift
+						d := dstBuf[dstOff : dstOff+4]
+						binary.BigEndian.PutUint32(d, binary.BigEndian.Uint32(d)|shifted)
+						srcOff += srcStride
+						dstOff += dstStride
+					}
+					return
+				}
+			} else {
+				srcEnd := lastRow*srcStride + 4
+				if srcEnd <= cap(i.data) && dstEnd <= cap(dst.data) {
+					srcMask := ^uint32(0) << uint(32-i.width)
+					srcBuf := i.data[:srcEnd]
+					dstBuf := dst.data[:dstEnd]
+					_ = srcBuf[srcEnd-1]
+					_ = dstBuf[dstEnd-1]
+					for range i.height {
+						shifted := (binary.BigEndian.Uint32(srcBuf[srcOff:]) & srcMask) >> shift
+						d := dstBuf[dstOff : dstOff+4]
+						binary.BigEndian.PutUint32(d, binary.BigEndian.Uint32(d)|shifted)
+						srcOff += srcStride
+						dstOff += dstStride
+					}
+					return
+				}
+			}
+		}
+	}
+	srcEnd := lastRow*srcStride + 8
+	dstEnd := (int(y)+lastRow)*dstStride + int(xByte) + 8
+	if srcEnd > cap(i.data) || dstEnd > cap(dst.data) {
 		i.composeUnalignedFallbackTo(dst, xByte, y, shift, op)
 		return
 	}
 	srcMask := ^uint64(0) << uint(64-i.width)
 	dstMask := srcMask >> shift
-	srcStride := int(i.stride)
-	dstStride := int(dst.stride)
-	srcOff := 0
-	dstOff := int(y)*dstStride + int(xByte)
-	srcEnd := (int(i.height)-1)*srcStride + 8
-	dstEnd := (int(y)+int(i.height)-1)*dstStride + int(xByte) + 8
 	srcBuf := i.data[:srcEnd]
 	dstBuf := dst.data[:dstEnd]
 	_ = srcBuf[srcEnd-1]

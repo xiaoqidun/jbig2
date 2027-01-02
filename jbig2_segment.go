@@ -64,8 +64,6 @@ type SegmentFlags struct {
 type Segment struct {
 	colorImage               *image.NRGBA64
 	retainBits               []bool
-	memBytes                 uint64
-	symbolsCharged           bool
 	released                 bool
 	Number                   uint32
 	Flags                    SegmentFlags

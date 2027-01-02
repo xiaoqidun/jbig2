@@ -14,11 +14,6 @@
 
 package jbig2
 
-import "sync/atomic"
-
-// arithSharedQuotaBatch 定义并发条带算术编码向共享原子剩余配额批量刷新的字节步长
-const arithSharedQuotaBatch = 1024
-
 // arithQeRecip 47个概率估计值对应的31位定点乘法倒数表
 var arithQeRecip = func() (table [47]uint32) {
 	for i := range table {
@@ -30,37 +25,30 @@ var arithQeRecip = func() (table [47]uint32) {
 
 // arithEncoder 算术编码寄存器与输出缓冲
 type arithEncoder struct {
-	a             uint32
-	c             uint32
-	ct            uint
-	b             byte
-	started       bool
-	data          []byte
-	limit         int
-	sharedRem     *atomic.Int64
-	sharedPending int
-	err           error
+	a       uint32
+	c       uint32
+	ct      uint
+	b       byte
+	started bool
+	data    []byte
 }
 
 // newArithEncoderWithCap 创建带预分配输出容量的算术编码器
-// 入参: limit 最大输出字节数, initialCap 初始缓冲容量
+// 入参: initialCap 初始缓冲容量
 // 返回: *arithEncoder 算术编码器
-func newArithEncoderWithCap(limit, initialCap int) *arithEncoder {
+func newArithEncoderWithCap(initialCap int) *arithEncoder {
 	var data []byte
-	if initialCap > limit {
-		initialCap = limit
-	}
 	if initialCap > 0 {
 		data = make([]byte, 0, initialCap)
 	}
-	return &arithEncoder{a: defaultAValue, ct: 12, data: data, limit: limit}
+	return &arithEncoder{a: defaultAValue, ct: 12, data: data}
 }
 
 // newArithEncoderWithBuf 使用已有输出缓冲初始化算术编码器
-// 入参: limit 最大输出字节数, buf 复用的底层字节切片
+// 入参: buf 复用的底层字节切片
 // 返回: *arithEncoder 算术编码器
-func newArithEncoderWithBuf(limit int, buf []byte) *arithEncoder {
-	return &arithEncoder{a: defaultAValue, ct: 12, data: buf[:0], limit: limit}
+func newArithEncoderWithBuf(buf []byte) *arithEncoder {
+	return &arithEncoder{a: defaultAValue, ct: 12, data: buf[:0]}
 }
 
 // encodeSlowReg 使用寄存器化状态与单表预计算移位量执行慢路径编码并返回更新后的寄存器
@@ -144,55 +132,9 @@ func (e *arithEncoder) byteOut() {
 	}
 }
 
-// flushSharedQuota 将局部累计编码字节数刷入共享原子配额并检测是否超限
-// 返回: bool 是否仍在配额内
-func (e *arithEncoder) flushSharedQuota() bool {
-	if e.sharedRem == nil || e.sharedPending == 0 {
-		return e.sharedRem == nil || e.sharedRem.Load() >= 0
-	}
-	rem := e.sharedRem.Add(-int64(e.sharedPending))
-	e.sharedPending = 0
-	if rem < 0 {
-		e.err = ErrLimitExceeded
-		return false
-	}
-	return true
-}
-
-// appendByte 在输出长度限制及共享配额内追加一个字节
+// appendByte 追加一个编码字节
 // 入参: value 字节值
 func (e *arithEncoder) appendByte(value byte) {
-	if e.err != nil {
-		return
-	}
-	if len(e.data) >= e.limit {
-		e.err = ErrLimitExceeded
-		return
-	}
-	if e.sharedRem != nil {
-		e.sharedPending++
-		if e.sharedPending >= arithSharedQuotaBatch && !e.flushSharedQuota() {
-			return
-		}
-	}
-	if len(e.data) == cap(e.data) {
-		growRoom := e.limit - cap(e.data)
-		if e.sharedRem != nil {
-			if !e.flushSharedQuota() {
-				return
-			}
-			rem := e.sharedRem.Load()
-			if rem < 0 {
-				e.err = ErrLimitExceeded
-				return
-			}
-			growRoom = min(growRoom, max(1, int(rem)))
-		}
-		size := cap(e.data) + min(max(256, cap(e.data)), growRoom)
-		data := make([]byte, len(e.data), size)
-		copy(data, e.data)
-		e.data = data
-	}
 	e.data = append(e.data, value)
 }
 
@@ -213,9 +155,5 @@ func (e *arithEncoder) finish() ([]byte, error) {
 		e.appendByte(0xff)
 	}
 	e.appendByte(0xac)
-	e.flushSharedQuota()
-	if e.err != nil {
-		return nil, e.err
-	}
 	return e.data, nil
 }

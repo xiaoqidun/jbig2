@@ -17,6 +17,7 @@ package jbig2
 import (
 	"context"
 	"errors"
+	"math"
 )
 
 // GRDProc 通用区域的解码参数与状态
@@ -36,7 +37,6 @@ type GRDProc struct {
 	ltp         int
 	replaceRect Rect
 	ctx         context.Context
-	budget      *decodeBudget
 	err         error
 }
 
@@ -64,15 +64,11 @@ func (g *GRDProc) StartDecodeArith(state *ProgressiveArithDecodeState) JBig2Segm
 		g.err = err
 		return JBig2SegmentError
 	}
-	if g.GBW > JBig2MaxImageSize || g.GBH > JBig2MaxImageSize {
+	if g.GBW > math.MaxInt32 || g.GBH > math.MaxInt32 {
 		return JBig2SegmentError
 	}
 	created := *state.Image == nil || (*state.Image).Width() != int32(g.GBW) || (*state.Image).Height() != int32(g.GBH)
 	if created {
-		if _, err := g.budget.checkImage(int32(g.GBW), int32(g.GBH), false); err != nil {
-			g.err = err
-			return JBig2SegmentError
-		}
 		*state.Image = NewImage(int32(g.GBW), int32(g.GBH))
 	}
 	if *state.Image == nil {
@@ -96,18 +92,14 @@ func (g *GRDProc) StartDecodeMMR(image **Image, stream *BitStream) JBig2SegmentS
 		g.err = err
 		return JBig2SegmentError
 	}
-	if g.GBW > JBig2MaxImageSize || g.GBH > JBig2MaxImageSize {
-		return JBig2SegmentError
-	}
-	if _, err := g.budget.checkImage(int32(g.GBW), int32(g.GBH), false); err != nil {
-		g.err = err
+	if g.GBW > math.MaxInt32 || g.GBH > math.MaxInt32 {
 		return JBig2SegmentError
 	}
 	*image = NewImage(int32(g.GBW), int32(g.GBH))
 	if *image == nil {
 		return JBig2SegmentError
 	}
-	if err := decodeG4Context(g.ctx, g.budget, stream, *image, false); err != nil {
+	if err := decodeG4Context(g.ctx, stream, *image, false); err != nil {
 		g.err = err
 		return JBig2SegmentError
 	}
@@ -124,11 +116,11 @@ func (g *GRDProc) decodeMMRClean(image *Image, stream *BitStream) JBig2SegmentSt
 		g.err = err
 		return JBig2SegmentError
 	}
-	if image == nil || g.GBW > JBig2MaxImageSize || g.GBH > JBig2MaxImageSize ||
+	if image == nil || g.GBW > math.MaxInt32 || g.GBH > math.MaxInt32 ||
 		image.Width() != int32(g.GBW) || image.Height() != int32(g.GBH) {
 		return JBig2SegmentError
 	}
-	if err := decodeG4Context(g.ctx, g.budget, stream, image, false); err != nil {
+	if err := decodeG4Context(g.ctx, stream, image, false); err != nil {
 		g.err = err
 		return JBig2SegmentError
 	}
@@ -182,7 +174,7 @@ func (g *GRDProc) decodeArithClean(decoder *ArithDecoder, contexts []ArithCtx, i
 		g.err = err
 		return nil, err
 	}
-	if img == nil || g.GBW > JBig2MaxImageSize || g.GBH > JBig2MaxImageSize ||
+	if img == nil || g.GBW > math.MaxInt32 || g.GBH > math.MaxInt32 ||
 		img.Width() != int32(g.GBW) || img.Height() != int32(g.GBH) {
 		return nil, errors.New("decoding error")
 	}

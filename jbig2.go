@@ -23,6 +23,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"runtime"
 	"strings"
 	"sync"
 )
@@ -32,6 +33,13 @@ var ErrColorPage = errors.New("color page is not 1-bit binary")
 
 // jbig2Signature JBIG2文件签名
 var jbig2Signature = []byte{0x97, 0x4A, 0x42, 0x32, 0x0D, 0x0A, 0x1A, 0x0A}
+
+// DecodeOptions 解码选项，零值使用背景上下文与自动并发核数
+// Workers限制DecodeAll和DecodeAllPacked的多页并发数，零值自动选择，1表示单线程顺序解码
+type DecodeOptions struct {
+	Context context.Context
+	Workers int
+}
 
 // Decoder JBIG2解码器
 type Decoder struct {
@@ -65,12 +73,9 @@ func ParseGlobals(data []byte) (*Globals, error) {
 // 入参: data 全局段数据, opts 解码选项，为nil时使用默认配置
 // 返回: *Globals 预解析的全局段集合, error 错误信息
 func ParseGlobalsWithOptions(data []byte, opts *DecodeOptions) (*Globals, error) {
-	ctx, limits := normalizeDecodeOptions(opts)
+	ctx := normalizeDecodeOptions(opts)
 	if err := checkContext(ctx); err != nil {
 		return nil, err
-	}
-	if uint64(len(data)) > limits.MaxInputBytes {
-		return nil, &LimitError{Resource: "global input bytes", Limit: limits.MaxInputBytes, Required: uint64(len(data))}
 	}
 	if len(data) == 0 {
 		return &Globals{}, nil
@@ -78,12 +83,10 @@ func ParseGlobalsWithOptions(data []byte, opts *DecodeOptions) (*Globals, error)
 	littleEndian := len(data) >= 4 && data[0] != 0 && data[1] == 0 && data[2] == 0 && data[3] == 0
 	globalStream := NewBitStream(data, 0)
 	globalStream.SetLittleEndian(littleEndian)
-	budget := newDecodeBudget(limits)
 	gdoc := &Document{
 		stream:       globalStream,
 		segmentIndex: make(map[uint32]*Segment),
 		ctx:          ctx,
-		budget:       budget,
 	}
 	if err := gdoc.decodeGlobalSegments(); err != nil {
 		for _, s := range gdoc.segmentList {
@@ -94,8 +97,6 @@ func ParseGlobalsWithOptions(data []byte, opts *DecodeOptions) (*Globals, error)
 	return &Globals{
 		segmentList:  gdoc.segmentList,
 		segmentIndex: gdoc.segmentIndex,
-		memBytes:     budget.usedMemory,
-		inputBytes:   uint64(len(data)),
 		hasData:      true,
 	}, nil
 }
@@ -109,7 +110,7 @@ func NewDecoder(r io.Reader) (*Decoder, error) {
 }
 
 // NewDecoderWithOptions 按指定选项创建解码器
-// 创建时在资源限制与Context约束内读取r的全部数据，不关闭r
+// 创建时在Context约束内读取r的全部数据，不关闭r
 // 入参: r 读取器, opts 解码选项，为nil时使用默认配置
 // 返回: *Decoder 解码器, error 错误信息
 func NewDecoderWithOptions(r io.Reader, opts *DecodeOptions) (*Decoder, error) {
@@ -127,7 +128,7 @@ func NewDecoderWithGlobals(r io.Reader, globals []byte) (*Decoder, error) {
 }
 
 // NewDecoderWithGlobalsAndOptions 按指定选项创建带全局段的解码器
-// 创建时在资源限制与Context约束内读取r的全部数据并解析全局段，不关闭r
+// 创建时在Context约束内读取r的全部数据并解析全局段，不关闭r
 // 直接引用globals，不复制全局段数据
 // 入参: r 读取器, globals 全局段数据, opts 解码选项，为nil时使用默认配置
 // 返回: *Decoder 解码器, error 错误信息
@@ -144,7 +145,7 @@ func NewDecoderWithParsedGlobals(r io.Reader, globals *Globals) (*Decoder, error
 }
 
 // NewDecoderWithParsedGlobalsAndOptions 按指定选项使用预解析全局段创建解码器
-// 创建时在资源限制与Context约束内读取r的全部数据，不关闭r，多个并发解码器可安全共享同一globals实例
+// 创建时在Context约束内读取r的全部数据，不关闭r，多个并发解码器可安全共享同一globals实例
 // 入参: r 读取器, globals 预解析全局段集合，可为nil, opts 解码选项，为nil时使用默认配置
 // 返回: *Decoder 解码器, error 错误信息
 func NewDecoderWithParsedGlobalsAndOptions(r io.Reader, globals *Globals, opts *DecodeOptions) (*Decoder, error) {
@@ -219,7 +220,7 @@ func DecodeContext(ctx context.Context, r io.Reader) (image.Image, error) {
 
 // DecodeWithOptions 按指定选项解码JBIG2数据包含的第一页
 // 黑白页面返回*image.Gray，彩色页面返回*image.NRGBA64，无页面时返回io.EOF
-// 传入*bytes.Reader或*bytes.Buffer时采用零拷贝直读，在资源限制与Context约束内读取r且不关闭r
+// 传入*bytes.Reader或*bytes.Buffer时采用零拷贝直读，在Context约束内读取r且不关闭r
 // 入参: r 读取器, opts 解码选项，为nil时使用默认配置
 // 返回: image.Image 图像, error 错误信息
 func DecodeWithOptions(r io.Reader, opts *DecodeOptions) (image.Image, error) {
@@ -269,7 +270,7 @@ func DecodeNative(r io.Reader) (image.Image, error) {
 
 // DecodeNativeWithOptions 按指定选项解码JBIG2数据包含的第一页为原生格式
 // 黑白页面直接返回1位打包*Image，彩色页面返回*image.NRGBA64，无页面时返回io.EOF
-// 传入*bytes.Reader或*bytes.Buffer时采用零拷贝直读，在资源限制与Context约束内读取r且不关闭r
+// 传入*bytes.Reader或*bytes.Buffer时采用零拷贝直读，在Context约束内读取r且不关闭r
 // 入参: r 读取器, opts 解码选项，为nil时使用默认配置
 // 返回: image.Image 图像, error 错误信息
 func DecodeNativeWithOptions(r io.Reader, opts *DecodeOptions) (image.Image, error) {
@@ -300,7 +301,7 @@ func DecodePackedContext(ctx context.Context, r io.Reader) (PackedBitmap, error)
 
 // DecodePackedWithOptions 按指定选项解码JBIG2第一页并直接返回只读1位打包黑白位图视图
 // 黑白页面零拷贝返回1位打包视图（Inverted为true，0为白色、1为黑色），彩色页面返回ErrColorPage，无页面时返回io.EOF
-// 传入*bytes.Reader或*bytes.Buffer时采用零拷贝直读，在资源限制与Context约束内读取r且不关闭r
+// 传入*bytes.Reader或*bytes.Buffer时采用零拷贝直读，在Context约束内读取r且不关闭r
 // 入参: r 读取器, opts 解码选项，为nil时使用默认配置
 // 返回: PackedBitmap 只读打包位图视图, error 错误信息
 func DecodePackedWithOptions(r io.Reader, opts *DecodeOptions) (PackedBitmap, error) {
@@ -350,7 +351,7 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 
 // DecodeConfigWithOptions 按指定选项获取JBIG2首页配置
 // 黑白页面使用color.GrayModel，彩色页面使用color.NRGBA64Model
-// 传入*bytes.Reader或*bytes.Buffer时采用零拷贝直读，页面头未指定高度时使用已解析的页面高度，在资源限制与Context约束内读取r且不关闭r
+// 传入*bytes.Reader或*bytes.Buffer时采用零拷贝直读，页面头未指定高度时使用已解析的页面高度，在Context约束内读取r且不关闭r
 // 入参: r 读取器, opts 解码选项，为nil时使用默认配置
 // 返回: image.Config 图像配置, error 错误信息
 func DecodeConfigWithOptions(r io.Reader, opts *DecodeOptions) (image.Config, error) {
@@ -386,69 +387,109 @@ func init() {
 	image.RegisterFormat("jbig2", "\x97\x4A\x42\x32\x0D\x0A\x1A\x0A", Decode, DecodeConfig)
 }
 
+// normalizeDecodeOptions 归一化解码选项并返回有效上下文
+// 入参: opts 解码选项
+// 返回: context.Context 上下文
+func normalizeDecodeOptions(opts *DecodeOptions) context.Context {
+	if opts == nil || opts.Context == nil {
+		return context.Background()
+	}
+	return opts.Context
+}
+
+// resolveDecodeWorkers 从解码选项读取并发核数配置
+// 入参: opts 解码选项
+// 返回: int 并发核数配置，0表示自动选择
+func resolveDecodeWorkers(opts *DecodeOptions) int {
+	if opts == nil {
+		return 0
+	}
+	return opts.Workers
+}
+
+// resolveWorkers 归一化多页并发解码工作核数
+// 入参: workers 请求并发核数，不大于0时自动使用GOMAXPROCS
+// 返回: int 实际并发核数，至少为1
+func resolveWorkers(workers int) int {
+	if workers > 0 {
+		return workers
+	}
+	if n := runtime.GOMAXPROCS(0); n > 1 {
+		return n
+	}
+	return 1
+}
+
+// checkContext 检查上下文是否已取消
+// 入参: ctx 上下文
+// 返回: error 错误信息
+func checkContext(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Err()
+}
+
+// readAllContext 在上下文约束内读取全部数据
+// 入参: ctx 上下文, r 读取器
+// 返回: []byte 数据, error 错误信息
+func readAllContext(ctx context.Context, r io.Reader) ([]byte, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	var out []byte
+	var buf [32768]byte
+	for {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		n, err := r.Read(buf[:])
+		if n > 0 {
+			out = append(out, buf[:n]...)
+		}
+		if err == io.EOF {
+			return out, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
 // newDecoder 从读取器创建解码器并按需识别嵌入数据
 // 入参: r 读取器, globals 全局段数据, parsedGlobals 预解析全局段, embedded 是否允许嵌入数据, opts 解码选项, borrow 是否允许零拷贝借用只读切片
 // 返回: *Decoder 解码器, error 错误信息
 func newDecoder(r io.Reader, globals []byte, parsedGlobals *Globals, embedded bool, opts *DecodeOptions, borrow bool) (*Decoder, error) {
-	ctx, limits := normalizeDecodeOptions(opts)
+	ctx := normalizeDecodeOptions(opts)
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	globalBytes := uint64(len(globals))
-	if parsedGlobals != nil {
-		globalBytes = parsedGlobals.inputBytes
-	}
-	if globalBytes > limits.MaxInputBytes {
-		return nil, &LimitError{Resource: "global input bytes", Limit: limits.MaxInputBytes, Required: globalBytes}
-	}
-	budget := newDecodeBudget(limits)
-	if parsedGlobals != nil && parsedGlobals.memBytes > 0 {
-		if err := budget.reserveMemory(parsedGlobals.memBytes); err != nil {
-			return nil, err
-		}
-	}
-	data, err := readDecoderData(ctx, r, limits, borrow)
+	data, err := readDecoderData(ctx, r, borrow)
 	if err != nil {
 		return nil, err
 	}
-	return buildDecoder(ctx, budget, data, globals, parsedGlobals, embedded, resolveDecodeWorkers(opts))
+	return buildDecoder(ctx, data, globals, parsedGlobals, embedded, resolveDecodeWorkers(opts))
 }
 
 // newDecoderBytes 从字节切片零拷贝创建解码器并按需识别嵌入数据
 // 入参: data 数据切片, globals 全局段数据, parsedGlobals 预解析全局段, embedded 是否允许嵌入数据, opts 解码选项
 // 返回: *Decoder 解码器, error 错误信息
 func newDecoderBytes(data, globals []byte, parsedGlobals *Globals, embedded bool, opts *DecodeOptions) (*Decoder, error) {
-	ctx, limits := normalizeDecodeOptions(opts)
+	ctx := normalizeDecodeOptions(opts)
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	globalBytes := uint64(len(globals))
-	if parsedGlobals != nil {
-		globalBytes = parsedGlobals.inputBytes
-	}
-	if globalBytes > limits.MaxInputBytes {
-		return nil, &LimitError{Resource: "global input bytes", Limit: limits.MaxInputBytes, Required: globalBytes}
-	}
-	budget := newDecodeBudget(limits)
-	if parsedGlobals != nil && parsedGlobals.memBytes > 0 {
-		if err := budget.reserveMemory(parsedGlobals.memBytes); err != nil {
-			return nil, err
-		}
-	}
-	if uint64(len(data)) > limits.MaxInputBytes {
-		return nil, &LimitError{Resource: "input bytes", Limit: limits.MaxInputBytes, Required: uint64(len(data))}
-	}
-	normalized, err := normalizeDecoderData(ctx, data, limits)
+	normalized, err := normalizeDecoderData(ctx, data)
 	if err != nil {
 		return nil, err
 	}
-	return buildDecoder(ctx, budget, normalized, globals, parsedGlobals, embedded, resolveDecodeWorkers(opts))
+	return buildDecoder(ctx, normalized, globals, parsedGlobals, embedded, resolveDecodeWorkers(opts))
 }
 
 // buildDecoder 探测配置并初始化解码器与文档状态
-// 入参: ctx Context, budget 内存预算, data 规范化数据, globals 全局段数据, parsedGlobals 预解析全局段, embedded 是否允许嵌入数据, workers 并发核数配置
+// 入参: ctx Context, data 规范化数据, globals 全局段数据, parsedGlobals 预解析全局段, embedded 是否允许嵌入数据, workers 并发核数配置
 // 返回: *Decoder 解码器, error 错误信息
-func buildDecoder(ctx context.Context, budget *decodeBudget, data, globals []byte, parsedGlobals *Globals, embedded bool, workers int) (*Decoder, error) {
+func buildDecoder(ctx context.Context, data, globals []byte, parsedGlobals *Globals, embedded bool, workers int) (*Decoder, error) {
 	hasGlobals := len(globals) > 0 || (parsedGlobals != nil && parsedGlobals.hasData)
 	var knownPages uint32
 	if len(data) >= 13 && bytes.HasPrefix(data, jbig2Signature) && (data[8]&0x02) == 0 {
@@ -479,9 +520,8 @@ func buildDecoder(ctx context.Context, budget *decodeBudget, data, globals []byt
 		doc.Grouped = grouped
 		doc.knownPageCount = knownPages
 		doc.ctx = ctx
-		doc.budget = budget
 		doc.workers = workers
-		doc.globalContext = parsedGlobals.attachDocument(ctx, budget)
+		doc.globalContext = parsedGlobals.attachDocument(ctx)
 		return &Decoder{doc: doc, pageIndex: 0, workers: workers}, nil
 	}
 	doc = NewDocument(data, globals, randomAccess, littleEndian)
@@ -489,11 +529,9 @@ func buildDecoder(ctx context.Context, budget *decodeBudget, data, globals []byt
 	doc.Grouped = grouped
 	doc.knownPageCount = knownPages
 	doc.ctx = ctx
-	doc.budget = budget
 	doc.workers = workers
 	if doc.globalContext != nil {
 		doc.globalContext.ctx = ctx
-		doc.globalContext.budget = doc.budget
 	}
 	if err := doc.parseGlobalSegments(); err != nil {
 		return nil, err
@@ -525,9 +563,9 @@ func validEmbeddedHeader(data []byte) bool {
 }
 
 // readDecoderData 读取解码数据并按读取器类型启用零拷贝或精确单次分配优化
-// 入参: ctx Context, r 读取器, limits 资源限制, borrow 是否允许零拷贝借用底层只读切片
+// 入参: ctx Context, r 读取器, borrow 是否允许零拷贝借用底层只读切片
 // 返回: []byte 数据, error 错误信息
-func readDecoderData(ctx context.Context, r io.Reader, limits Limits, borrow bool) ([]byte, error) {
+func readDecoderData(ctx context.Context, r io.Reader, borrow bool) ([]byte, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
@@ -536,43 +574,36 @@ func readDecoderData(ctx context.Context, r io.Reader, limits Limits, borrow boo
 	switch src := r.(type) {
 	case *bytes.Reader:
 		if borrow {
-			data, err = borrowBytesReader(src, limits.MaxInputBytes)
+			data, err = borrowBytesReader(src)
 		} else {
-			data, err = readExactReader(src, src.Len(), limits.MaxInputBytes)
+			data, err = readExactReader(src, src.Len())
 		}
 	case *bytes.Buffer:
 		if borrow {
-			data, err = borrowBytesBuffer(src, limits.MaxInputBytes)
+			data, err = borrowBytesBuffer(src)
 		} else {
 			n := src.Len()
-			if uint64(n) > limits.MaxInputBytes {
-				return nil, &LimitError{Resource: "input bytes", Limit: limits.MaxInputBytes, Required: uint64(n)}
-			}
 			if n > 0 {
 				data = make([]byte, n)
 				copy(data, src.Next(n))
 			}
 		}
 	case *strings.Reader:
-		data, err = readExactReader(src, src.Len(), limits.MaxInputBytes)
+		data, err = readExactReader(src, src.Len())
 	default:
-		data, err = readAllLimited(ctx, r, limits.MaxInputBytes, "input bytes")
+		data, err = readAllContext(ctx, r)
 	}
 	if err != nil {
 		return nil, err
 	}
-	return normalizeDecoderData(ctx, data, limits)
+	return normalizeDecoderData(ctx, data)
 }
 
 // borrowBytesReader 零拷贝获取bytes.Reader未读底层切片并将读取位置推进至末尾
-// 入参: r 字节读取器, limit 最大输入字节数
+// 入参: r 字节读取器
 // 返回: []byte 底层切片, error 错误信息
-func borrowBytesReader(r *bytes.Reader, limit uint64) ([]byte, error) {
-	n := r.Len()
-	if uint64(n) > limit {
-		return nil, &LimitError{Resource: "input bytes", Limit: limit, Required: uint64(n)}
-	}
-	if n <= 0 {
+func borrowBytesReader(r *bytes.Reader) ([]byte, error) {
+	if r.Len() <= 0 {
 		return nil, nil
 	}
 	var capture bytesSliceCapture
@@ -583,13 +614,10 @@ func borrowBytesReader(r *bytes.Reader, limit uint64) ([]byte, error) {
 }
 
 // borrowBytesBuffer 零拷贝获取bytes.Buffer未读底层切片并将读取位置推进至末尾
-// 入参: b 字节缓冲, limit 最大输入字节数
+// 入参: b 字节缓冲
 // 返回: []byte 底层切片, error 错误信息
-func borrowBytesBuffer(b *bytes.Buffer, limit uint64) ([]byte, error) {
+func borrowBytesBuffer(b *bytes.Buffer) ([]byte, error) {
 	n := b.Len()
-	if uint64(n) > limit {
-		return nil, &LimitError{Resource: "input bytes", Limit: limit, Required: uint64(n)}
-	}
 	if n <= 0 {
 		return nil, nil
 	}
@@ -597,12 +625,9 @@ func borrowBytesBuffer(b *bytes.Buffer, limit uint64) ([]byte, error) {
 }
 
 // readExactReader 按已知剩余长度执行单次精确分配读取
-// 入参: r 读取器, n 已知剩余字节数, limit 最大输入字节数
+// 入参: r 读取器, n 已知剩余字节数
 // 返回: []byte 数据切片, error 错误信息
-func readExactReader(r io.Reader, n int, limit uint64) ([]byte, error) {
-	if uint64(n) > limit {
-		return nil, &LimitError{Resource: "input bytes", Limit: limit, Required: uint64(n)}
-	}
+func readExactReader(r io.Reader, n int) ([]byte, error) {
 	if n <= 0 {
 		return nil, nil
 	}
@@ -615,9 +640,9 @@ func readExactReader(r io.Reader, n int, limit uint64) ([]byte, error) {
 }
 
 // normalizeDecoderData 解压CWS封装并定位其中的JBIG2数据，其他输入保持不变
-// 入参: ctx Context, data 数据, limits 资源限制
+// 入参: ctx Context, data 数据
 // 返回: []byte 数据, error 错误信息
-func normalizeDecoderData(ctx context.Context, data []byte, limits Limits) ([]byte, error) {
+func normalizeDecoderData(ctx context.Context, data []byte) ([]byte, error) {
 	if len(data) <= 8 || data[0] != 'C' || data[1] != 'W' || data[2] != 'S' {
 		return data, nil
 	}
@@ -626,7 +651,7 @@ func normalizeDecoderData(ctx context.Context, data []byte, limits Limits) ([]by
 		return nil, err
 	}
 	defer zr.Close()
-	decompressed, err := readAllLimited(ctx, zr, limits.MaxDecompressedBytes, "decompressed bytes")
+	decompressed, err := readAllContext(ctx, zr)
 	if err != nil {
 		return nil, err
 	}
@@ -810,18 +835,6 @@ func (d *Decoder) DecodeAll() ([]image.Image, error) {
 		if err != nil {
 			return images, err
 		}
-		if d.doc != nil && d.doc.budget != nil {
-			var pageBytes uint64
-			switch im := img.(type) {
-			case *image.Gray:
-				pageBytes = uint64(len(im.Pix))
-			case *image.NRGBA64:
-				pageBytes = uint64(len(im.Pix))
-			}
-			if err := d.doc.budget.reserveMemory(pageBytes); err != nil {
-				return images, err
-			}
-		}
 		images = append(images, img)
 	}
 	return images, nil
@@ -855,11 +868,6 @@ func (d *Decoder) DecodeAllPacked() ([]PackedBitmap, error) {
 		if err != nil {
 			return bitmaps, err
 		}
-		if d.doc != nil && d.doc.budget != nil {
-			if err := d.doc.budget.reserveMemory(uint64(len(bm.Pix))); err != nil {
-				return bitmaps, err
-			}
-		}
 		bitmaps = append(bitmaps, bm)
 	}
 	return bitmaps, nil
@@ -876,14 +884,14 @@ func (d *Decoder) GetDocument() *Document {
 // 入参: packed 是否解码为1位打包位图视图
 // 返回: []image.Image 标准图像列表, []PackedBitmap 打包位图列表, bool 是否由并行路径接管, error 错误信息
 func (d *Decoder) decodeAllParallel(packed bool) ([]image.Image, []PackedBitmap, bool, error) {
-	plan, err := d.doc.scanMultiPagePlan(packed)
+	plan, err := d.doc.scanMultiPagePlan()
 	if err != nil {
 		return nil, nil, false, err
 	}
 	if plan == nil {
 		return nil, nil, false, nil
 	}
-	sharedGlobals, globalList, globalMem, ok, err := d.doc.predecodePlanGlobals(plan)
+	sharedGlobals, globalList, ok, err := d.doc.predecodePlanGlobals(plan)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -900,38 +908,11 @@ func (d *Decoder) decodeAllParallel(packed bool) ([]image.Image, []PackedBitmap,
 	}
 	totalWorkers := resolveWorkers(d.workers)
 	workers := min(totalWorkers, len(plan.pages))
-	var limits Limits
-	var baseUsed uint64
-	if d.doc.budget != nil {
-		limits = d.doc.budget.limits
-		baseUsed = d.doc.budget.usedMemory
-	} else {
-		limits = (Limits{}).normalized()
-	}
-	if globalMem > limits.MaxMemoryBytes || baseUsed > limits.MaxMemoryBytes-globalMem {
-		releasePlanGlobals()
-		return nil, nil, false, nil
-	}
-	avail := limits.MaxMemoryBytes - baseUsed - globalMem
-	if plan.pagePeakEst > 0 {
-		byMem := avail / plan.pagePeakEst
-		if byMem < uint64(workers) {
-			workers = int(byMem)
-		}
-	}
 	if workers < 2 {
 		releasePlanGlobals()
 		return nil, nil, false, nil
 	}
-	if d.doc.budget != nil && globalMem > 0 {
-		if err := d.doc.budget.reserveMemory(globalMem); err != nil {
-			releasePlanGlobals()
-			return nil, nil, false, nil
-		}
-	}
 	pageRegionWorkers := max(1, totalWorkers/workers)
-	perWorkerLimits := limits
-	perWorkerLimits.MaxMemoryBytes = max(uint64(1), avail/uint64(workers))
 	workCtx, cancel := context.WithCancel(d.doc.ctx)
 	jobs := make(chan pageDecodeJob, workers)
 	slots := make([]chan pageDecodeResult, workers)
@@ -944,25 +925,9 @@ func (d *Decoder) decodeAllParallel(packed bool) ([]image.Image, []PackedBitmap,
 		go func() {
 			defer wg.Done()
 			for job := range jobs {
-				job.slot <- d.doc.decodePlanPage(workCtx, sharedGlobals, plan.pages[job.index], packed, newDecodeBudget(perWorkerLimits), pageRegionWorkers)
+				job.slot <- d.doc.decodePlanPage(workCtx, sharedGlobals, plan.pages[job.index], packed, pageRegionWorkers)
 			}
 		}()
-	}
-	workersStopped := false
-	stopWorkers := func() {
-		if workersStopped {
-			return
-		}
-		workersStopped = true
-		cancel()
-		close(jobs)
-		wg.Wait()
-		for i := range slots {
-			select {
-			case <-slots[i]:
-			default:
-			}
-		}
 	}
 	nextSubmit := 0
 	for ; nextSubmit < workers; nextSubmit++ {
@@ -976,54 +941,10 @@ func (d *Decoder) decodeAllParallel(packed bool) ([]image.Image, []PackedBitmap,
 		images = make([]image.Image, 0, len(plan.pages))
 	}
 	committedInfos := make([]*PageInfo, 0, len(plan.pages))
-	var reservedOut uint64
 	var retErr error
 	for p := 0; p < len(plan.pages); p++ {
-		var res pageDecodeResult
-		if !workersStopped {
-			slot := slots[p%workers]
-			res = <-slot
-			if ctxErr := checkContext(d.doc.ctx); ctxErr != nil {
-				retErr = ctxErr
-				break
-			}
-			if res.err != nil && errors.Is(res.err, ErrLimitExceeded) && d.doc.budget != nil {
-				rem := uint64(0)
-				if d.doc.budget.limits.MaxMemoryBytes > d.doc.budget.usedMemory {
-					rem = d.doc.budget.limits.MaxMemoryBytes - d.doc.budget.usedMemory
-				}
-				if rem > perWorkerLimits.MaxMemoryBytes {
-					stopWorkers()
-					if ctxErr := checkContext(d.doc.ctx); ctxErr != nil {
-						retErr = ctxErr
-						break
-					}
-					retryLimits := limits
-					retryLimits.MaxMemoryBytes = rem
-					res = d.doc.decodePlanPage(d.doc.ctx, sharedGlobals, plan.pages[p], packed, newDecodeBudget(retryLimits), totalWorkers)
-				}
-			}
-		} else {
-			if ctxErr := checkContext(d.doc.ctx); ctxErr != nil {
-				retErr = ctxErr
-				break
-			}
-			rem := limits.MaxMemoryBytes
-			if d.doc.budget != nil {
-				if d.doc.budget.limits.MaxMemoryBytes > d.doc.budget.usedMemory {
-					rem = d.doc.budget.limits.MaxMemoryBytes - d.doc.budget.usedMemory
-				} else {
-					rem = 0
-				}
-			}
-			if rem == 0 {
-				retErr = &LimitError{Resource: "memory", Limit: limits.MaxMemoryBytes, Required: limits.MaxMemoryBytes + 1}
-				break
-			}
-			retryLimits := limits
-			retryLimits.MaxMemoryBytes = rem
-			res = d.doc.decodePlanPage(d.doc.ctx, sharedGlobals, plan.pages[p], packed, newDecodeBudget(retryLimits), totalWorkers)
-		}
+		slot := slots[p%workers]
+		res := <-slot
 		if ctxErr := checkContext(d.doc.ctx); ctxErr != nil {
 			retErr = ctxErr
 			break
@@ -1031,17 +952,6 @@ func (d *Decoder) decodeAllParallel(packed bool) ([]image.Image, []PackedBitmap,
 		if res.err != nil {
 			retErr = res.err
 			break
-		}
-		if d.doc.budget != nil {
-			if err := d.doc.budget.checkAddMemory(res.peakBytes); err != nil {
-				retErr = err
-				break
-			}
-			if err := d.doc.budget.reserveMemory(res.outBytes); err != nil {
-				retErr = err
-				break
-			}
-			reservedOut += res.outBytes
 		}
 		if res.pageInfo != nil {
 			committedInfos = append(committedInfos, res.pageInfo)
@@ -1051,12 +961,20 @@ func (d *Decoder) decodeAllParallel(packed bool) ([]image.Image, []PackedBitmap,
 		} else {
 			images = append(images, res.img)
 		}
-		if !workersStopped && nextSubmit < len(plan.pages) {
+		if nextSubmit < len(plan.pages) {
 			jobs <- pageDecodeJob{index: nextSubmit, slot: slots[p%workers]}
 			nextSubmit++
 		}
 	}
-	stopWorkers()
+	cancel()
+	close(jobs)
+	wg.Wait()
+	for i := range slots {
+		select {
+		case <-slots[i]:
+		default:
+		}
+	}
 	if retErr == nil {
 		d.doc.pageInfoList = append(d.doc.pageInfoList, committedInfos...)
 		d.doc.pageIndex += uint32(len(plan.pages))
@@ -1071,14 +989,6 @@ func (d *Decoder) decodeAllParallel(packed bool) ([]image.Image, []PackedBitmap,
 		d.doc.stream.SetOffset(uint32(len(d.doc.stream.data)))
 	} else {
 		releasePlanGlobals()
-		if d.doc.budget != nil {
-			if reservedOut > 0 {
-				d.doc.budget.releaseMemory(reservedOut)
-			}
-			if globalMem > 0 {
-				d.doc.budget.releaseMemory(globalMem)
-			}
-		}
 	}
 	return images, bitmaps, true, retErr
 }
@@ -1099,15 +1009,6 @@ func (d *Decoder) decodeNext(native bool) (image.Image, error) {
 	defer d.doc.releaseCurrentPage()
 	d.doc.pageIndex++
 	d.pageIndex = d.doc.pageIndex
-	if !native && d.doc.colorPage == nil && d.doc.budget != nil {
-		outBytes, err := checkProduct("memory", uint64(d.doc.page.Width()), uint64(d.doc.page.Height()), d.doc.budget.limits.MaxMemoryBytes)
-		if err != nil {
-			return nil, err
-		}
-		if err := d.doc.budget.checkAddMemory(outBytes); err != nil {
-			return nil, err
-		}
-	}
 	var img image.Image
 	if native {
 		if d.doc.colorPage == nil {

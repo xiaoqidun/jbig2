@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"math"
 	"math/bits"
 )
 
@@ -32,7 +33,6 @@ type GRRDProc struct {
 	GRREFERENCE   *Image
 	GRAT          [4]int8
 	ctx           context.Context
-	budget        *decodeBudget
 }
 
 // NewGRRDProc 创建通用细化区域解码器
@@ -108,14 +108,11 @@ func (g *GRRDProc) Decode(arithDecoder *ArithDecoder, grContexts []ArithCtx) (*I
 	if err := checkContext(g.ctx); err != nil {
 		return nil, err
 	}
-	if g.GRW > JBig2MaxImageSize || g.GRH > JBig2MaxImageSize {
+	if g.GRW > math.MaxInt32 || g.GRH > math.MaxInt32 {
 		return nil, errors.New("image size too large")
 	}
 	if g.GRREFERENCE == nil {
 		return nil, errors.New("reference image is nil")
-	}
-	if _, err := g.budget.checkImage(int32(g.GRW), int32(g.GRH), false); err != nil {
-		return nil, err
 	}
 	grReg := NewImage(int32(g.GRW), int32(g.GRH))
 	if grReg == nil {
@@ -131,7 +128,7 @@ func (g *GRRDProc) decodeIntoClean(arithDecoder *ArithDecoder, grContexts []Arit
 	if err := checkContext(g.ctx); err != nil {
 		return nil, err
 	}
-	if g.GRW > JBig2MaxImageSize || g.GRH > JBig2MaxImageSize {
+	if g.GRW > math.MaxInt32 || g.GRH > math.MaxInt32 {
 		return nil, errors.New("image size too large")
 	}
 	if g.GRREFERENCE == nil || dst == nil {
@@ -234,23 +231,61 @@ func (g *GRRDProc) decodeReferenceTemplate0Into(decoder *ArithDecoder, contexts 
 					prevR := (prevCur << 1) | uint64(prevNextByte>>7)
 					if (curLeftBit | prevL | prevCur | prevR | rpL | rp0 | rpR | rcL | rc0 | rcR) == 0 {
 						if st0 := ctxArr[0].state; st0&1 == 0 && a > cLimit {
-							if qe := uint32(arithStates[st0]); qe <= (a-cLimit-1)>>6 {
-								a -= qe << 6
-								binary.BigEndian.PutUint64(row[idx:], 0)
-								prev3 := ((prevCur & 1) << 2) | uint64(prevNextByte>>6)
-								context = uint32(prev3)<<10 | uint32(rpTail3)<<6 | uint32(rcTail3)<<3 | uint32(rpTail3)
+							if maxWords := uint32((uint64((a-cLimit-1)>>16)*uint64(arithQeRecip[st0>>1]))>>31) >> 6; maxWords > 0 {
+								skipped := uint32(1)
 								x += 64
+								for skipped < maxWords && x < wideEnd {
+									nIdx := x >> 3
+									nPrevCur := binary.BigEndian.Uint64(prevRow[nIdx:])
+									nPrevNext := prevRow[nIdx+8]
+									if nPrevCur != 0 || nPrevNext&0x80 != 0 {
+										break
+									}
+									nrpL, nrp0, nrpR, nrpTail3 := loadRef67(refPrevRow, refX+x-1)
+									nrcL, nrc0, nrcR, nrcTail3 := loadRef67(refRow, refX+x-1)
+									if (nrpL | nrp0 | nrpR | nrcL | nrc0 | nrcR) != 0 {
+										break
+									}
+									prevNextByte = nPrevNext
+									rpTail3 = nrpTail3
+									rcTail3 = nrcTail3
+									x += 64
+									skipped++
+								}
+								a -= (skipped << 6) * uint32(arithStates[st0])
+								prev3 := uint64(prevNextByte >> 6)
+								context = uint32(prev3)<<10 | uint32(rpTail3)<<6 | uint32(rcTail3)<<3 | uint32(rpTail3)
 								continue
 							}
 						}
 					} else if curLeftBit == 1 && (prevL&prevCur&prevR&rpL&rp0&rpR&rcL&rc0&rcR) == ^uint64(0) {
 						if st1 := ctxArr[0x1fff].state; st1&1 != 0 && a > cLimit {
-							if qe := uint32(arithStates[st1]); qe <= (a-cLimit-1)>>6 {
-								a -= qe << 6
-								binary.BigEndian.PutUint64(row[idx:], ^uint64(0))
-								prev3 := ((prevCur & 1) << 2) | uint64(prevNextByte>>6)
-								context = uint32(prev3)<<10 | 1<<9 | uint32(rpTail3)<<6 | uint32(rcTail3)<<3 | uint32(rpTail3)
+							if maxWords := uint32((uint64((a-cLimit-1)>>16)*uint64(arithQeRecip[st1>>1]))>>31) >> 6; maxWords > 0 {
+								binary.LittleEndian.PutUint64(row[idx:], ^uint64(0))
+								skipped := uint32(1)
 								x += 64
+								for skipped < maxWords && x < wideEnd {
+									nIdx := x >> 3
+									nPrevCur := binary.BigEndian.Uint64(prevRow[nIdx:])
+									nPrevNext := prevRow[nIdx+8]
+									if nPrevCur != ^uint64(0) || nPrevNext&0x80 == 0 {
+										break
+									}
+									nrpL, nrp0, nrpR, nrpTail3 := loadRef67(refPrevRow, refX+x-1)
+									nrcL, nrc0, nrcR, nrcTail3 := loadRef67(refRow, refX+x-1)
+									if (nrpL & nrp0 & nrpR & nrcL & nrc0 & nrcR) != ^uint64(0) {
+										break
+									}
+									binary.LittleEndian.PutUint64(row[nIdx:], ^uint64(0))
+									prevNextByte = nPrevNext
+									rpTail3 = nrpTail3
+									rcTail3 = nrcTail3
+									x += 64
+									skipped++
+								}
+								a -= (skipped << 6) * uint32(arithStates[st1])
+								prev3 := 4 | uint64(prevNextByte>>6)
+								context = uint32(prev3)<<10 | 1<<9 | uint32(rpTail3)<<6 | uint32(rcTail3)<<3 | uint32(rpTail3)
 								continue
 							}
 						}
@@ -312,7 +347,9 @@ func (g *GRRDProc) decodeReferenceTemplate0Into(decoder *ArithDecoder, contexts 
 							context = nextBase | uint32(bVal)<<9
 						}
 					}
-					binary.BigEndian.PutUint64(row[idx:], outWord)
+					if outWord != 0 {
+						binary.BigEndian.PutUint64(row[idx:], outWord)
+					}
 					x += 64
 					continue
 				}
@@ -353,7 +390,9 @@ func (g *GRRDProc) decodeReferenceTemplate0Into(decoder *ArithDecoder, contexts 
 						outByte = (outByte << 1) | byte(bVal)
 						context = nextBase | uint32(bVal)<<9
 					}
-					row[index] = outByte
+					if outByte != 0 {
+						row[index] = outByte
+					}
 					x += 8
 					continue
 				}
@@ -466,7 +505,9 @@ func (g *GRRDProc) decodeReferenceTemplate0Into(decoder *ArithDecoder, contexts 
 					rpWin <<= 1
 					rcWin <<= 1
 				}
-				binary.BigEndian.PutUint64(row[x>>3:], outWord)
+				if outWord != 0 {
+					binary.BigEndian.PutUint64(row[x>>3:], outWord)
+				}
 				x += 64
 				continue
 			}
@@ -554,7 +595,6 @@ func (g *GRRDProc) decodeReferenceTemplate0Narrow(decoder *ArithDecoder, context
 			if st0 := ctxArr[0].state; st0&1 == 0 && a > cLimit {
 				if qe := uint32(arithStates[st0]); uint64(width)*uint64(qe) <= uint64(a-cLimit-1) {
 					a -= uint32(width) * qe
-					binary.BigEndian.PutUint64(dstCur, 0)
 					prevRowBits = 0
 					continue
 				}
@@ -594,7 +634,9 @@ func (g *GRRDProc) decodeReferenceTemplate0Narrow(decoder *ArithDecoder, context
 			context = nextBase | uint32(bVal)<<9
 		}
 		outAligned := outBits << outShift
-		binary.BigEndian.PutUint64(dstCur, outAligned)
+		if outAligned != 0 {
+			binary.BigEndian.PutUint64(dstCur, outAligned)
+		}
 		prevRowBits = outAligned
 	}
 	decoder.saveRegs(a, c, ct, cLimit)
@@ -702,17 +744,43 @@ func (g *GRRDProc) decodeTemplate0OptTarget(decoder *ArithDecoder, contexts []Ar
 					orAll := rpL | rp0 | rpR | rcL | rc0 | rcR | rnL | rn0 | rnR
 					andAll := rpL & rp0 & rpR & rcL & rc0 & rcR & rnL & rn0 & rnR
 					if orAll == 0 {
-						binary.BigEndian.PutUint64(row[idx:], 0)
-						prev3 := ((prevCur & 1) << 2) | uint64(prevNextByte>>6)
-						context = uint32(prev3)<<10 | uint32(rpTail3)<<6 | uint32(rcTail3)<<3 | uint32(rnTail3)
 						w += 64
+						for w < wideEnd {
+							nrpL, nrp0, nrpR, nrpTail3 := loadRef67(refPreviousRow, referenceX+w-1)
+							nrcL, nrc0, nrcR, nrcTail3 := loadRef67(refRow, referenceX+w-1)
+							nrnL, nrn0, nrnR, nrnTail3 := loadRef67(refNextRow, referenceX+w-1)
+							if (nrpL | nrp0 | nrpR | nrcL | nrc0 | nrcR | nrnL | nrn0 | nrnR) != 0 {
+								break
+							}
+							rpTail3 = nrpTail3
+							rcTail3 = nrcTail3
+							rnTail3 = nrnTail3
+							w += 64
+						}
+						lastIdx := (w - 64) >> 3
+						prev3 := (uint64(previousRow[lastIdx+7]&1) << 2) | uint64(previousRow[lastIdx+8]>>6)
+						context = uint32(prev3)<<10 | uint32(rpTail3)<<6 | uint32(rcTail3)<<3 | uint32(rnTail3)
 						continue
 					}
 					if andAll == ^uint64(0) {
-						binary.BigEndian.PutUint64(row[idx:], ^uint64(0))
-						prev3 := ((prevCur & 1) << 2) | uint64(prevNextByte>>6)
-						context = uint32(prev3)<<10 | 1<<9 | uint32(rpTail3)<<6 | uint32(rcTail3)<<3 | uint32(rnTail3)
+						binary.LittleEndian.PutUint64(row[idx:], ^uint64(0))
 						w += 64
+						for w < wideEnd {
+							nrpL, nrp0, nrpR, nrpTail3 := loadRef67(refPreviousRow, referenceX+w-1)
+							nrcL, nrc0, nrcR, nrcTail3 := loadRef67(refRow, referenceX+w-1)
+							nrnL, nrn0, nrnR, nrnTail3 := loadRef67(refNextRow, referenceX+w-1)
+							if (nrpL & nrp0 & nrpR & nrcL & nrc0 & nrcR & nrnL & nrn0 & nrnR) != ^uint64(0) {
+								break
+							}
+							binary.LittleEndian.PutUint64(row[w>>3:], ^uint64(0))
+							rpTail3 = nrpTail3
+							rcTail3 = nrcTail3
+							rnTail3 = nrnTail3
+							w += 64
+						}
+						lastIdx := (w - 64) >> 3
+						prev3 := (uint64(previousRow[lastIdx+7]&1) << 2) | uint64(previousRow[lastIdx+8]>>6)
+						context = uint32(prev3)<<10 | 1<<9 | uint32(rpTail3)<<6 | uint32(rcTail3)<<3 | uint32(rnTail3)
 						continue
 					}
 					need := orAll &^ andAll
@@ -791,7 +859,9 @@ func (g *GRRDProc) decodeTemplate0OptTarget(decoder *ArithDecoder, contexts []Ar
 					} else {
 						out = outTop32 | (rc0 & 0xffffffff)
 					}
-					binary.BigEndian.PutUint64(row[idx:], out)
+					if out != 0 {
+						binary.BigEndian.PutUint64(row[idx:], out)
+					}
 					prev3 := ((prevCur & 1) << 2) | uint64(prevNextByte>>6)
 					context = uint32(prev3)<<10 | uint32(out&1)<<9 | uint32(rpTail3)<<6 | uint32(rcTail3)<<3 | uint32(rnTail3)
 					w += 64
@@ -803,23 +873,65 @@ func (g *GRRDProc) decodeTemplate0OptTarget(decoder *ArithDecoder, contexts []Ar
 				prevR := (prevCur << 1) | uint64(prevNextByte>>7)
 				if (curLeftBit | prevL | prevCur | prevR | rpL | rp0 | rpR | rcL | rc0 | rcR | rnL | rn0 | rnR) == 0 {
 					if st0 := ctxArr[0].state; st0&1 == 0 && a > cLimit {
-						if qe := uint32(arithStates[st0]); qe <= (a-cLimit-1)>>6 {
-							a -= qe << 6
-							binary.BigEndian.PutUint64(row[idx:], 0)
-							prev3 := ((prevCur & 1) << 2) | uint64(prevNextByte>>6)
-							context = uint32(prev3)<<10 | uint32(rpTail3)<<6 | uint32(rcTail3)<<3 | uint32(rnTail3)
+						if maxWords := uint32((uint64((a-cLimit-1)>>16)*uint64(arithQeRecip[st0>>1]))>>31) >> 6; maxWords > 0 {
+							skipped := uint32(1)
 							w += 64
+							for skipped < maxWords && w < wideEnd {
+								nIdx := w >> 3
+								nPrevCur := binary.BigEndian.Uint64(previousRow[nIdx:])
+								nPrevNext := previousRow[nIdx+8]
+								if nPrevCur != 0 || nPrevNext&0x80 != 0 {
+									break
+								}
+								nrpL, nrp0, nrpR, nrpTail3 := loadRef67(refPreviousRow, referenceX+w-1)
+								nrcL, nrc0, nrcR, nrcTail3 := loadRef67(refRow, referenceX+w-1)
+								nrnL, nrn0, nrnR, nrnTail3 := loadRef67(refNextRow, referenceX+w-1)
+								if (nrpL | nrp0 | nrpR | nrcL | nrc0 | nrcR | nrnL | nrn0 | nrnR) != 0 {
+									break
+								}
+								prevNextByte = nPrevNext
+								rpTail3 = nrpTail3
+								rcTail3 = nrcTail3
+								rnTail3 = nrnTail3
+								w += 64
+								skipped++
+							}
+							a -= (skipped << 6) * uint32(arithStates[st0])
+							prev3 := uint64(prevNextByte >> 6)
+							context = uint32(prev3)<<10 | uint32(rpTail3)<<6 | uint32(rcTail3)<<3 | uint32(rnTail3)
 							continue
 						}
 					}
 				} else if curLeftBit == 1 && (prevL&prevCur&prevR&rpL&rp0&rpR&rcL&rc0&rcR&rnL&rn0&rnR) == ^uint64(0) {
 					if st1 := ctxArr[0x1fff].state; st1&1 != 0 && a > cLimit {
-						if qe := uint32(arithStates[st1]); qe <= (a-cLimit-1)>>6 {
-							a -= qe << 6
-							binary.BigEndian.PutUint64(row[idx:], ^uint64(0))
-							prev3 := ((prevCur & 1) << 2) | uint64(prevNextByte>>6)
-							context = uint32(prev3)<<10 | 1<<9 | uint32(rpTail3)<<6 | uint32(rcTail3)<<3 | uint32(rnTail3)
+						if maxWords := uint32((uint64((a-cLimit-1)>>16)*uint64(arithQeRecip[st1>>1]))>>31) >> 6; maxWords > 0 {
+							binary.LittleEndian.PutUint64(row[idx:], ^uint64(0))
+							skipped := uint32(1)
 							w += 64
+							for skipped < maxWords && w < wideEnd {
+								nIdx := w >> 3
+								nPrevCur := binary.BigEndian.Uint64(previousRow[nIdx:])
+								nPrevNext := previousRow[nIdx+8]
+								if nPrevCur != ^uint64(0) || nPrevNext&0x80 == 0 {
+									break
+								}
+								nrpL, nrp0, nrpR, nrpTail3 := loadRef67(refPreviousRow, referenceX+w-1)
+								nrcL, nrc0, nrcR, nrcTail3 := loadRef67(refRow, referenceX+w-1)
+								nrnL, nrn0, nrnR, nrnTail3 := loadRef67(refNextRow, referenceX+w-1)
+								if (nrpL & nrp0 & nrpR & nrcL & nrc0 & nrcR & nrnL & nrn0 & nrnR) != ^uint64(0) {
+									break
+								}
+								binary.LittleEndian.PutUint64(row[nIdx:], ^uint64(0))
+								prevNextByte = nPrevNext
+								rpTail3 = nrpTail3
+								rcTail3 = nrcTail3
+								rnTail3 = nrnTail3
+								w += 64
+								skipped++
+							}
+							a -= (skipped << 6) * uint32(arithStates[st1])
+							prev3 := 4 | uint64(prevNextByte>>6)
+							context = uint32(prev3)<<10 | 1<<9 | uint32(rpTail3)<<6 | uint32(rcTail3)<<3 | uint32(rnTail3)
 							continue
 						}
 					}
@@ -884,7 +996,9 @@ func (g *GRRDProc) decodeTemplate0OptTarget(decoder *ArithDecoder, contexts []Ar
 						context = nextBase | uint32(bVal)<<9
 					}
 				}
-				binary.BigEndian.PutUint64(row[idx:], outWord)
+				if outWord != 0 {
+					binary.BigEndian.PutUint64(row[idx:], outWord)
+				}
 				w += 64
 				continue
 			}
@@ -954,7 +1068,9 @@ func (g *GRRDProc) decodeTemplate0OptTarget(decoder *ArithDecoder, contexts []Ar
 						referenceWindow <<= 1
 					}
 				}
-				row[index] = outByte
+				if outByte != 0 {
+					row[index] = outByte
+				}
 				w += 8
 				continue
 			}
@@ -1054,7 +1170,6 @@ func (g *GRRDProc) decodeTemplate0Narrow(decoder *ArithDecoder, contexts []Arith
 			if st0 := ctxArr[0].state; st0&1 == 0 && a > cLimit {
 				if qe := uint32(arithStates[st0]); uint64(width)*uint64(qe) <= uint64(a-cLimit-1) {
 					a -= uint32(width) * qe
-					binary.BigEndian.PutUint64(dstCur, 0)
 					prevRowBits = 0
 					continue
 				}
@@ -1094,7 +1209,9 @@ func (g *GRRDProc) decodeTemplate0Narrow(decoder *ArithDecoder, contexts []Arith
 			context = nextBase | uint32(bVal)<<9
 		}
 		outAligned := outBits << outShift
-		binary.BigEndian.PutUint64(dstCur, outAligned)
+		if outAligned != 0 {
+			binary.BigEndian.PutUint64(dstCur, outAligned)
+		}
 		prevRowBits = outAligned
 	}
 	decoder.saveRegs(a, c, ct, cLimit)
@@ -1164,7 +1281,6 @@ func (g *GRRDProc) decodeTemplate0NarrowTPGR(decoder *ArithDecoder, contexts []A
 		}
 		if ltp != 0 {
 			if (refPrevBits|refCurBits|refNextBits)&row3x3Mask == 0 {
-				binary.BigEndian.PutUint64(dstBuf[rowOff:], 0)
 				prevRowBits = 0
 				continue
 			}
@@ -1178,7 +1294,6 @@ func (g *GRRDProc) decodeTemplate0NarrowTPGR(decoder *ArithDecoder, contexts []A
 			if st0 := ctxArr[0].state; st0&1 == 0 && a > cLimit {
 				if qe := uint32(arithStates[st0]); uint64(width)*uint64(qe) <= uint64(a-cLimit-1) {
 					a -= uint32(width) * qe
-					binary.BigEndian.PutUint64(dstBuf[rowOff:], 0)
 					prevRowBits = 0
 					continue
 				}
@@ -1256,7 +1371,9 @@ func (g *GRRDProc) decodeTemplate0NarrowTPGR(decoder *ArithDecoder, contexts []A
 			}
 		}
 		outAligned := outBits << outShift
-		binary.BigEndian.PutUint64(dstBuf[rowOff:], outAligned)
+		if outAligned != 0 {
+			binary.BigEndian.PutUint64(dstBuf[rowOff:], outAligned)
+		}
 		prevRowBits = outAligned
 	}
 	decoder.saveRegs(a, c, ct, cLimit)
@@ -1369,19 +1486,45 @@ func (g *GRRDProc) decodeTemplate1OptTarget(decoder *ArithDecoder, contexts []Ar
 					orAll := rpL | rp0 | rpR | rcL | rc0 | rcR | rnL | rn0 | rnR
 					andAll := rpL & rp0 & rpR & rcL & rc0 & rcR & rnL & rn0 & rnR
 					if orAll == 0 {
-						binary.BigEndian.PutUint64(row[idx:], 0)
-						prev3 := ((prevCur & 1) << 2) | uint64(prevNextByte>>6)
+						w += 64
+						for w < wideEnd {
+							nrpL, nrp0, nrpR, nrpTail3 := loadRef67(refPreviousRow, referenceX+w-1)
+							nrcL, nrc0, nrcR, nrcTail3 := loadRef67(refRow, referenceX+w-1)
+							nrnL, nrn0, nrnR, nrnTail3 := loadRef67(refNextRow, referenceX+w-1)
+							if (nrpL | nrp0 | nrpR | nrcL | nrc0 | nrcR | nrnL | nrn0 | nrnR) != 0 {
+								break
+							}
+							rpTail3 = nrpTail3
+							rcTail3 = nrcTail3
+							rnTail3 = nrnTail3
+							w += 64
+						}
+						lastIdx := (w - 64) >> 3
+						prev3 := (uint64(previousRow[lastIdx+7]&1) << 2) | uint64(previousRow[lastIdx+8]>>6)
 						context = uint32(prev3)<<7 | uint32((rpTail3>>1)&1)<<5 | uint32(rcTail3)<<2 | uint32(rnTail3&3)
 						refMask = uint32(rpTail3)<<6 | uint32(rcTail3)<<3 | uint32(rnTail3)
-						w += 64
 						continue
 					}
 					if andAll == ^uint64(0) {
-						binary.BigEndian.PutUint64(row[idx:], ^uint64(0))
-						prev3 := ((prevCur & 1) << 2) | uint64(prevNextByte>>6)
+						binary.LittleEndian.PutUint64(row[idx:], ^uint64(0))
+						w += 64
+						for w < wideEnd {
+							nrpL, nrp0, nrpR, nrpTail3 := loadRef67(refPreviousRow, referenceX+w-1)
+							nrcL, nrc0, nrcR, nrcTail3 := loadRef67(refRow, referenceX+w-1)
+							nrnL, nrn0, nrnR, nrnTail3 := loadRef67(refNextRow, referenceX+w-1)
+							if (nrpL & nrp0 & nrpR & nrcL & nrc0 & nrcR & nrnL & nrn0 & nrnR) != ^uint64(0) {
+								break
+							}
+							binary.LittleEndian.PutUint64(row[w>>3:], ^uint64(0))
+							rpTail3 = nrpTail3
+							rcTail3 = nrcTail3
+							rnTail3 = nrnTail3
+							w += 64
+						}
+						lastIdx := (w - 64) >> 3
+						prev3 := (uint64(previousRow[lastIdx+7]&1) << 2) | uint64(previousRow[lastIdx+8]>>6)
 						context = uint32(prev3)<<7 | 1<<6 | uint32((rpTail3>>1)&1)<<5 | uint32(rcTail3)<<2 | uint32(rnTail3&3)
 						refMask = uint32(rpTail3)<<6 | uint32(rcTail3)<<3 | uint32(rnTail3)
-						w += 64
 						continue
 					}
 					need := orAll &^ andAll
@@ -1460,7 +1603,9 @@ func (g *GRRDProc) decodeTemplate1OptTarget(decoder *ArithDecoder, contexts []Ar
 					} else {
 						out = outTop32 | (rc0 & 0xffffffff)
 					}
-					binary.BigEndian.PutUint64(row[idx:], out)
+					if out != 0 {
+						binary.BigEndian.PutUint64(row[idx:], out)
+					}
 					prev3 := ((prevCur & 1) << 2) | uint64(prevNextByte>>6)
 					context = uint32(prev3)<<7 | uint32(out&1)<<6 | uint32((rpTail3>>1)&1)<<5 | uint32(rcTail3)<<2 | uint32(rnTail3&3)
 					refMask = uint32(rpTail3)<<6 | uint32(rcTail3)<<3 | uint32(rnTail3)
@@ -1473,23 +1618,65 @@ func (g *GRRDProc) decodeTemplate1OptTarget(decoder *ArithDecoder, contexts []Ar
 				prevR := (prevCur << 1) | uint64(prevNextByte>>7)
 				if (curLeftBit | prevL | prevCur | prevR | rp0 | rcL | rc0 | rcR | rn0 | rnR) == 0 {
 					if st0 := ctxArr[0].state; st0&1 == 0 && a > cLimit {
-						if qe := uint32(arithStates[st0]); qe <= (a-cLimit-1)>>6 {
-							a -= qe << 6
-							binary.BigEndian.PutUint64(row[idx:], 0)
-							prev3 := ((prevCur & 1) << 2) | uint64(prevNextByte>>6)
-							context = uint32(prev3)<<7 | uint32((rpTail3>>1)&1)<<5 | uint32(rcTail3)<<2 | uint32(rnTail3&3)
+						if maxWords := uint32((uint64((a-cLimit-1)>>16)*uint64(arithQeRecip[st0>>1]))>>31) >> 6; maxWords > 0 {
+							skipped := uint32(1)
 							w += 64
+							for skipped < maxWords && w < wideEnd {
+								nIdx := w >> 3
+								nPrevCur := binary.BigEndian.Uint64(previousRow[nIdx:])
+								nPrevNext := previousRow[nIdx+8]
+								if nPrevCur != 0 || nPrevNext&0x80 != 0 {
+									break
+								}
+								_, nrp0, _, nrpTail3 := loadRef67(refPreviousRow, referenceX+w-1)
+								nrcL, nrc0, nrcR, nrcTail3 := loadRef67(refRow, referenceX+w-1)
+								_, nrn0, nrnR, nrnTail3 := loadRef67(refNextRow, referenceX+w-1)
+								if (nrp0 | nrcL | nrc0 | nrcR | nrn0 | nrnR) != 0 {
+									break
+								}
+								prevNextByte = nPrevNext
+								rpTail3 = nrpTail3
+								rcTail3 = nrcTail3
+								rnTail3 = nrnTail3
+								w += 64
+								skipped++
+							}
+							a -= (skipped << 6) * uint32(arithStates[st0])
+							prev3 := uint64(prevNextByte >> 6)
+							context = uint32(prev3)<<7 | uint32((rpTail3>>1)&1)<<5 | uint32(rcTail3)<<2 | uint32(rnTail3&3)
 							continue
 						}
 					}
 				} else if curLeftBit == 1 && (prevL&prevCur&prevR&rp0&rcL&rc0&rcR&rn0&rnR) == ^uint64(0) {
 					if st1 := ctxArr[0x03ff].state; st1&1 != 0 && a > cLimit {
-						if qe := uint32(arithStates[st1]); qe <= (a-cLimit-1)>>6 {
-							a -= qe << 6
-							binary.BigEndian.PutUint64(row[idx:], ^uint64(0))
-							prev3 := ((prevCur & 1) << 2) | uint64(prevNextByte>>6)
-							context = uint32(prev3)<<7 | 1<<6 | uint32((rpTail3>>1)&1)<<5 | uint32(rcTail3)<<2 | uint32(rnTail3&3)
+						if maxWords := uint32((uint64((a-cLimit-1)>>16)*uint64(arithQeRecip[st1>>1]))>>31) >> 6; maxWords > 0 {
+							binary.LittleEndian.PutUint64(row[idx:], ^uint64(0))
+							skipped := uint32(1)
 							w += 64
+							for skipped < maxWords && w < wideEnd {
+								nIdx := w >> 3
+								nPrevCur := binary.BigEndian.Uint64(previousRow[nIdx:])
+								nPrevNext := previousRow[nIdx+8]
+								if nPrevCur != ^uint64(0) || nPrevNext&0x80 == 0 {
+									break
+								}
+								_, nrp0, _, nrpTail3 := loadRef67(refPreviousRow, referenceX+w-1)
+								nrcL, nrc0, nrcR, nrcTail3 := loadRef67(refRow, referenceX+w-1)
+								_, nrn0, nrnR, nrnTail3 := loadRef67(refNextRow, referenceX+w-1)
+								if (nrp0 & nrcL & nrc0 & nrcR & nrn0 & nrnR) != ^uint64(0) {
+									break
+								}
+								binary.LittleEndian.PutUint64(row[nIdx:], ^uint64(0))
+								prevNextByte = nPrevNext
+								rpTail3 = nrpTail3
+								rcTail3 = nrcTail3
+								rnTail3 = nrnTail3
+								w += 64
+								skipped++
+							}
+							a -= (skipped << 6) * uint32(arithStates[st1])
+							prev3 := 4 | uint64(prevNextByte>>6)
+							context = uint32(prev3)<<7 | 1<<6 | uint32((rpTail3>>1)&1)<<5 | uint32(rcTail3)<<2 | uint32(rnTail3&3)
 							continue
 						}
 					}
@@ -1554,7 +1741,9 @@ func (g *GRRDProc) decodeTemplate1OptTarget(decoder *ArithDecoder, contexts []Ar
 						context = nextBase | uint32(bVal)<<6
 					}
 				}
-				binary.BigEndian.PutUint64(row[idx:], outWord)
+				if outWord != 0 {
+					binary.BigEndian.PutUint64(row[idx:], outWord)
+				}
 				w += 64
 				continue
 			}
@@ -1629,7 +1818,9 @@ func (g *GRRDProc) decodeTemplate1OptTarget(decoder *ArithDecoder, contexts []Ar
 						referenceWindow <<= 1
 					}
 				}
-				row[index] = outByte
+				if outByte != 0 {
+					row[index] = outByte
+				}
 				w += 8
 				continue
 			}
@@ -1722,7 +1913,6 @@ func (g *GRRDProc) decodeTemplate1Narrow(decoder *ArithDecoder, contexts []Arith
 			if st0 := ctxArr[0].state; st0&1 == 0 && a > cLimit {
 				if qe := uint32(arithStates[st0]); uint64(width)*uint64(qe) <= uint64(a-cLimit-1) {
 					a -= uint32(width) * qe
-					binary.BigEndian.PutUint64(dstBuf[rowOff:], 0)
 					prevRowBits = 0
 					continue
 				}
@@ -1767,7 +1957,9 @@ func (g *GRRDProc) decodeTemplate1Narrow(decoder *ArithDecoder, contexts []Arith
 			context = nextBase | uint32(bVal)<<6
 		}
 		outAligned := outBits << outShift
-		binary.BigEndian.PutUint64(dstBuf[rowOff:], outAligned)
+		if outAligned != 0 {
+			binary.BigEndian.PutUint64(dstBuf[rowOff:], outAligned)
+		}
 		prevRowBits = outAligned
 	}
 	decoder.saveRegs(a, c, ct, cLimit)
@@ -1837,7 +2029,6 @@ func (g *GRRDProc) decodeTemplate1NarrowTPGR(decoder *ArithDecoder, contexts []A
 		}
 		if ltp != 0 {
 			if (refPrevBits|refCurBits|refNextBits)&row3x3Mask == 0 {
-				binary.BigEndian.PutUint64(dstBuf[rowOff:], 0)
 				prevRowBits = 0
 				continue
 			}
@@ -1851,7 +2042,6 @@ func (g *GRRDProc) decodeTemplate1NarrowTPGR(decoder *ArithDecoder, contexts []A
 			if st0 := ctxArr[0].state; st0&1 == 0 && a > cLimit {
 				if qe := uint32(arithStates[st0]); uint64(width)*uint64(qe) <= uint64(a-cLimit-1) {
 					a -= uint32(width) * qe
-					binary.BigEndian.PutUint64(dstBuf[rowOff:], 0)
 					prevRowBits = 0
 					continue
 				}
@@ -1935,7 +2125,9 @@ func (g *GRRDProc) decodeTemplate1NarrowTPGR(decoder *ArithDecoder, contexts []A
 			}
 		}
 		outAligned := outBits << outShift
-		binary.BigEndian.PutUint64(dstBuf[rowOff:], outAligned)
+		if outAligned != 0 {
+			binary.BigEndian.PutUint64(dstBuf[rowOff:], outAligned)
+		}
 		prevRowBits = outAligned
 	}
 	decoder.saveRegs(a, c, ct, cLimit)
@@ -2134,7 +2326,9 @@ func (g *GRRDProc) decodeTemplate0CustomTarget(decoder *ArithDecoder, contexts [
 						rnWin <<= 1
 					}
 				}
-				binary.BigEndian.PutUint64(row[w>>3:], outWord)
+				if outWord != 0 {
+					binary.BigEndian.PutUint64(row[w>>3:], outWord)
+				}
 				w += 64
 				continue
 			}

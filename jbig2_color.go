@@ -23,9 +23,6 @@ import (
 	"math"
 )
 
-// colorRunBytes 估算单个颜色游程条目占用的内存字节数
-const colorRunBytes uint64 = 16
-
 // defaultColorPalette 默认调色板
 var defaultColorPalette = func() []color.NRGBA64 {
 	values := [...]uint32{
@@ -72,9 +69,9 @@ func newZeroHeightColorImage(width int32) *image.NRGBA64 {
 }
 
 // expandColorImage 按几何倍增容量扩展彩色页面高度，避免条带模式反复整图拷贝
-// 入参: img 原彩色图像, width 目标宽度, height 目标高度, maxCapBytes 允许预分配容量上限，为0时不限
+// 入参: img 原彩色图像, width 目标宽度, height 目标高度
 // 返回: *image.NRGBA64 扩展后的彩色图像
-func expandColorImage(img *image.NRGBA64, width, height int32, maxCapBytes uint64) *image.NRGBA64 {
+func expandColorImage(img *image.NRGBA64, width, height int32) *image.NRGBA64 {
 	if width <= 0 || height <= 0 || uint64(width)*uint64(height) > uint64(math.MaxInt)/8 {
 		return nil
 	}
@@ -94,16 +91,6 @@ func expandColorImage(img *image.NRGBA64, width, height int32, maxCapBytes uint6
 			if doubled := cap(img.Pix) * 2; doubled > newCap {
 				newCap = doubled
 			}
-		}
-		if maxCapBytes > 0 && uint64(newCap) > maxCapBytes {
-			if uint64(newLen) <= maxCapBytes {
-				newCap = int(maxCapBytes)
-			} else {
-				newCap = newLen
-			}
-		}
-		if newCap < newLen {
-			newCap = newLen
 		}
 		pix := make([]byte, newLen, newCap)
 		copy(pix, img.Pix)
@@ -135,57 +122,52 @@ func readColorComponent(stream *BitStream, length byte) (uint16, error) {
 	return 0, errors.New("unsupported color component length")
 }
 
-// decodeColorRuns 在上下文与内存预算约束内解码文本颜色游程
-// 入参: ctx 上下文, budget 内存预算, stream 位流, count 实例数, palette 调色板, directRGB 是否允许直接RGB
-// 返回: []colorRun 颜色游程, bool 是否直接RGB, uint64 已预留内存字节数, error 错误信息
-func decodeColorRuns(ctx context.Context, budget *decodeBudget, stream *BitStream, count uint32, palette []color.NRGBA64, directRGB bool) ([]colorRun, bool, uint64, error) {
+// decodeColorRuns 在上下文约束内解码文本颜色游程
+// 入参: ctx 上下文, stream 位流, count 实例数, palette 调色板, directRGB 是否允许直接RGB
+// 返回: []colorRun 颜色游程, bool 是否直接RGB, error 错误信息
+func decodeColorRuns(ctx context.Context, stream *BitStream, count uint32, palette []color.NRGBA64, directRGB bool) ([]colorRun, bool, error) {
 	if err := checkContext(ctx); err != nil {
-		return nil, false, 0, err
+		return nil, false, err
 	}
 	components, err := stream.Read1Byte()
 	if err != nil || (components != 1 && !(directRGB && components == 3)) {
-		return nil, false, 0, errors.New("unsupported text color components")
+		return nil, false, errors.New("unsupported text color components")
 	}
 	length, err := stream.Read1Byte()
 	if err != nil || length != 1 {
-		return nil, false, 0, errors.New("unsupported text color component length")
+		return nil, false, errors.New("unsupported text color component length")
 	}
 	values, err := stream.ReadInteger()
 	if err != nil || values != count {
-		return nil, false, 0, errors.New("text color count mismatch")
+		return nil, false, errors.New("text color count mismatch")
 	}
 	var runs []colorRun
-	var reserved uint64
-	releaseOnErr := func(e error) ([]colorRun, bool, uint64, error) {
-		budget.releaseMemory(reserved)
-		return nil, false, 0, e
-	}
 	for remaining := count; remaining > 0; {
 		if len(runs)&63 == 0 {
 			if err := checkContext(ctx); err != nil {
-				return releaseOnErr(err)
+				return nil, false, err
 			}
 		}
 		shortRun, err := stream.Read1Byte()
 		if err != nil {
-			return releaseOnErr(err)
+			return nil, false, err
 		}
 		run := uint32(shortRun)
 		if run == 0 {
 			longRun, err := stream.ReadShortInteger()
 			if err != nil {
-				return releaseOnErr(err)
+				return nil, false, err
 			}
 			run = uint32(longRun)
 		}
 		if run == 0 || run > remaining {
-			return releaseOnErr(errors.New("invalid text color run"))
+			return nil, false, errors.New("invalid text color run")
 		}
 		var value color.NRGBA64
 		if components == 1 {
 			id, err := stream.Read1Byte()
 			if err != nil || int(id) >= len(palette) {
-				return releaseOnErr(errors.New("text color index out of bounds"))
+				return nil, false, errors.New("text color index out of bounds")
 			}
 			value = palette[id]
 		} else {
@@ -193,45 +175,17 @@ func decodeColorRuns(ctx context.Context, budget *decodeBudget, stream *BitStrea
 			g, errG := readColorComponent(stream, 1)
 			b, errB := readColorComponent(stream, 1)
 			if errR != nil || errG != nil || errB != nil {
-				return releaseOnErr(errors.New("truncated text color"))
+				return nil, false, errors.New("truncated text color")
 			}
 			value = color.NRGBA64{r, g, b, 65535}
-		}
-		if budget != nil {
-			nextLen := uint64(len(runs)) + 1
-			if len(runs) == cap(runs) && cap(runs) > 0 {
-				nextCap := max(nextLen, uint64(cap(runs))*2)
-				growPeak := (uint64(cap(runs)) + nextCap) * colorRunBytes
-				if growPeak > reserved {
-					if err := budget.checkAddMemory(growPeak - reserved); err != nil {
-						need := nextLen * colorRunBytes
-						if need > reserved {
-							if err := budget.reserveMemory(need - reserved); err != nil {
-								return releaseOnErr(err)
-							}
-							reserved = need
-						}
-						grown := make([]colorRun, len(runs), int(nextLen))
-						copy(grown, runs)
-						runs = grown
-					}
-				}
-			}
-			need := nextLen * colorRunBytes
-			if need > reserved {
-				if err := budget.reserveMemory(need - reserved); err != nil {
-					return releaseOnErr(err)
-				}
-				reserved = need
-			}
 		}
 		runs = append(runs, colorRun{run, value})
 		remaining -= run
 	}
 	if stream.GetByteLeft() != 0 {
-		return releaseOnErr(errors.New("unexpected text color data"))
+		return nil, false, errors.New("unexpected text color data")
 	}
-	return runs, components == 3, reserved, nil
+	return runs, components == 3, nil
 }
 
 // paintColorMask 绘制彩色前景
@@ -313,11 +267,8 @@ func (d *Document) parseColorPalette(segment *Segment) Result {
 		return ResultFailure
 	}
 	count, err := d.stream.ReadInteger()
-	if err != nil || uint64(count)*3*uint64(length) > uint64(d.stream.GetByteLeft()) {
+	if err != nil || uint64(count)*3*uint64(length) > uint64(d.stream.GetByteLeft()) || uint64(count) > uint64(math.MaxInt)/8 {
 		return ResultFailure
-	}
-	if err := d.budget.checkAddMemory(uint64(count) * 8); err != nil {
-		return d.fail(err)
 	}
 	palette := make([]color.NRGBA64, count)
 	for i := range palette {
@@ -359,20 +310,13 @@ func (d *Document) getColorPalette(segment *Segment) ([]color.NRGBA64, error) {
 			hasExtra = true
 			add := uint64(len(ref.ColorPalette))
 			if add > uint64(math.MaxInt)/8-total {
-				limit := uint64(math.MaxInt)
-				if d.budget != nil {
-					limit = min(limit, d.budget.limits.MaxMemoryBytes)
-				}
-				return nil, &LimitError{Resource: "memory", Limit: limit, Required: math.MaxUint64}
+				return nil, errors.New("color palette size overflow")
 			}
 			total += add
 		}
 	}
 	if !hasExtra {
 		return defaultColorPalette, nil
-	}
-	if err := d.budget.checkAddMemory(total * 8); err != nil {
-		return nil, err
 	}
 	palette := make([]color.NRGBA64, 0, int(total))
 	palette = append(palette, defaultColorPalette...)
@@ -411,14 +355,7 @@ func (t *TRDProc) paintColorSymbol(mask *Image, x, y int32) error {
 func (d *Document) composeColorRegion(segment *Segment, ri *RegionInfo) Result {
 	if d.colorPage.Rect.Dy() != int(d.page.Height()) {
 		if d.page.Height() > 0 {
-			if err := d.resizePageMemory(d.page.Width(), d.page.Height(), true); err != nil {
-				return d.fail(err)
-			}
-			var maxCap uint64
-			if d.budget != nil {
-				maxCap = d.budget.limits.MaxMemoryBytes
-			}
-			grown := expandColorImage(d.colorPage, d.page.Width(), d.page.Height(), maxCap)
+			grown := expandColorImage(d.colorPage, d.page.Width(), d.page.Height())
 			if grown == nil {
 				return ResultFailure
 			}

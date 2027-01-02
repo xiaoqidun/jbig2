@@ -17,6 +17,7 @@ package jbig2
 import (
 	"encoding/binary"
 	"errors"
+	"math"
 	"math/bits"
 	"sync"
 )
@@ -26,9 +27,6 @@ const defaultAValue = 0x8000
 
 // defaultAShifted 算术解码区间寄存器A左移16位后的初始值及归一化阈值
 const defaultAShifted = defaultAValue << 16
-
-// maxIaidCodeLen 符号标识算术解码器的最大编码位宽
-const maxIaidCodeLen = 24
 
 // maxPooledIaidSize 符号标识解码器切片池化上限
 const maxPooledIaidSize = 65536
@@ -176,12 +174,19 @@ func NewArithIntDecoder() *ArithIntDecoder {
 	return &ArithIntDecoder{}
 }
 
+// validIaidCodeLen 检查符号标识编码位宽是否在32位符号索引及平台切片长度范围内
+// 入参: codeLen 符号编码位宽
+// 返回: bool 是否不溢出
+func validIaidCodeLen(codeLen uint8) bool {
+	return codeLen <= 32 && (uint64(1)<<codeLen) <= uint64(math.MaxInt)
+}
+
 // NewArithIaidDecoder 创建符号标识的算术解码器
 // 入参: sbsymCodeLen 符号编码长度
 // 返回: *ArithIaidDecoder 解码器, error 错误信息
 func NewArithIaidDecoder(sbsymCodeLen uint8) (*ArithIaidDecoder, error) {
-	if sbsymCodeLen > maxIaidCodeLen {
-		return nil, errors.New("iaid code length exceeds limit")
+	if !validIaidCodeLen(sbsymCodeLen) {
+		return nil, errors.New("iaid code length overflow")
 	}
 	return &ArithIaidDecoder{iaid: make([]ArithCtx, 1<<sbsymCodeLen), sbsymCodeLen: sbsymCodeLen}, nil
 }
@@ -622,12 +627,13 @@ func (aid *ArithIntDecoder) Decode(decoder *ArithDecoder) (int32, bool) {
 // 入参: decoder 算术解码器
 // 返回: uint32 解码值, error 错误信息
 func (aid *ArithIaidDecoder) Decode(decoder *ArithDecoder) (uint32, error) {
-	if aid == nil || aid.sbsymCodeLen > maxIaidCodeLen || len(aid.iaid) < 1<<aid.sbsymCodeLen {
+	if aid == nil || !validIaidCodeLen(aid.sbsymCodeLen) || uint64(len(aid.iaid)) < uint64(1)<<aid.sbsymCodeLen {
 		return 0, errors.New("invalid iaid decoder")
 	}
-	iaid := aid.iaid[:1<<aid.sbsymCodeLen]
+	size := 1 << aid.sbsymCodeLen
+	iaid := aid.iaid[:size]
 	a, c, ct, cLimit := decoder.a, decoder.c, decoder.ct, decoder.cLimit
-	prev := 1
+	var prev uint64 = 1
 	for i := uint8(0); i < aid.sbsymCodeLen; i++ {
 		cx := &iaid[prev]
 		st := cx.state
@@ -647,18 +653,18 @@ func (aid *ArithIaidDecoder) Decode(decoder *ArithDecoder) (uint32, error) {
 		} else {
 			d = int(st & 1)
 		}
-		prev = (prev << 1) | d
+		prev = (prev << 1) | uint64(d)
 	}
 	decoder.saveRegs(a, c, ct, cLimit)
-	return uint32(prev - (1 << aid.sbsymCodeLen)), nil
+	return uint32(prev - (uint64(1) << aid.sbsymCodeLen)), nil
 }
 
 // prepare 按编码位宽调整并复用符号标识解码器上下文切片
 // 入参: codeLen 符号编码位宽
 // 返回: error 错误信息
 func (aid *ArithIaidDecoder) prepare(codeLen uint8) error {
-	if codeLen > maxIaidCodeLen {
-		return errors.New("iaid code length exceeds limit")
+	if !validIaidCodeLen(codeLen) {
+		return errors.New("iaid code length overflow")
 	}
 	size := 1 << codeLen
 	if cap(aid.iaid) < size {

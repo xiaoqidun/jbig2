@@ -20,9 +20,6 @@ import (
 	"math"
 )
 
-// patternEntryOverhead 估算单个模式子图的Image结构体与指针槽位内存开销
-const patternEntryOverhead uint64 = 40
-
 // PDDProc 模式字典的解码参数
 type PDDProc struct {
 	HDMMR      bool
@@ -30,7 +27,6 @@ type PDDProc struct {
 	GRAYMAX    uint32
 	HDTEMPLATE uint8
 	ctx        context.Context
-	budget     *decodeBudget
 }
 
 // NewPDDProc 创建模式字典解码器
@@ -39,51 +35,27 @@ func NewPDDProc() *PDDProc {
 	return &PDDProc{}
 }
 
-// createGRDProc 创建通用区域解码器并校验像素及模式字典峰值内存预算
-// 返回: *GRDProc 通用区域解码器, uint64 拼接位图字节数, uint64 字典常驻字节数, error 错误信息
-func (p *PDDProc) createGRDProc() (*GRDProc, uint64, uint64, error) {
+// createGRDProc 创建通用区域解码器并校验尺寸防整型溢出
+// 返回: *GRDProc 通用区域解码器, error 错误信息
+func (p *PDDProc) createGRDProc() (*GRDProc, error) {
 	if p.HDPW == 0 || p.HDPH == 0 {
-		return nil, 0, 0, errors.New("invalid pattern dimensions")
+		return nil, errors.New("invalid pattern dimensions")
 	}
 	numPats := uint64(p.GRAYMAX) + 1
 	width64 := numPats * uint64(p.HDPW)
 	height := uint64(p.HDPH)
-	maxMem := uint64(math.MaxInt)
-	if p.budget != nil {
-		if _, err := checkProduct("pixels", width64, height, p.budget.limits.MaxPixels); err != nil {
-			return nil, 0, 0, err
-		}
-		maxMem = min(maxMem, p.budget.limits.MaxMemoryBytes)
+	if numPats > uint64(math.MaxInt)/8 || width64 > math.MaxInt32 || height > math.MaxInt32 {
+		return nil, errors.New("pattern dictionary size overflow")
 	}
-	if numPats > uint64(math.MaxInt)/8 {
-		return nil, 0, 0, &LimitError{Resource: "memory", Limit: maxMem, Required: math.MaxUint64}
-	}
-	subStride := (uint64(p.HDPW) + 7) >> 3
-	perPatBytes := subStride*height + patternEntryOverhead
-	dictBytes, err := checkProduct("memory", numPats, perPatBytes, maxMem)
-	if err != nil {
-		return nil, 0, 0, err
-	}
-	if width64 > JBig2MaxImageSize || height > JBig2MaxImageSize {
-		return nil, 0, 0, &LimitError{Resource: "pixels", Limit: uint64(JBig2MaxImageSize), Required: width64}
-	}
-	bhdcBytes, err := p.budget.imageBytes(int32(width64), int32(height), false)
-	if err != nil {
-		return nil, 0, 0, err
-	}
-	if dictBytes > math.MaxUint64-bhdcBytes {
-		return nil, 0, 0, &LimitError{Resource: "memory", Limit: maxMem, Required: math.MaxUint64}
-	}
-	if err := p.budget.checkAddMemory(bhdcBytes + dictBytes); err != nil {
-		return nil, 0, 0, err
+	if _, _, ok := imageDataSize(int32(width64), int32(height)); !ok {
+		return nil, errors.New("pattern dictionary size overflow")
 	}
 	grd := NewGRDProc()
 	grd.MMR = p.HDMMR
 	grd.GBW = uint32(width64)
 	grd.GBH = uint32(height)
 	grd.ctx = p.ctx
-	grd.budget = p.budget
-	return grd, bhdcBytes, dictBytes, nil
+	return grd, nil
 }
 
 // DecodeArith 使用算术编码解码模式字典
@@ -97,7 +69,7 @@ func (p *PDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts []ArithCtx)
 		return nil, errors.New("arith decoder is nil")
 	}
 	defer arithDecoder.syncStream()
-	grd, bhdcBytes, dictBytes, err := p.createGRDProc()
+	grd, err := p.createGRDProc()
 	if err != nil {
 		return nil, err
 	}
@@ -114,10 +86,6 @@ func (p *PDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts []ArithCtx)
 		grd.GBAT[6] = -2
 		grd.GBAT[7] = -2
 	}
-	if err := p.budget.reserveMemory(bhdcBytes); err != nil {
-		return nil, err
-	}
-	defer p.budget.releaseMemory(bhdcBytes)
 	bhdc := acquirePooledImage(int32(grd.GBW), int32(grd.GBH))
 	if bhdc == nil {
 		return nil, errors.New("arith decoding failure")
@@ -128,9 +96,6 @@ func (p *PDDProc) DecodeArith(arithDecoder *ArithDecoder, gbContexts []ArithCtx)
 			return nil, grd.err
 		}
 		return nil, errors.New("arith decoding failure")
-	}
-	if err := p.budget.checkAddMemory(dictBytes); err != nil {
-		return nil, err
 	}
 	return p.createPatternDict(bhdc)
 }
@@ -162,14 +127,10 @@ func (p *PDDProc) DecodeMMR(stream *BitStream) (*PatternDict, error) {
 	if err := checkContext(p.ctx); err != nil {
 		return nil, err
 	}
-	grd, bhdcBytes, dictBytes, err := p.createGRDProc()
+	grd, err := p.createGRDProc()
 	if err != nil {
 		return nil, err
 	}
-	if err := p.budget.reserveMemory(bhdcBytes); err != nil {
-		return nil, err
-	}
-	defer p.budget.releaseMemory(bhdcBytes)
 	bhdc := acquirePooledImage(int32(grd.GBW), int32(grd.GBH))
 	if bhdc == nil {
 		return nil, errors.New("mmr decoding failure")
@@ -180,9 +141,6 @@ func (p *PDDProc) DecodeMMR(stream *BitStream) (*PatternDict, error) {
 			return nil, grd.err
 		}
 		return nil, errors.New("mmr decoding failure")
-	}
-	if err := p.budget.checkAddMemory(dictBytes); err != nil {
-		return nil, err
 	}
 	return p.createPatternDict(bhdc)
 }

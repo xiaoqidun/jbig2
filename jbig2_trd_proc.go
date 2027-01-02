@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"image"
+	"math"
 )
 
 // 文本符号定位参考角常量
@@ -73,7 +74,6 @@ type TRDProc struct {
 	SBRAT              [4]int8
 	fixedSymCodeLen    uint8
 	ctx                context.Context
-	budget             *decodeBudget
 }
 
 // IntDecoderState 整数解码器状态
@@ -180,11 +180,8 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 		return nil, errors.New("symbol count exceeds symbol slice")
 	}
 	if sbReg == nil {
-		if t.SBW > JBig2MaxImageSize || t.SBH > JBig2MaxImageSize {
+		if t.SBW > math.MaxInt32 || t.SBH > math.MaxInt32 {
 			return nil, errors.New("image size too large")
-		}
-		if _, err := t.budget.checkImage(int32(t.SBW), int32(t.SBH), false); err != nil {
-			return nil, err
 		}
 		sbReg = NewImage(int32(t.SBW), int32(t.SBH))
 		if sbReg == nil {
@@ -194,14 +191,16 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 			sbReg.Fill(true)
 		}
 	}
-	decoder := HuffmanDecoder{stream: stream}
+	var br huffBitReader
+	br.init(stream)
+	syncReader := true
+	defer func() {
+		if syncReader {
+			br.sync(stream)
+		}
+	}()
 	var symbolDecoder *huffmanCodeIndex
 	if t.fixedSymCodeLen == 0 {
-		idxMem := huffmanTableBaseBytes + uint64(len(t.SBSYMCODES))*8
-		if err := t.budget.reserveMemory(idxMem); err != nil {
-			return nil, err
-		}
-		defer t.budget.releaseMemory(idxMem)
 		var err error
 		symbolDecoder, err = newHuffmanCodeIndex(t.SBSYMCODES)
 		if err != nil {
@@ -218,10 +217,9 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 		TPGRON:     false,
 		GRAT:       t.SBRAT,
 		ctx:        t.ctx,
-		budget:     t.budget,
 	}
 	var initialStript int32
-	if res := decoder.DecodeAValue(t.SBHUFFDT, &initialStript); res != 0 {
+	if res := br.decodeValue(t.SBHUFFDT, &initialStript); res != 0 {
 		return nil, errors.New("huffman decode failed for sbhuffdt")
 	}
 	STRIPT := -int64(initialStript) * int64(t.SBSTRIPS)
@@ -232,7 +230,7 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 			return nil, err
 		}
 		var initialDt int32
-		if res := decoder.DecodeAValue(t.SBHUFFDT, &initialDt); res != 0 {
+		if res := br.decodeValue(t.SBHUFFDT, &initialDt); res != 0 {
 			return nil, errors.New("huffman decode failed for sbhuffdt in loop")
 		}
 		STRIPT += int64(initialDt) * int64(t.SBSTRIPS)
@@ -246,7 +244,7 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 			}
 			if bFirst {
 				var dfs int32
-				if res := decoder.DecodeAValue(t.SBHUFFFS, &dfs); res != 0 {
+				if res := br.decodeValue(t.SBHUFFFS, &dfs); res != 0 {
 					return nil, errors.New("huffman decode failed for sbhufffs")
 				}
 				FIRSTS += int64(dfs)
@@ -254,7 +252,7 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 				bFirst = false
 			} else {
 				var ids int32
-				res := decoder.DecodeAValue(t.SBHUFFDS, &ids)
+				res := br.decodeValue(t.SBHUFFDS, &ids)
 				if res == JBig2OOB {
 					break
 				}
@@ -275,8 +273,8 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 			}
 			CURT := int32(0)
 			if t.SBSTRIPS != 1 {
-				val, err := stream.ReadNBits(stripBits)
-				if err != nil {
+				val, ok := br.readBits(stripBits)
+				if !ok {
 					return nil, errors.New("read nbits failed")
 				}
 				CURT = int32(val)
@@ -284,13 +282,13 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 			TI := int32(STRIPT + int64(CURT))
 			var IDI uint32
 			if t.fixedSymCodeLen > 0 {
-				val, err := stream.ReadNBits(uint32(t.fixedSymCodeLen))
-				if err != nil {
+				val, ok := br.readBits(uint32(t.fixedSymCodeLen))
+				if !ok {
 					return nil, errors.New("failed to decode symbol id")
 				}
 				IDI = val
 			} else {
-				symbolIndex, err := symbolDecoder.Decode(stream)
+				symbolIndex, err := br.decodeIndex(symbolDecoder)
 				if err != nil {
 					return nil, errors.New("failed to decode symbol id")
 				}
@@ -301,8 +299,8 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 			}
 			var RI uint32 = 0
 			if t.SBREFINE {
-				val, err := stream.Read1Bit()
-				if err != nil {
+				val, ok := br.read1Bit()
+				if !ok {
 					return nil, errors.New("read refine bit failed")
 				}
 				RI = val
@@ -312,13 +310,15 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 				IBI = t.SBSYMS[IDI]
 			} else {
 				var rdwi, rdhi, rdxi, rdyi, uffrsize int32
-				if decoder.DecodeAValue(t.SBHUFFRDW, &rdwi) != 0 ||
-					decoder.DecodeAValue(t.SBHUFFRDH, &rdhi) != 0 ||
-					decoder.DecodeAValue(t.SBHUFFRDX, &rdxi) != 0 ||
-					decoder.DecodeAValue(t.SBHUFFRDY, &rdyi) != 0 ||
-					decoder.DecodeAValue(t.SBHUFFRSIZE, &uffrsize) != 0 {
+				if br.decodeValue(t.SBHUFFRDW, &rdwi) != 0 ||
+					br.decodeValue(t.SBHUFFRDH, &rdhi) != 0 ||
+					br.decodeValue(t.SBHUFFRDX, &rdxi) != 0 ||
+					br.decodeValue(t.SBHUFFRDY, &rdyi) != 0 ||
+					br.decodeValue(t.SBHUFFRSIZE, &uffrsize) != 0 {
 					return nil, errors.New("huffman decode refine values failed")
 				}
+				br.sync(stream)
+				syncReader = false
 				stream.AlignByte()
 				if uffrsize < 0 || uint64(uffrsize) > uint64(stream.GetByteLeft()) {
 					return nil, errors.New("invalid refinement size")
@@ -337,11 +337,8 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 				if !okDX || !okDY {
 					return nil, errors.New("ref check failed")
 				}
-				if WOI > JBig2MaxImageSize || HOI > JBig2MaxImageSize {
+				if WOI > math.MaxInt32 || HOI > math.MaxInt32 {
 					return nil, errors.New("image size too large")
-				}
-				if _, err := t.budget.checkImage(int32(WOI), int32(HOI), false); err != nil {
-					return nil, err
 				}
 				nextRef := reusePooledImage(refinementImage, int32(WOI), int32(HOI))
 				if nextRef == nil {
@@ -361,6 +358,8 @@ func (t *TRDProc) decodeHuffmanInto(stream *BitStream, grContexts []ArithCtx, sb
 					return nil, err
 				}
 				stream.AddOffset(uint32(uffrsize))
+				br.init(stream)
+				syncReader = true
 			}
 			if IBI != nil {
 				WI := uint32(IBI.width)
@@ -459,13 +458,6 @@ func (t *TRDProc) decodeArithInto(arithDecoder *ArithDecoder, grContexts []Arith
 			pIARDY = &pooled.iardy
 		}
 		if pIAID == nil {
-			if t.SBSYMCODELEN < 64 {
-				iaidMem := uint64(1) << t.SBSYMCODELEN
-				if err := t.budget.reserveMemory(iaidMem); err != nil {
-					return nil, err
-				}
-				defer t.budget.releaseMemory(iaidMem)
-			}
 			if err := pooled.iaid.prepare(t.SBSYMCODELEN); err != nil {
 				return nil, err
 			}
@@ -473,11 +465,8 @@ func (t *TRDProc) decodeArithInto(arithDecoder *ArithDecoder, grContexts []Arith
 		}
 	}
 	if sbReg == nil {
-		if t.SBW > JBig2MaxImageSize || t.SBH > JBig2MaxImageSize {
+		if t.SBW > math.MaxInt32 || t.SBH > math.MaxInt32 {
 			return nil, errors.New("image size too large")
-		}
-		if _, err := t.budget.checkImage(int32(t.SBW), int32(t.SBH), false); err != nil {
-			return nil, err
 		}
 		sbReg = NewImage(int32(t.SBW), int32(t.SBH))
 		if sbReg == nil {
@@ -504,7 +493,6 @@ func (t *TRDProc) decodeArithInto(arithDecoder *ArithDecoder, grContexts []Arith
 		TPGRON:     false,
 		GRAT:       t.SBRAT,
 		ctx:        t.ctx,
-		budget:     t.budget,
 	}
 	for NINSTANCES < t.SBNUMINSTANCES {
 		if err := checkContext(t.ctx); err != nil {
@@ -601,11 +589,8 @@ func (t *TRDProc) decodeArithInto(arithDecoder *ArithDecoder, grContexts []Arith
 					refDX, okDX := checkTRDReferenceDimension(rdwi, 1, rdxi)
 					refDY, okDY := checkTRDReferenceDimension(rdhi, 1, rdyi)
 					if okW && okH && okDX && okDY {
-						if WOI > JBig2MaxImageSize || HOI > JBig2MaxImageSize {
+						if WOI > math.MaxInt32 || HOI > math.MaxInt32 {
 							return nil, errors.New("image size too large")
-						}
-						if _, err := t.budget.checkImage(int32(WOI), int32(HOI), false); err != nil {
-							return nil, err
 						}
 						nextRef := reusePooledImage(refinementImage, int32(WOI), int32(HOI))
 						if nextRef == nil {
